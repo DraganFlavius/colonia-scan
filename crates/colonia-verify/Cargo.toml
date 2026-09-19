@@ -1,0 +1,10 @@
+[package]
+name = "colonia-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Independently re-verifies signed artifacts for Colonia. Scaffolding only for Milestone 1 — implementation lands in a later milestone."
+
+[dependencies]
+colonia-common = { path = "../colonia-common" }

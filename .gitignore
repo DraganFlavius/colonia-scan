@@ -20,3 +20,9 @@ dist/
 build/
 .coverage
 htmlcov/
+
+# Rust (colonia workspace)
+/target/
+**/target/
+# Cargo.lock is committed deliberately: this workspace produces a binary
+# (colonia-cli), so the lockfile is part of what makes a build reproducible.

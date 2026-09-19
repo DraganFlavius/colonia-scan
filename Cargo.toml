@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/colonia-common",
+    "crates/colonia-recon",
+    "crates/colonia-validator",
+    "crates/colonia-prover",
+    "crates/colonia-verify",
+    "crates/colonia-cli",
+]
+
+# Every crate in this workspace shares one edition and one MSRV floor, and
+# both are pinned explicitly here rather than left to default inference. A
+# floating edition, or an MSRV that's implicitly "whatever happens to be
+# installed on someone's machine," is exactly the kind of ambiguity that
+# breaks builds for the next person six months from now.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# ed25519-dalek 3.0's MSRV; the effective floor for this whole workspace.
+rust-version = "1.85"
+publish = false
+
+# Single source of truth for third-party dependency versions and feature
+# flags. Member crates pull these in with `{ workspace = true }` (optionally
+# unioning in additional crate-local features) rather than repeating a
+# version string in six places.
+[workspace.dependencies]
+tokio = { version = "1.53", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# NOTE: reqwest 0.13 renamed its rustls TLS-backend feature from
+# `rustls-tls` (the name used in 0.11/0.12) to plain `rustls`. We enable the
+# *feature this renamed flag refers to* (rustls instead of the OS-native TLS
+# stack) under its current name so `cargo` can actually resolve it; using
+# the old literal name here would fail to build.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4.6", features = ["derive"] }
+ed25519-dalek = "3.0"
+sha2 = "0.11"
+chrono = { version = "0.4", features = ["serde"] }
+hickory-resolver = "0.26"
+uuid = { version = "1.26", features = ["v4", "serde"] }

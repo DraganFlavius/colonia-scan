@@ -1,0 +1,40 @@
+[package]
+name = "colonia-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Shared types for the Colonia pipeline: scope tokens, findings, proof/artifact types, and the recon/validator trait contracts every other crate is built against."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+# `rand_core` is layered on top of the workspace-pinned ed25519-dalek only to
+# enable `SigningKey::generate` for the dev/test keygen helper below.
+ed25519-dalek = { workspace = true, features = ["rand_core"] }
+# Not a workspace dependency: used *only* by `scope::generate_dev_keypair`
+# (test/Milestone-1-dev helper). ed25519-dalek's `rand_core` feature needs an
+# infallible `CryptoRng`; `rand::rng()` (ThreadRng) is the crate's own
+# documented, cryptographically-appropriate way to get one, without pulling
+# in raw OS-entropy plumbing just for a throwaway dev keypair.
+rand = "0.10"
+
+[dev-dependencies]
+tokio = { workspace = true }
+# Self dev-dependency trick: this turns the `test-support` feature on for
+# every test binary built from *this* crate (unit tests, doctests) without
+# turning it on for anyone who depends on `colonia-common` normally. See the
+# `test-support` feature below.
+colonia-common = { path = ".", features = ["test-support"] }
+
+[features]
+default = []
+# Exposes `recon_contract::FakeDnsResolve`, a canned `DnsResolve`
+# implementation, so downstream crates (and their tests) don't each
+# reimplement a slightly-different fake resolver.
+test-support = []
