@@ -1,0 +1,22 @@
+﻿# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Env / secrets (never commit real secrets; fixture dummies are intentional)
+.env
+.env.*
+!.env.example
+
+# Python / Node build artifacts (future pipeline)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+dist/
+build/
+.coverage
+htmlcov/
