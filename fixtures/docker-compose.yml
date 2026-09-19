@@ -1,0 +1,28 @@
+# Colonia Milestone 1 — local-only deliberately vulnerable fixtures.
+# Do not publish these ports beyond the developer machine / CI runner network.
+services:
+  vulnerable-git-host:
+    image: nginx:alpine
+    container_name: colonia-vulnerable-git-host
+    ports:
+      - "8081:80"
+    volumes:
+      # Working tree file (dummy secret) at document root
+      - ./exposed-git/secret-config.txt:/usr/share/nginx/html/secret-config.txt:ro
+      # git-dir is the fixture's .git metadata, renamed because Git refuses to
+      # track any path component named ".git". Mounted back as /.git at runtime
+      # so scanners hit the real unprotected exposed-.git fingerprint.
+      - ./exposed-git/git-dir:/usr/share/nginx/html/.git:ro
+      # Custom conf that intentionally serves dotfiles + autoindex
+      - ./exposed-git/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+
+  dangling-cname-host:
+    image: nginx:alpine
+    container_name: colonia-dangling-cname-host
+    ports:
+      - "8082:80"
+    volumes:
+      - ./dangling-cname/github-pages-404.html:/usr/share/nginx/html/github-pages-404.html:ro
+      - ./dangling-cname/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped

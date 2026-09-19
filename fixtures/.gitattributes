@@ -1,0 +1,5 @@
+# Keep the GitHub Pages fingerprint byte-identical across checkouts.
+fixtures/dangling-cname/github-pages-404.html -text
+# Fixture git metadata must stay intact.
+fixtures/exposed-git/git-dir/** -text
+fixtures/exposed-git/secret-config.txt text eol=lf

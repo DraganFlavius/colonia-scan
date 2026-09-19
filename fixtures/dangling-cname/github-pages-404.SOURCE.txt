@@ -1,0 +1,13 @@
+# Provenance for github-pages-404.html (the byte-exact response body served by dangling-cname-host).
+#
+# IMPORTANT: Do not put this note inside github-pages-404.html. Any added comment
+# would change the body and break the Validator's byte-for-byte fingerprint check.
+# The HTML file is therefore left unmodified; this sibling file records source.
+#
+# Captured via a real live HTTP fetch (not typed from memory).
+# Live URL: https://this-domain-definitely-does-not-exist-colonia-test-xyz.github.io/
+# First captured: 2026-09-19T19:25:43Z (UTC)
+# Re-fetched and verified identical: 2026-09-19T19:42:54Z (UTC)
+# Content-Length: 9115
+# SHA256: 70d613e3acfba24fd2876fcbacaf639e1e111ef4d54baf70761c47673f37d6a3
+# Distinctive fingerprint text: "There isn't a GitHub Pages site here."

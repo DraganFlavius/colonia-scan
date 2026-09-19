@@ -1,0 +1,24 @@
+# Colonia Milestone 1 — local hostname mappings
+# =============================================================================
+# Cursor / agents cannot edit system hosts files. Add these entries yourself.
+#
+# WSL (Linux side):
+#   sudo tee -a /etc/hosts <<'EOF'
+#   127.0.0.1 git-exposed.colonia.test
+#   127.0.0.1 dangling.colonia.test
+#   EOF
+#
+# Windows (host, used by Windows-side tools and often by WSL mirrored networking):
+#   File: C:\Windows\System32\drivers\etc\hosts
+#   Edit as Administrator, then append the two lines below.
+# =============================================================================
+
+127.0.0.1 git-exposed.colonia.test
+127.0.0.1 dangling.colonia.test
+
+# After mapping, fixtures are reachable as:
+#   http://git-exposed.colonia.test:8081/.git/HEAD
+#   http://dangling.colonia.test:8082/
+# Or without hosts entries (always works):
+#   http://localhost:8081/.git/HEAD
+#   http://localhost:8082/
