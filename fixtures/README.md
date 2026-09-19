@@ -27,11 +27,27 @@ Expected:
 - Port 8081: `ref: refs/heads/master` (or `main`, depending on the fixture repo’s default branch)
 - Port 8082: HTTP 404 with the GitHub Pages missing-site HTML fingerprint
 
+Local verification gate (same checks CI should trust for Milestone 1):
+
+```bash
+bash fixtures/verify.sh
+```
+
 Stop with:
 
 ```bash
 docker compose -f fixtures/docker-compose.yml down
 ```
+
+### Dangling-CNAME 404 body provenance
+
+The response body is `dangling-cname/github-pages-404.html`. It was captured via a
+**real live HTTP fetch** (not typed from memory) from
+`https://this-domain-definitely-does-not-exist-colonia-test-xyz.github.io/` on
+`2026-09-19T19:25:43Z` (UTC), and re-verified identical on `2026-09-19T19:42:54Z`.
+See `dangling-cname/github-pages-404.SOURCE.txt`. A comment was intentionally
+**not** embedded inside the HTML file — that would change bytes and break the
+Validator fingerprint.
 
 ## Hostnames
 
