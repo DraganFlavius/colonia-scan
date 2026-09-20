@@ -6,8 +6,10 @@
 //! alone. Milestone 1: takeover fingerprint confirmation and exposed-`.git`
 //! detection. Milestone 2: [`response_hygiene`], [`known_paths`] (data-
 //! driven path fingerprints — complementary to, and separate from,
-//! [`check_exposed_git`]), and [`dns_hygiene`] (SPF/DMARC via
-//! `colonia_common::recon_contract::DnsResolve`).
+//! [`check_exposed_git`]), [`dns_hygiene`] (SPF/DMARC via
+//! `colonia_common::recon_contract::DnsResolve`), and [`tls_health`]
+//! (certificate expiry / trust + deprecated TLS versions via reqwest's
+//! rustls `TlsInfo`).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -40,6 +42,7 @@ mod fingerprints;
 mod known_paths;
 mod path_fingerprints;
 pub mod response_hygiene;
+mod tls_health;
 
 pub use dns_hygiene::{
     REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, check_dns_hygiene,
@@ -50,6 +53,11 @@ pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE
 pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
     check_open_redirect, check_response_hygiene, check_security_headers,
+};
+pub use tls_health::{
+    EXPIRY_WARN_WITHIN_DAYS, ObservedTlsVersion, REASON_CERT_CHAIN_INVALID, REASON_CERT_EXPIRED,
+    REASON_CERT_EXPIRES_SOON, REASON_CERT_SELF_SIGNED, REASON_TLS_DEPRECATED_PROTOCOL,
+    TlsHandshakeObservation, check_tls_health, evaluate_tls_health,
 };
 
 use std::sync::LazyLock;

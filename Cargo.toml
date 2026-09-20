@@ -73,3 +73,8 @@ hex = "0.4"
 # zlib git objects) inside an `HttpReplayProof`'s `String` fields, which
 # must stay valid UTF-8.
 base64 = "0.22"
+# colonia-validator TLS health: parse leaf-certificate NotAfter / issuer /
+# subject from the DER bytes reqwest's rustls `TlsInfo` already returns.
+# rustls/reqwest expose the leaf DER and negotiated protocol version but
+# not certificate calendar dates — this is the only new TLS-related dep.
+x509-parser = "0.18"
