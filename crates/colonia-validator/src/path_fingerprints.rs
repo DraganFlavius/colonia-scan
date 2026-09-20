@@ -124,7 +124,10 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         extra_body_signatures: OPENAPI_EXTRA,
     },
     // ---- directory listing ----
-    // nginx/Apache autoindex markers (fixture: /listing/).
+    // nginx autoindex only (fixture: /listing/ with autoindex on). The
+    // `<hr><pre>` / `</pre><hr>` sandwich is nginx's markup; Apache's
+    // FancyIndexing / autoindex HTML does not use this shape — do not treat
+    // this fingerprint as covering Apache.
     PathFingerprint {
         path: "/listing/",
         service_name: "Directory listing",
