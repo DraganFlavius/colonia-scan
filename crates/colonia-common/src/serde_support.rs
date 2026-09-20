@@ -30,3 +30,51 @@ where
         .try_into()
         .map_err(|_| D::Error::custom(format!("expected exactly {N} bytes, got {len}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Wrapper {
+        #[serde(with = "crate::serde_support")]
+        bytes: [u8; 64],
+    }
+
+    /// A too-short byte array must be rejected as a clean `serde_json`
+    /// error, not a panic — this is exactly the input shape an attacker
+    /// controls when a `ScopeToken` or `SignedArtifact` is deserialized
+    /// from untrusted JSON.
+    #[test]
+    fn too_short_array_is_a_clean_error_not_a_panic() {
+        let short_array: Vec<u8> = (0u8..63).collect();
+        let json = serde_json::json!({ "bytes": short_array }).to_string();
+
+        let result = std::panic::catch_unwind(|| serde_json::from_str::<Wrapper>(&json));
+
+        let err = result
+            .expect("deserialization must not panic")
+            .expect_err("63 bytes must not satisfy a [u8; 64] field");
+        assert!(
+            err.to_string().contains("expected exactly 64 bytes, got 63"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    /// A too-long byte array must likewise be rejected cleanly, not panic.
+    #[test]
+    fn too_long_array_is_a_clean_error_not_a_panic() {
+        let long_array: Vec<u8> = (0u8..=64).collect(); // 65 bytes
+        let json = serde_json::json!({ "bytes": long_array }).to_string();
+
+        let result = std::panic::catch_unwind(|| serde_json::from_str::<Wrapper>(&json));
+
+        let err = result
+            .expect("deserialization must not panic")
+            .expect_err("65 bytes must not satisfy a [u8; 64] field");
+        assert!(
+            err.to_string().contains("expected exactly 64 bytes, got 65"),
+            "unexpected error message: {err}"
+        );
+    }
+}
