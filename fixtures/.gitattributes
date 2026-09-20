@@ -61,3 +61,6 @@ known-paths/** text eol=lf
 # as well as `text`, so both must be unset here -- `-text` alone would
 # leave `eol: lf` in force and could still rewrite the capture.
 known-paths/phpmyadmin-index.html -text -eol
+# Real PKZIP sample for the zip body_magic integration test (binary).
+known-paths/sample-backup.zip -text -eol
+

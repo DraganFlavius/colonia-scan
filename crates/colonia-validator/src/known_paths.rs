@@ -291,6 +291,53 @@ mod tests {
         assert_eq!(candidates[0].confidence, Confidence::Confirmed);
     }
 
+    #[tokio::test]
+    async fn realistic_compressed_zip_body_is_flagged_via_raw_bytes() {
+        // Real PKZIP from Compress-Archive: hundreds of bytes, not valid UTF-8
+        // after the local-file header. Proves we match on response.bytes(), not
+        // a lossy UTF-8 decode that would corrupt the compressed stream.
+        const REAL_ZIP: &[u8] = include_bytes!("../../../fixtures/known-paths/sample-backup.zip");
+        assert!(
+            REAL_ZIP.len() > 200,
+            "fixture zip must be a realistic multi-hundred-byte archive, got {}",
+            REAL_ZIP.len()
+        );
+        assert_eq!(&REAL_ZIP[..4], &[0x50, 0x4B, 0x03, 0x04]);
+        assert!(
+            REAL_ZIP.iter().any(|&b| b >= 0x80),
+            "fixture zip must contain high bytes from compression (non-ASCII)"
+        );
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backup.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(REAL_ZIP.to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only_zip: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/backup.zip")
+            .collect();
+
+        let candidates = check_known_paths(&host, &http, &token, &only_zip)
+            .await
+            .expect("request should succeed");
+        assert_eq!(
+            candidates.len(),
+            1,
+            "realistic ZIP body must be detected via raw-byte magic"
+        );
+        assert_eq!(
+            candidates[0].finding_draft.vuln_class,
+            VulnClass::ExposedBackupFile
+        );
+    }
+
     // ---- plausible-but-wrong (mirror exposed-git discipline) ------------
 
     #[tokio::test]
