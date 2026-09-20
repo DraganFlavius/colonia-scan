@@ -250,6 +250,7 @@ jobs:
         env:
           COLONIA_RECON_FIXTURE_TESTS: "1"
           COLONIA_PROVER_FIXTURE_TESTS: "1"
+          COLONIA_VALIDATOR_FIXTURE_TESTS: "1"
           COLONIA_CLI_E2E_TESTS: "1"
         run: cargo test --workspace
 
