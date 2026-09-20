@@ -21,6 +21,21 @@ wait_for_http() {
   done
 }
 
+# HTTPS readiness for the self-signed TLS fixture — verification must be
+# off (`-k`) because the leaf is intentionally untrusted.
+wait_for_https_insecure() {
+  local url="$1"
+  local timeout="${2:-15}"
+  local deadline=$((SECONDS + timeout))
+  until curl -skS -o /dev/null "${url}" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "timed out after ${timeout}s waiting for ${url}" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
 # Poll until a command succeeds. Used for Redis/Mongo, which have no HTTP
 # surface — a fixed sleep would flake on a cold image pull the same way
 # the old HTTP sleep did.
@@ -90,10 +105,11 @@ wait_for_http "http://localhost:8085/swagger-ui.html" 15
 wait_for_http "http://localhost:8085/api-docs" 15
 wait_for_http "http://localhost:8085/phpmyadmin/" 15
 wait_for_http "http://localhost:8085/listing/" 15
+wait_for_https_insecure "https://localhost:8543/" 15
 wait_for_cmd 30 "${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING
 # Mongo's first boot (WiredTiger + image pull) is slower than nginx.
 wait_for_cmd 90 "${COMPOSE[@]}" exec -T unauth-mongo-host mongosh --quiet --eval 'db.runCommand({ping:1}).ok'
-echo "[ok] fixture HTTP + Redis + Mongo readiness"
+echo "[ok] fixture HTTP + HTTPS(self-signed) + Redis + Mongo readiness"
 
 # 3) Exposed .git HEAD
 head="$(curl -sS --fail "http://localhost:8081/.git/HEAD")"
@@ -328,6 +344,19 @@ if ! grep -q "readme.txt" <<<"${listing}"; then
   exit 1
 fi
 echo "[ok] /listing/ autoindex"
+
+# 9b) TLS health self-signed fixture (HTTPS :8543)
+# A verifying curl must fail; an insecure curl must succeed and see the body.
+if curl -sS --fail "https://localhost:8543/" >/dev/null 2>&1; then
+  echo "https://localhost:8543/ unexpectedly succeeded with certificate verification ON" >&2
+  exit 1
+fi
+tls_body="$(curl -skS --fail "https://localhost:8543/")"
+if ! grep -q "colonia tls-health self-signed fixture" <<<"${tls_body}"; then
+  echo "tls-health fixture body mismatch: ${tls_body}" >&2
+  exit 1
+fi
+echo "[ok] /tls-health self-signed HTTPS on :8543 (verify fails, -k succeeds)"
 
 # 10) Unauthenticated Redis (protected-mode no, empty requirepass)
 pong="$("${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING | tr -d '\r')"
