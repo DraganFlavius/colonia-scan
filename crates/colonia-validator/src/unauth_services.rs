@@ -7,9 +7,13 @@
 //! no `DROP`, no `SET`, no index writes, no write concern ops — nothing).
 //!
 //! Allowed probes (exhaustive for this module):
-//! - Redis: `PING` (or the documented `INFO` alternative — we use `PING`)
-//! - MongoDB: `hello` / legacy `isMaster` (we send OP_MSG `{hello: 1}`)
+//! - Redis: `PING` only (not `INFO` — INFO returns keyspace/stats we must
+//!   not capture into findings)
+//! - MongoDB: `hello` via OP_MSG `{ hello: 1, $db: "admin" }`
 //! - Elasticsearch: HTTP `GET /` (cluster root metadata)
+//!
+//! Findings record only an `unauthenticated_confirmed` signal — never the
+//! raw response body.
 //!
 //! If a command is not on that list, it does not get sent. Period.
 //!
@@ -44,9 +48,9 @@ pub enum ServiceKind {
     /// Redis. Probe: RESP `PING`. Safe because PING is informational and
     /// never mutates the keyspace (unlike SET/DEL/FLUSHALL/…).
     Redis,
-    /// MongoDB. Probe: OP_MSG `{ hello: 1 }`. Safe because `hello` /
-    /// `isMaster` are handshake/metadata commands with no write side
-    /// effects (unlike insert/update/drop/createIndexes/…).
+    /// MongoDB. Probe: OP_MSG `{ hello: 1, $db: "admin" }`. Safe because
+    /// `hello` / `isMaster` are handshake/metadata commands with no write
+    /// side effects (unlike insert/update/drop/createIndexes/…).
     MongoDb,
     /// Elasticsearch. Probe: HTTP `GET /`. Safe because the root GET returns
     /// cluster/version metadata and does not index, delete, or update
@@ -147,6 +151,11 @@ pub async fn check_unauthenticated_service(
         return Ok(None);
     }
 
+    // Evidence carries only the success signal — never the raw response body.
+    // Handshake replies can include cluster metadata (Elasticsearch), topology
+    // fields (MongoDB), or, if a broader probe were ever used (e.g. Redis INFO),
+    // keyspace stats. We probe PING/hello/GET / only, and still refuse to store
+    // whatever bytes came back beyond the boolean confirmation.
     Ok(Some(Candidate {
         finding_draft: Finding {
             id: Uuid::new_v4(),
@@ -160,12 +169,13 @@ pub async fn check_unauthenticated_service(
                     kind.as_str(),
                     probe_label(kind)
                 )),
-                raw_response: Some(truncate_lossy(response)),
+                raw_response: None,
                 extra: serde_json::json!({
                     "service": kind.as_str(),
                     "port": port,
                     "probe": probe_label(kind),
                     "read_only": true,
+                    "unauthenticated_confirmed": true,
                 }),
             },
         },
@@ -269,16 +279,6 @@ fn build_mongo_hello_op_msg() -> Vec<u8> {
     msg
 }
 
-fn truncate_lossy(bytes: &[u8]) -> String {
-    const MAX: usize = 2048;
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= MAX {
-        text.into_owned()
-    } else {
-        format!("{}…", &text[..MAX])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,14 +327,26 @@ mod tests {
         );
         assert_eq!(candidate.confidence, Confidence::Confirmed);
         assert!(
+            candidate.finding_draft.evidence.raw_response.is_none(),
+            "must not store Redis reply body in evidence"
+        );
+        assert_eq!(
             candidate
                 .finding_draft
                 .evidence
-                .raw_response
-                .as_deref()
-                .is_some_and(|r| r.contains("+PONG")),
-            "evidence should capture PONG, got {:?}",
-            candidate.finding_draft.evidence.raw_response
+                .extra
+                .get("unauthenticated_confirmed")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            candidate
+                .finding_draft
+                .evidence
+                .extra
+                .get("probe")
+                .and_then(|v| v.as_str()),
+            Some("PING")
         );
     }
 
@@ -413,6 +425,37 @@ mod tests {
         assert!(!bytes.windows(6).any(|w| w == b"insert"));
         // opcode 2013 little-endian at offset 12
         assert_eq!(&bytes[12..16], &2013u32.to_le_bytes());
+    }
+
+    /// Golden wire bytes for OP_MSG `{ hello: 1, $db: "admin" }` — catches
+    /// length-prefix / field-order bugs that a live fixture might still answer.
+    #[test]
+    fn mongo_hello_op_msg_exact_wire_bytes() {
+        const EXPECTED: &[u8] = &[
+            // MsgHeader
+            0x34, 0x00, 0x00, 0x00, // messageLength = 52
+            0x01, 0x00, 0x00, 0x00, // requestId = 1
+            0x00, 0x00, 0x00, 0x00, // responseTo = 0
+            0xdd, 0x07, 0x00, 0x00, // opCode = 2013 (OP_MSG)
+            // flagBits
+            0x00, 0x00, 0x00, 0x00, // section kind 0
+            0x00, // BSON document length = 31
+            0x1f, 0x00, 0x00, 0x00, // hello: 1 (int32)
+            0x10, b'h', b'e', b'l', b'l', b'o', 0x00, 0x01, 0x00, 0x00, 0x00,
+            // $db: "admin"
+            0x02, b'$', b'd', b'b', 0x00, 0x06, 0x00, 0x00, 0x00, b'a', b'd', b'm', b'i', b'n',
+            0x00, // string NUL
+            0x00, // document EOO
+        ];
+        assert_eq!(build_mongo_hello_op_msg(), EXPECTED);
+        assert_eq!(ServiceKind::MongoDb.probe_bytes("any-host"), EXPECTED);
+    }
+
+    #[test]
+    fn finding_evidence_does_not_embed_response_body_signal_only() {
+        // Classification helpers may inspect bytes; Finding construction must not
+        // persist them. Covered live by fixture_unauth_redis_ping_is_detected.
+        assert!(ServiceKind::Redis.response_confirms_unauthenticated(b"+PONG\r\n"));
     }
 
     #[test]
