@@ -8,6 +8,7 @@
 use std::net::IpAddr;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 /// The DNS facts gathered for a single host during recon.
@@ -33,14 +34,20 @@ pub struct ReconResult {
 /// user- or attacker-influenced `host`. This trait's job is DNS resolution,
 /// not authorization.
 ///
-/// # `#[allow(async_fn_in_trait)]`
-/// This trait is not used as a trait object (`dyn DnsResolve`) anywhere in
-/// this workspace, and every implementation is expected to run on the same
-/// executor as its caller — so the lack of an auto-`Send` bound on the
-/// returned future (the reason this lint exists) is not a real hazard here.
-/// If a future consumer needs `dyn DnsResolve` or cross-thread futures,
-/// revisit this rather than silencing the lint further.
-#[allow(async_fn_in_trait)]
+/// # `#[async_trait]`, not native `async fn`
+/// This trait used to use plain `async fn` (with
+/// `#[allow(async_fn_in_trait)]`), on the reasoning that nothing in the
+/// workspace needed `dyn DnsResolve`. `colonia-recon`'s `Recon` struct now
+/// does — it's built around dependency injection (`Box<dyn DnsResolve>`,
+/// a real resolver in production, [`FakeDnsResolve`] in tests) specifically
+/// so its test suite never has to make a real DNS query. Native `async fn`
+/// in a trait produces a per-implementation opaque future type, which is
+/// **not object-safe**; `Box<dyn DnsResolve>` does not compile against a
+/// trait defined that way. `#[async_trait]` desugars each `async fn` into
+/// an ordinary method returning `Pin<Box<dyn Future<Output = ...> + Send>>`,
+/// which restores object-safety at the cost of one heap allocation per
+/// call — a non-issue next to the network I/O each call already does.
+#[async_trait]
 pub trait DnsResolve {
     /// Resolves the single CNAME target for `host`, if any. Returns
     /// `Ok(None)` — not an error — when `host` has no CNAME record.
@@ -85,6 +92,7 @@ impl FakeDnsResolve {
 }
 
 #[cfg(feature = "test-support")]
+#[async_trait]
 impl DnsResolve for FakeDnsResolve {
     async fn resolve_cname(&self, host: &str) -> Result<Option<String>> {
         Ok(self.cnames.get(host).cloned())

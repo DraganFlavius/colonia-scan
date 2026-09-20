@@ -63,7 +63,10 @@ Colonia is allowed to touch the network without going through it.
   `resolve_cname` and `resolve_a`, both `async`. A "no CNAME" or "no A
   records" answer is `Ok(None)` / `Ok(vec![])`, not an error. Implementations
   must not do their own scope checking — that's the caller's job, before
-  ever calling into this trait with an untrusted host.
+  ever calling into this trait with an untrusted host. Marked `#[async_trait]`
+  (not plain `async fn`) so it's usable as `Box<dyn DnsResolve>` —
+  `colonia-recon`'s `Recon` struct depends on being able to inject either a
+  real resolver or `FakeDnsResolve` behind one trait-object field.
 - **`FakeDnsResolve`** *(behind the `test-support` feature)* — a
   fill-in-the-blanks fake resolver for tests, so every crate's test suite
   doesn't need to write its own slightly-different one. Configure it with

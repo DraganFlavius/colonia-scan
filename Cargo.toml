@@ -45,3 +45,7 @@ sha2 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 hickory-resolver = "0.26"
 uuid = { version = "1.26", features = ["v4", "serde"] }
+# Only needed to make `colonia_common::recon_contract::DnsResolve` object-safe
+# (`Box<dyn DnsResolve>`) -- see that module's doc comment for why native
+# `async fn`-in-trait isn't enough on its own.
+async-trait = "0.1"
