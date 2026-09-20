@@ -39,3 +39,25 @@ exposed-git/secret-config.txt text eol=lf
 # line, even though every documented/CI invocation uses `bash verify.sh`
 # explicitly and so sidesteps that specific failure mode today.
 verify.sh text eol=lf
+docker-compose.yml text eol=lf
+README.md text eol=lf
+hosts.txt text eol=lf
+# Directory-wide globs, not per-file lists. `git check-attr -a` on a
+# currently-tracked file can look fine while the *next* file added under
+# the same directory inherits core.autocrlf and silently grows CRLF --
+# the same class of bug as the `fixtures/` path-prefix mismatch above.
+# Confirmed 2026-09-20 on this branch: `response-hygiene/brand-new.html`
+# already inherited `text eol=lf` from the glob below, but
+# `known-paths/brand-new.html` and `known-paths/listing/brand-new.txt`
+# were `text: unspecified` / `eol: unspecified` under the old per-file
+# list. `verify.sh` now probes these canary paths so a regression cannot
+# pass just because today's files happen to be listed.
+response-hygiene/** text eol=lf
+known-paths/** text eol=lf
+# Live-captured phpMyAdmin login HTML. Treat as binary so a checkout cannot
+# rewrite it; CSRF tokens inside were frozen (see the sibling SOURCE file)
+# but the rest of the bytes are the captured Apache/PHP response.
+# Later lines override earlier ones, but `known-paths/**` sets `eol=lf`
+# as well as `text`, so both must be unset here -- `-text` alone would
+# leave `eol: lf` in force and could still rewrite the capture.
+known-paths/phpmyadmin-index.html -text -eol

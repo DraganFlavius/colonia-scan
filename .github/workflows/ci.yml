@@ -230,6 +230,11 @@ jobs:
         run: |
           echo "127.0.0.1 git-exposed.colonia.test" | sudo tee -a /etc/hosts
           echo "127.0.0.1 dangling.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 hygiene-good.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 hygiene-bad.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 known-paths.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 redis.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 mongo.colonia.test" | sudo tee -a /etc/hosts
 
       # Brings the fixture stack up and asserts it's genuinely healthy --
       # compose config validity, real HTTP readiness via polling (not a

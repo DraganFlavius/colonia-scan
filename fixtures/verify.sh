@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Local verification gate for Colonia Milestone 1 fixtures.
+# Local verification gate for Colonia Milestone 1 + 2 fixtures.
 # Does not scan any third-party or public internet targets.
 set -euo pipefail
 
 FIXTURE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${FIXTURE_ROOT}/.." && pwd)"
 cd "${REPO_ROOT}"
+COMPOSE=(docker compose -f fixtures/docker-compose.yml)
 
 wait_for_http() {
   local url="$1"
@@ -20,17 +21,78 @@ wait_for_http() {
   done
 }
 
+# Poll until a command succeeds. Used for Redis/Mongo, which have no HTTP
+# surface — a fixed sleep would flake on a cold image pull the same way
+# the old HTTP sleep did.
+wait_for_cmd() {
+  local timeout="$1"
+  shift
+  local deadline=$((SECONDS + timeout))
+  until "$@" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      echo "timed out after ${timeout}s waiting for: $*" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+headers() {
+  # Strip CR so header greps work the same on Git-Bash/Windows curl and Linux.
+  curl -sSI "$@" | tr -d '\r'
+}
+
 echo "== colonia fixtures verify =="
 
 # 1) Compose config must parse
-docker compose -f fixtures/docker-compose.yml config >/dev/null
+"${COMPOSE[@]}" config >/dev/null
 echo "[ok] docker compose config"
 
+# 1b) .gitattributes directory globs must apply to files that do not yet
+# exist. `git check-attr -a` omits unspecified attributes, so a per-file
+# list can look complete on today's tracked files while the next HTML
+# added under known-paths/ silently inherits core.autocrlf. These canary
+# paths are deliberately not tracked.
+assert_git_attr() {
+  local path="$1"
+  local attr="$2"
+  local want="$3"
+  local line value
+  line="$(git check-attr "${attr}" -- "${path}")"
+  value="${line##*: }"
+  if [[ "${value}" != "${want}" ]]; then
+    echo "git check-attr ${attr} ${path}: expected ${want}, got ${value} (${line})" >&2
+    exit 1
+  fi
+}
+assert_git_attr "fixtures/response-hygiene/__eol_canary.html" text set
+assert_git_attr "fixtures/response-hygiene/__eol_canary.html" eol lf
+assert_git_attr "fixtures/known-paths/__eol_canary.html" text set
+assert_git_attr "fixtures/known-paths/__eol_canary.html" eol lf
+assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" text set
+assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" eol lf
+# phpMyAdmin capture stays binary even though it lives under known-paths/**
+assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
+echo "[ok] .gitattributes directory globs apply to new files"
+
 # 2) Ensure stack is up and actually responding (no fixed sleep)
-docker compose -f fixtures/docker-compose.yml up -d
+"${COMPOSE[@]}" up -d
 wait_for_http "http://localhost:8081/.git/HEAD" 15
 wait_for_http "http://localhost:8082/" 15
-echo "[ok] fixture HTTP readiness"
+wait_for_http "http://localhost:8083/" 15
+wait_for_http "http://localhost:8084/" 15
+wait_for_http "http://localhost:8084/cors" 15
+wait_for_http "http://localhost:8084/redirect?url=http://127.0.0.1:9/" 15
+wait_for_http "http://localhost:8085/.env" 15
+wait_for_http "http://localhost:8085/backup.sql.bak" 15
+wait_for_http "http://localhost:8085/actuator/health" 15
+wait_for_http "http://localhost:8085/swagger-ui.html" 15
+wait_for_http "http://localhost:8085/phpmyadmin/" 15
+wait_for_http "http://localhost:8085/listing/" 15
+wait_for_cmd 30 "${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING
+# Mongo's first boot (WiredTiger + image pull) is slower than nginx.
+wait_for_cmd 90 "${COMPOSE[@]}" exec -T unauth-mongo-host mongosh --quiet --eval 'db.runCommand({ping:1}).ok'
+echo "[ok] fixture HTTP + Redis + Mongo readiness"
 
 # 3) Exposed .git HEAD
 head="$(curl -sS --fail "http://localhost:8081/.git/HEAD")"
@@ -85,7 +147,205 @@ if [[ "${actual_sha256}" != "${recorded_sha256}" ]]; then
 fi
 echo "[ok] dangling-cname 404 body matches documented provenance (sha256 ${actual_sha256})"
 
-# 5) Scope sanity: compose file must not reference public scan targets
+# 5) Response-hygiene good host: required headers + cookie flags
+good_hdrs="$(headers "http://localhost:8083/")"
+for h in "Content-Security-Policy" "Strict-Transport-Security" "X-Content-Type-Options" "X-Frame-Options"; do
+  if ! grep -qi "^${h}:" <<<"${good_hdrs}"; then
+    echo "response-hygiene-good-host missing header ${h}:" >&2
+    echo "${good_hdrs}" >&2
+    exit 1
+  fi
+done
+if ! grep -qi "^X-Frame-Options: DENY" <<<"${good_hdrs}"; then
+  echo "response-hygiene-good-host X-Frame-Options is not DENY" >&2
+  exit 1
+fi
+if ! grep -qi "^X-Content-Type-Options: nosniff" <<<"${good_hdrs}"; then
+  echo "response-hygiene-good-host X-Content-Type-Options is not nosniff" >&2
+  exit 1
+fi
+cookie="$(grep -i "^Set-Cookie:" <<<"${good_hdrs}" || true)"
+if [[ -z "${cookie}" ]]; then
+  echo "response-hygiene-good-host missing Set-Cookie" >&2
+  exit 1
+fi
+for attr in Secure HttpOnly "SameSite=Strict"; do
+  if ! grep -qi "${attr}" <<<"${cookie}"; then
+    echo "response-hygiene-good-host Set-Cookie missing ${attr}: ${cookie}" >&2
+    exit 1
+  fi
+done
+echo "[ok] response-hygiene-good-host headers"
+
+# 6) Response-hygiene bad host: those headers must be absent
+bad_hdrs="$(headers "http://localhost:8084/")"
+for h in "Content-Security-Policy" "Strict-Transport-Security" "X-Content-Type-Options" "X-Frame-Options" "Set-Cookie"; do
+  if grep -qi "^${h}:" <<<"${bad_hdrs}"; then
+    echo "response-hygiene-bad-host unexpectedly sent ${h}:" >&2
+    echo "${bad_hdrs}" >&2
+    exit 1
+  fi
+done
+echo "[ok] response-hygiene-bad-host has no hygiene headers"
+
+# 7) Open redirect: Location is the url= value, unchecked
+redir="$(headers "http://localhost:8084/redirect?url=http://127.0.0.1:9/")"
+if ! grep -qi "^HTTP/1.1 302" <<<"${redir}"; then
+  echo "expected 302 from /redirect, got:" >&2
+  echo "${redir}" >&2
+  exit 1
+fi
+if ! grep -qi "^Location: http://127.0.0.1:9/$" <<<"${redir}"; then
+  echo "open-redirect Location was not the raw url= value:" >&2
+  echo "${redir}" >&2
+  exit 1
+fi
+echo "[ok] open-redirect 302 Location echoes url="
+
+# 8) CORS: reflected Origin + credentials (the dangerous pair, not ACAO: *)
+cors="$(headers -H "Origin: https://attacker.colonia.test" "http://localhost:8084/cors")"
+if ! grep -qi "^Access-Control-Allow-Origin: https://attacker.colonia.test$" <<<"${cors}"; then
+  echo "CORS fixture did not reflect Origin:" >&2
+  echo "${cors}" >&2
+  exit 1
+fi
+if ! grep -qi "^Access-Control-Allow-Credentials: true$" <<<"${cors}"; then
+  echo "CORS fixture missing Access-Control-Allow-Credentials: true:" >&2
+  echo "${cors}" >&2
+  exit 1
+fi
+if grep -qi "^Access-Control-Allow-Origin: \*$" <<<"${cors}"; then
+  echo "CORS fixture used ACAO: * ; that is not the dangerous combination under test" >&2
+  exit 1
+fi
+echo "[ok] CORS reflects Origin with credentials"
+
+# 9) Known paths
+env_body="$(curl -sS --fail "http://localhost:8085/.env")"
+if ! grep -q "API_KEY=dummy-not-real-12345" <<<"${env_body}"; then
+  echo "/.env did not contain the dummy API_KEY" >&2
+  exit 1
+fi
+echo "[ok] /.env dummy body"
+
+bak_body="$(curl -sS --fail "http://localhost:8085/backup.sql.bak")"
+if ! grep -q "CREATE TABLE users" <<<"${bak_body}"; then
+  echo "/backup.sql.bak did not look like the dummy dump" >&2
+  exit 1
+fi
+echo "[ok] /backup.sql.bak dummy body"
+
+act_hdrs="$(headers "http://localhost:8085/actuator/health")"
+curl -sS --fail -o "${tmp}" "http://localhost:8085/actuator/health"
+if ! grep -qi "^Content-Type: application/vnd.spring-boot.actuator.v3+json" <<<"${act_hdrs}"; then
+  echo "/actuator/health missing Spring Boot actuator Content-Type:" >&2
+  echo "${act_hdrs}" >&2
+  exit 1
+fi
+if ! cmp -s "${FIXTURE_ROOT}/known-paths/actuator-health.json" "${tmp}"; then
+  echo "/actuator/health body mismatch against actuator-health.json" >&2
+  exit 1
+fi
+act_sha="$(sha256sum "${tmp}" | awk '{print $1}')"
+act_recorded="$(sed -n 's/^# SHA256: \([0-9a-f]\{64\}\)$/\1/p' "${FIXTURE_ROOT}/known-paths/actuator-health.SOURCE.txt")"
+if [[ "${act_sha}" != "${act_recorded}" ]]; then
+  echo "/actuator/health SHA256 ${act_sha} != documented ${act_recorded}" >&2
+  exit 1
+fi
+echo "[ok] /actuator/health fingerprint (${act_sha})"
+
+curl -sS --fail -o "${tmp}" "http://localhost:8085/swagger-ui.html"
+if ! grep -q "<title>Swagger UI</title>" "${tmp}"; then
+  echo "/swagger-ui.html missing <title>Swagger UI</title>" >&2
+  exit 1
+fi
+if ! grep -q 'id="swagger-ui"' "${tmp}"; then
+  echo "/swagger-ui.html missing id=\"swagger-ui\"" >&2
+  exit 1
+fi
+if ! grep -q "swagger-ui-bundle.js" "${tmp}"; then
+  echo "/swagger-ui.html missing swagger-ui-bundle.js" >&2
+  exit 1
+fi
+if ! cmp -s "${FIXTURE_ROOT}/known-paths/swagger-ui.html" "${tmp}"; then
+  echo "/swagger-ui.html body mismatch against captured swagger-ui.html" >&2
+  exit 1
+fi
+sw_sha="$(sha256sum "${tmp}" | awk '{print $1}')"
+sw_recorded="$(sed -n 's/^# SHA256: \([0-9a-f]\{64\}\)$/\1/p' "${FIXTURE_ROOT}/known-paths/swagger-ui.SOURCE.txt")"
+if [[ "${sw_sha}" != "${sw_recorded}" ]]; then
+  echo "/swagger-ui.html SHA256 ${sw_sha} != documented ${sw_recorded}" >&2
+  exit 1
+fi
+echo "[ok] /swagger-ui.html fingerprint (${sw_sha})"
+
+curl -sS --fail -o "${tmp}" "http://localhost:8085/phpmyadmin/"
+for sig in '<title>phpMyAdmin</title>' 'pma_username' 'pma_password' 'version:"5.2.3"'; do
+  if ! grep -q "${sig}" "${tmp}"; then
+    echo "/phpmyadmin/ missing signature ${sig}" >&2
+    exit 1
+  fi
+done
+if ! cmp -s "${FIXTURE_ROOT}/known-paths/phpmyadmin-index.html" "${tmp}"; then
+  echo "/phpmyadmin/ body mismatch against captured phpmyadmin-index.html" >&2
+  exit 1
+fi
+pma_sha="$(sha256sum "${tmp}" | awk '{print $1}')"
+pma_recorded="$(sed -n 's/^# SHA256: \([0-9a-f]\{64\}\)$/\1/p' "${FIXTURE_ROOT}/known-paths/phpmyadmin-index.SOURCE.txt")"
+if [[ "${pma_sha}" != "${pma_recorded}" ]]; then
+  echo "/phpmyadmin/ SHA256 ${pma_sha} != documented ${pma_recorded}" >&2
+  exit 1
+fi
+echo "[ok] /phpmyadmin/ fingerprint (${pma_sha})"
+
+listing="$(curl -sS --fail "http://localhost:8085/listing/")"
+if ! grep -qi "Index of" <<<"${listing}"; then
+  echo "/listing/ is not an nginx autoindex page" >&2
+  exit 1
+fi
+if ! grep -q "readme.txt" <<<"${listing}"; then
+  echo "/listing/ autoindex did not include readme.txt" >&2
+  exit 1
+fi
+echo "[ok] /listing/ autoindex"
+
+# 10) Unauthenticated Redis (protected-mode no, empty requirepass)
+pong="$("${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING | tr -d '\r')"
+if [[ "${pong}" != "PONG" ]]; then
+  echo "redis PING expected PONG, got ${pong}" >&2
+  exit 1
+fi
+requirepass="$("${COMPOSE[@]}" exec -T unauth-redis-host redis-cli CONFIG GET requirepass | tr -d '\r')"
+# CONFIG GET prints the key on one line and the value on the next. Empty value = no password.
+if ! grep -q "^requirepass$" <<<"${requirepass}"; then
+  echo "unexpected redis CONFIG GET requirepass: ${requirepass}" >&2
+  exit 1
+fi
+if grep -v "^requirepass$" <<<"${requirepass}" | grep -q '[^[:space:]]'; then
+  echo "redis requirepass is not empty (fixture must be unauthenticated): ${requirepass}" >&2
+  exit 1
+fi
+protected="$("${COMPOSE[@]}" exec -T unauth-redis-host redis-cli CONFIG GET protected-mode | tr -d '\r')"
+if ! grep -qx "no" <<<"${protected}"; then
+  echo "redis protected-mode is not no: ${protected}" >&2
+  exit 1
+fi
+echo "[ok] unauth redis PING + empty requirepass + protected-mode no"
+
+# 11) Unauthenticated MongoDB (no authenticated users)
+mongo_ping="$("${COMPOSE[@]}" exec -T unauth-mongo-host mongosh --quiet --eval 'db.runCommand({ping:1}).ok' | tr -d '\r')"
+if [[ "${mongo_ping}" != "1" ]]; then
+  echo "mongo ping.ok expected 1, got ${mongo_ping}" >&2
+  exit 1
+fi
+mongo_users="$("${COMPOSE[@]}" exec -T unauth-mongo-host mongosh --quiet --eval 'db.runCommand({connectionStatus:1}).authInfo.authenticatedUsers.length' | tr -d '\r')"
+if [[ "${mongo_users}" != "0" ]]; then
+  echo "mongo authenticatedUsers.length expected 0, got ${mongo_users}" >&2
+  exit 1
+fi
+echo "[ok] unauth mongo ping + zero authenticated users"
+
+# 12) Scope sanity: compose file must not reference public scan targets
 compose="${FIXTURE_ROOT}/docker-compose.yml"
 for f in hackthebox tryhackme bugcrowd hackerone; do
   if grep -qi "${f}" "${compose}"; then

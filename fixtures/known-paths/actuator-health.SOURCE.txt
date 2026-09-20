@@ -1,0 +1,36 @@
+# Provenance for actuator-health.json (body of GET /actuator/health).
+#
+# IMPORTANT: Do not put this note inside actuator-health.json. Any added
+# comment would change the JSON and break the fingerprint.
+#
+# Spring Boot's default /actuator/health (show-details=never, the factory
+# default) returns HTTP 200 and the compact JSON object {"status":"UP"}.
+# That is not typed from memory:
+#
+# - Spring Boot 3.5.0 REST docs for the health endpoint
+#   (https://docs.spring.io/spring-boot/3.5.0/api/rest/actuator/health.html,
+#   fetched 2026-09-20) document the response shape, with `status` as the
+#   overall Health status string. The docs pretty-print a *detailed*
+#   example (show-details=always); the default live response omits
+#   `components`.
+# - A published live capture of a default Spring Boot 3 app
+#   (INNOQ, 2025-01-08, https://www.innoq.com/en/blog/2025/04/spring-boot-actuator-endpoints/)
+#   shows the exact on-the-wire body as:
+#
+#     HTTP/1.1 200
+#     Content-Type: application/vnd.spring-boot.actuator.v3+json
+#     { "status": "UP" }
+#
+#   (pretty-printed in the article's listing; Jackson's default compact
+#   serialization, which is what a real actuator emits, is {"status":"UP"}
+#   with no spaces). This fixture stores that compact form.
+#
+# A full Spring Boot process is not part of this compose stack — only the
+# health-endpoint fingerprint is. nginx sets the same Content-Type the
+# live capture recorded.
+#
+# Captured/recorded: 2026-09-20
+# Bytes: 16 (compact JSON plus a trailing LF)
+# SHA256: 27b3d68acecfc5e2b7d581a21fd69ca265b16684c5447c285521ace100001ae0
+# Distinctive fingerprint text: {"status":"UP"}
+# Distinctive Content-Type: application/vnd.spring-boot.actuator.v3+json

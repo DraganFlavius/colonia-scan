@@ -41,3 +41,40 @@ pub struct TakeoverFingerprint {
     pub http_status: Option<u16>,
     pub body_signature: &'static str,
 }
+
+/// A known-path fingerprint: "if `GET path` returns a body containing
+/// `body_signature` (and every `extra_body_signatures` marker, and, if
+/// present, matching `http_status`), this is `service_name` exposed on
+/// that path".
+///
+/// All fields are `'static` because these values are compiled-in constants
+/// (the fingerprint database built on top of this type lives in
+/// `colonia-validator`), not user-supplied data.
+///
+/// `body_signature` must be a **stable** product marker — a title tag, a
+/// version-string *format*, a login-form field name. It must not be a
+/// request-varying value such as a CSRF token. phpMyAdmin rotates `token`
+/// and `set_session` on every GET; a signature built from the frozen
+/// fixture zeros would miss every live instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathFingerprint {
+    pub path: &'static str,
+    pub service_name: &'static str,
+    pub http_status: Option<u16>,
+    pub body_signature: &'static str,
+    /// Additional stable markers that must all be present. Empty when
+    /// `body_signature` alone is sufficient.
+    pub extra_body_signatures: &'static [&'static str],
+}
+
+impl PathFingerprint {
+    /// True when `body` contains [`Self::body_signature`] and every extra
+    /// stable marker. This is a plain substring check, not a regex.
+    pub fn matches_body(&self, body: &str) -> bool {
+        body.contains(self.body_signature)
+            && self
+                .extra_body_signatures
+                .iter()
+                .all(|marker| body.contains(*marker))
+    }
+}

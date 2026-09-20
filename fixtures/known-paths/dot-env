@@ -1,0 +1,7 @@
+# Dummy credentials for the Colonia Milestone 2 known-paths fixture.
+# NOT real secrets. The file is served as /.env over HTTP on purpose.
+APP_ENV=local
+APP_DEBUG=true
+API_KEY=dummy-not-real-12345
+DATABASE_URL=postgres://colonia:dummy-not-real@localhost:5432/colonia
+AWS_SECRET_ACCESS_KEY=dummy-not-real-aws-key
