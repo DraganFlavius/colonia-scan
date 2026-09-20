@@ -56,7 +56,8 @@ mod tests {
             .expect("deserialization must not panic")
             .expect_err("63 bytes must not satisfy a [u8; 64] field");
         assert!(
-            err.to_string().contains("expected exactly 64 bytes, got 63"),
+            err.to_string()
+                .contains("expected exactly 64 bytes, got 63"),
             "unexpected error message: {err}"
         );
     }
@@ -73,7 +74,8 @@ mod tests {
             .expect("deserialization must not panic")
             .expect_err("65 bytes must not satisfy a [u8; 64] field");
         assert!(
-            err.to_string().contains("expected exactly 64 bytes, got 65"),
+            err.to_string()
+                .contains("expected exactly 64 bytes, got 65"),
             "unexpected error message: {err}"
         );
     }

@@ -147,7 +147,9 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let proof = sample_proof();
         let artifact = SignedArtifact::sign(sample_finding(), &proof, &signing_key);
-        artifact.verify().expect("freshly signed artifact must verify");
+        artifact
+            .verify()
+            .expect("freshly signed artifact must verify");
 
         let json = artifact.to_json().expect("artifact must serialize to JSON");
         let round_tripped =

@@ -1,0 +1,202 @@
+name: CI
+
+# Runs on every PR (targeting any branch) and on every push to `main`.
+# `main` is protected — nothing lands there without this workflow passing.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel superseded runs on the same PR/branch so we don't burn CI minutes
+# re-checking a commit nobody cares about anymore.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned to the exact MSRV declared in `[workspace.package].rust-version`
+  # in the root Cargo.toml. This is intentionally an exact version, not
+  # `stable` — CI must fail the moment someone (accidentally or not) writes
+  # code that needs a newer compiler than what the workspace promises to
+  # support. If the MSRV in Cargo.toml ever changes, this line must be
+  # updated in the same PR.
+  RUST_TOOLCHAIN: "1.85.0"
+
+jobs:
+  fmt:
+    name: cargo fmt --check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: cargo clippy (deny warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Cache cargo registry, git index, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-clippy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-clippy-
+
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache cargo registry, git index, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-test-
+
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+  audit:
+    name: cargo audit (known-vulnerable dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deliberately NOT the pinned MSRV toolchain. This job never builds or
+      # tests colonia itself -- cargo-audit only reads Cargo.lock as data --
+      # so the workspace's MSRV floor is irrelevant here. What *does*
+      # matter is that cargo-audit's own binary can be compiled at all: the
+      # latest cargo-audit (0.22.2) requires rustc 1.88+, newer than our
+      # 1.85.0 MSRV. Pinning this job to 1.85.0 (as originally written)
+      # made `cargo install cargo-audit` itself fail outright, before the
+      # security check ever ran -- floating `stable` is what fixes that,
+      # not a weaker check.
+      - name: Install stable Rust toolchain (for building cargo-audit only)
+        uses: dtolnay/rust-toolchain@stable
+
+      # cargo-audit itself is a separate binary from a separate crate, so it
+      # gets its own cache key — its own compile time shouldn't be tied to
+      # Cargo.lock changes in this workspace.
+      - name: Cache cargo-audit binary
+        id: cache-cargo-audit
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-bin-v2
+
+      - name: Install cargo-audit
+        if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked
+
+      # RustSec's advisory database is fetched fresh every run by design —
+      # caching it would mean CI could stay green against a dependency that
+      # was disclosed vulnerable yesterday. That defeats the entire point
+      # of this job on a security product.
+      - name: cargo audit
+        run: cargo audit
+
+  deny:
+    name: cargo deny (bans, licenses, duplicates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same reasoning as the `audit` job above: cargo-deny only reads
+      # Cargo.lock/Cargo.toml as data, never compiles colonia, so it isn't
+      # tied to our MSRV. The latest cargo-deny (0.20.2) requires rustc
+      # 1.88+, so pinning this job to our 1.85.0 MSRV broke `cargo install
+      # cargo-deny` itself, before `cargo deny check` ever ran.
+      - name: Install stable Rust toolchain (for building cargo-deny only)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo-deny binary
+        id: cache-cargo-deny
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-deny-bin-v2
+
+      - name: Install cargo-deny
+        if: steps.cache-cargo-deny.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --locked
+
+      - name: cargo deny check
+        run: cargo deny check
+
+  stable:
+    name: cargo fmt/clippy/test (floating stable toolchain)
+    runs-on: ubuntu-latest
+    # Everything else in this workflow is deliberately pinned to the exact
+    # MSRV (1.85.0) so CI catches code that silently needs a newer
+    # compiler than the workspace promises to support. But nothing in CI
+    # was testing the toolchain contributors actually develop against day
+    # to day (1.98.1 locally, as of this writing) -- an MSRV-only gate can
+    # stay green while something only works on old rustc by accident, or
+    # miss a future-stable regression entirely. This job runs the same
+    # three checks as the pinned `fmt`/`clippy`/`test` jobs, but against
+    # whatever `stable` actually is today. Both this job and the pinned
+    # 1.85.0 jobs must pass -- this is additive, not a replacement.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install floating stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry, git index, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-stable-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-stable-
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test --workspace
+        run: cargo test --workspace

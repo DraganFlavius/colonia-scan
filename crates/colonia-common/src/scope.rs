@@ -76,7 +76,11 @@ impl ScopeToken {
     /// with no other fields present. Both [`ScopeToken::sign_new`] and
     /// [`ScopeToken::verify_signature`] must use this same function, or
     /// verification will (correctly) fail.
-    fn signing_bytes(domains: &[String], issued_at: DateTime<Utc>, expires_at: DateTime<Utc>) -> Vec<u8> {
+    fn signing_bytes(
+        domains: &[String],
+        issued_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Vec<u8> {
         #[derive(Serialize)]
         struct SignedPayload<'a> {
             domains: &'a [String],
