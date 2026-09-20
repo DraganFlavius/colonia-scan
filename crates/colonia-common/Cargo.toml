@@ -17,6 +17,9 @@ sha2 = { workspace = true }
 # `rand_core` is layered on top of the workspace-pinned ed25519-dalek only to
 # enable `SigningKey::generate` for the dev/test keygen helper below.
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
+# Makes `recon_contract::DnsResolve` dyn-safe (`Box<dyn DnsResolve>`) despite
+# its methods being `async fn`. See that module's doc comment for why.
+async-trait = { workspace = true }
 # Not a workspace dependency: used *only* by `scope::generate_dev_keypair`
 # (test/Milestone-1-dev helper). ed25519-dalek's `rand_core` feature needs an
 # infallible `CryptoRng`; `rand::rng()` (ThreadRng) is the crate's own
