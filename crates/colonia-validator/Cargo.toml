@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Turns colonia-recon output into candidate findings for Colonia: takeover confirmation, exposed-.git detection, response-hygiene, and known-path checks."
+description = "Turns colonia-recon output into candidate findings for Colonia: takeover confirmation, exposed-.git detection, response-hygiene, known-path, and DNS-hygiene checks."
 
 [dependencies]
 colonia-common = { path = "../colonia-common" }
@@ -19,3 +19,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 wiremock = { workspace = true }
+# Self dev-dependency trick: turns on colonia-common's `test-support`
+# feature (exposing `FakeDnsResolve`) for this crate's tests only.
+colonia-common = { path = "../colonia-common", features = ["test-support"] }

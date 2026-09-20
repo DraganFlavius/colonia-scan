@@ -4,9 +4,10 @@
 //! Independent checks live here. Each only produces a `Candidate` when it
 //! has *directly* confirmed the issue, never from a single heuristic signal
 //! alone. Milestone 1: takeover fingerprint confirmation and exposed-`.git`
-//! detection. Milestone 2: [`response_hygiene`] and [`known_paths`] (data-
+//! detection. Milestone 2: [`response_hygiene`], [`known_paths`] (data-
 //! driven path fingerprints — complementary to, and separate from,
-//! [`check_exposed_git`]).
+//! [`check_exposed_git`]), and [`dns_hygiene`] (SPF/DMARC via
+//! `colonia_common::recon_contract::DnsResolve`).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -34,11 +35,15 @@
 //! parameters, checks scope itself, and does not skip that check just
 //! because an upstream caller (in the real pipeline) probably already did.
 
+mod dns_hygiene;
 mod fingerprints;
 mod known_paths;
 mod path_fingerprints;
 pub mod response_hygiene;
 
+pub use dns_hygiene::{
+    REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, check_dns_hygiene,
+};
 pub use fingerprints::DEFAULT_FINGERPRINTS;
 pub use known_paths::check_known_paths;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
