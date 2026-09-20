@@ -92,6 +92,35 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
+      # The root verify.sh has no Rust test of its own (it's a bash
+      # script, not a crate) and this repo has no local bash to dry-run it
+      # against -- this is genuinely its only real test. Exercises three
+      # things for real, not by code review alone: it's syntactically
+      # valid, it produces a correct FAIL exit code against files that
+      # don't exist, and its "skip rebuilding if the binary is already
+      # newer than its source" logic actually skips the rebuild (confirmed
+      # by the binary's mtime being unchanged across two runs, not by
+      # timing, which would be flaky).
+      - name: Smoke-test root verify.sh
+        run: |
+          bash -n verify.sh
+          if ./verify.sh does-not-exist.json does-not-exist.sig does-not-exist.pub; then
+            echo "expected verify.sh to fail against nonexistent artifact/signature/pubkey files" >&2
+            exit 1
+          fi
+          test -x target/release/colonia-verify
+          before="$(stat -c %Y target/release/colonia-verify)"
+          if ./verify.sh does-not-exist.json does-not-exist.sig does-not-exist.pub; then
+            echo "expected the second run to fail the same way" >&2
+            exit 1
+          fi
+          after="$(stat -c %Y target/release/colonia-verify)"
+          if [[ "${before}" != "${after}" ]]; then
+            echo "verify.sh rebuilt target/release/colonia-verify on its second run even though nothing changed" >&2
+            exit 1
+          fi
+          echo "[ok] verify.sh: valid syntax, correct FAIL exit code, rebuild-skip logic confirmed via unchanged binary mtime"
+
   audit:
     name: cargo audit (known-vulnerable dependencies)
     runs-on: ubuntu-latest
