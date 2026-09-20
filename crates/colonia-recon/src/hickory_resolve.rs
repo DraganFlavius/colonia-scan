@@ -11,6 +11,7 @@ use colonia_common::recon_contract::DnsResolve;
 use hickory_resolver::config::ResolveHosts;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::rr::rdata::TXT;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{Resolver, TokioResolver};
 
@@ -77,6 +78,18 @@ fn is_no_records(err: &NetError) -> bool {
     )
 }
 
+/// Reassemble one TXT RDATA value per RFC 1035 §3.3.14: concatenate every
+/// `<character-string>` in the record **with no added separator**. SPF (and
+/// similar) records are sometimes split across character-strings for length;
+/// inserting a space/comma between chunks would corrupt the policy string.
+fn concatenate_txt_character_strings(txt: &TXT) -> String {
+    let mut out = String::new();
+    for chunk in txt.txt_data.iter() {
+        out.push_str(&String::from_utf8_lossy(chunk));
+    }
+    out
+}
+
 #[async_trait]
 impl DnsResolve for HickoryResolve {
     async fn resolve_cname(&self, host: &str) -> Result<Option<String>> {
@@ -117,15 +130,57 @@ impl DnsResolve for HickoryResolve {
                 .answers()
                 .iter()
                 .filter_map(|record| match &record.data {
-                    // Display concatenates character-strings within one TXT
-                    // RR (lossy UTF-8), which matches how SPF/DMARC consumers
-                    // reassemble a single RDATA value.
-                    RData::TXT(txt) => Some(txt.to_string()),
+                    RData::TXT(txt) => Some(concatenate_txt_character_strings(txt)),
                     _ => None,
                 })
                 .collect()),
             Err(err) if is_no_records(&err) => Ok(Vec::new()),
             Err(err) => Err(err).with_context(|| format!("TXT lookup failed for {name}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txt_character_strings_are_concatenated_with_no_separator() {
+        // Construct a single TXT RR whose RDATA is split across two
+        // character-strings — the length-driven split SPF sometimes needs.
+        // A naive join with a space (or comma) would yield a different,
+        // wrong policy string; RFC 1035 §3.3.14 requires bare concatenation.
+        let chunk_a = b"v=spf1 include:_spf";
+        let chunk_b = b".example.com -all";
+        let txt = TXT::from_bytes(vec![chunk_a.as_slice(), chunk_b.as_slice()]);
+
+        assert_eq!(txt.txt_data.len(), 2, "test setup: two character-strings");
+
+        let assembled = concatenate_txt_character_strings(&txt);
+        println!("assembled TXT RDATA = {assembled:?}");
+
+        assert_eq!(
+            assembled, "v=spf1 include:_spf.example.com -all",
+            "character-strings must be concatenated with no added separator"
+        );
+        assert!(
+            !assembled.contains("_spf .example"),
+            "a space was inserted between chunks — that is not RFC 1035 §3.3.14"
+        );
+        assert!(
+            !assembled.contains("_spf,.example"),
+            "a comma was inserted between chunks — that is not RFC 1035 §3.3.14"
+        );
+
+        // Same path resolve_txt uses after a live lookup returns RData::TXT.
+        match RData::TXT(txt) {
+            RData::TXT(inner) => {
+                assert_eq!(
+                    concatenate_txt_character_strings(&inner),
+                    "v=spf1 include:_spf.example.com -all"
+                );
+            }
+            other => panic!("expected RData::TXT, got {other:?}"),
         }
     }
 }
