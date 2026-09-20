@@ -654,6 +654,61 @@ GET http://the-only-real-one/ HTTP/1.1";
         );
     }
 
+    /// Regression coverage for malformed or unexpected bracket shapes: none
+    /// of these may ever cause `strip_bracketed_index_prefix` to consume
+    /// more or less than a genuine `"[<digits>] "` prefix, and none may
+    /// ever let a line reach `extract_get_urls`'s `strip_prefix("GET ")`
+    /// check in a way that extracts something it shouldn't.
+    #[test]
+    fn strip_bracketed_index_prefix_is_safe_against_malformed_brackets() {
+        // Unclosed bracket: no closing `]` at all -- must be left
+        // completely alone, not have some other character mistaken for
+        // the close.
+        assert_eq!(
+            strip_bracketed_index_prefix("[1 GET http://x/ HTTP/1.1"),
+            "[1 GET http://x/ HTTP/1.1"
+        );
+        // Empty index (`[]`) -- digits is empty, must be rejected, not
+        // treated as index "0" or stripped anyway.
+        assert_eq!(
+            strip_bracketed_index_prefix("[] GET http://x/ HTTP/1.1"),
+            "[] GET http://x/ HTTP/1.1"
+        );
+        // Nested/doubled brackets -- `find(']')` locks onto the *first*
+        // `]`, which lands the "digits" span on `"[1"` (not all-digit), so
+        // this must be rejected outright, not partially unwrapped.
+        assert_eq!(
+            strip_bracketed_index_prefix("[[1]] GET http://x/ HTTP/1.1"),
+            "[[1]] GET http://x/ HTTP/1.1"
+        );
+        // A `]` appearing later in the line, with no leading `[` at all --
+        // must never be mistaken for closing a prefix that doesn't exist.
+        assert_eq!(
+            strip_bracketed_index_prefix("GET http://x/1] HTTP/1.1"),
+            "GET http://x/1] HTTP/1.1"
+        );
+        // A bracket pair with nothing after it at all.
+        assert_eq!(strip_bracketed_index_prefix("[1]"), "[1]");
+    }
+
+    /// End-to-end version of the above: fed through the full
+    /// `extract_get_urls` pipeline, none of these malformed-prefix lines
+    /// may ever be extracted as a URL, and the one genuinely well-formed
+    /// line among them must still be extracted correctly.
+    #[test]
+    fn extract_get_urls_rejects_malformed_bracket_prefixed_lines() {
+        let text = "\
+[1 GET http://unclosed-bracket.example/ HTTP/1.1
+[] GET http://empty-index.example/ HTTP/1.1
+[[1]] GET http://nested-brackets.example/ HTTP/1.1
+[1] GET http://the-only-real-one/ HTTP/1.1";
+        assert_eq!(
+            extract_get_urls(text),
+            vec!["http://the-only-real-one/"],
+            "malformed bracket prefixes must never let a line through to extraction"
+        );
+    }
+
     #[tokio::test]
     async fn replay_detects_a_match_and_a_drift() {
         let mock_server = MockServer::start().await;
