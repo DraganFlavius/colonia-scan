@@ -336,12 +336,18 @@ mod tests {
     #[tokio::test]
     async fn exposed_git_out_of_scope_host_is_rejected_and_never_queried() {
         let mock_server = MockServer::start().await;
-        // If check_exposed_git queried this host at all, this mock would
-        // match and serve a "confirmed" response -- its absence from the
-        // received-requests log is what proves the scope check ran first.
+        // `.expect(0)` makes this mock self-enforcing: wiremock verifies
+        // expectations when `mock_server` is dropped at the end of this
+        // test and panics -- failing the test outright -- if it was
+        // matched even once. This does not rely on us remembering to
+        // check `received_requests()` afterwards; if check_exposed_git
+        // queried this host at all, this mock would match (it's a
+        // well-formed "confirmed" response) and the test fails on drop,
+        // independent of the manual assertion below.
         Mock::given(method("GET"))
             .and(path("/.git/HEAD"))
             .respond_with(ResponseTemplate::new(200).set_body_string("ref: refs/heads/master\n"))
+            .expect(0)
             .mount(&mock_server)
             .await;
 
@@ -459,12 +465,18 @@ mod tests {
     #[tokio::test]
     async fn takeover_out_of_scope_host_is_never_queried() {
         let mock_server = MockServer::start().await;
+        // `.expect(0)`: same self-enforcing guard as
+        // `exposed_git_out_of_scope_host_is_rejected_and_never_queried`
+        // above -- wiremock panics on drop if this ever matches, which it
+        // would (it's a well-formed, signature-confirming response) if
+        // check_takeover queried this host at all before the scope check.
         Mock::given(method("GET"))
             .and(path("/"))
             .respond_with(
                 ResponseTemplate::new(404)
                     .set_body_string("<html>There isn't a GitHub Pages site here.</html>"),
             )
+            .expect(0)
             .mount(&mock_server)
             .await;
 
