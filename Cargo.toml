@@ -17,8 +17,14 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# ed25519-dalek 3.0's MSRV; the effective floor for this whole workspace.
-rust-version = "1.85"
+# The effective floor for this whole workspace. Was 1.85 (ed25519-dalek
+# 3.0's MSRV) until `colonia-recon` added `hickory-resolver` 0.26, whose
+# 0.26.3 release (and its transitive `icu_*`/`idna_adapter` dependencies)
+# genuinely requires rustc 1.88 to compile -- confirmed by `cargo test`
+# failing outright on rustc 1.85.0 with "rustc 1.85.0 is not supported by
+# the following packages". 1.88 is the real floor now; declaring anything
+# lower here would be a promise this workspace can no longer keep.
+rust-version = "1.88"
 publish = false
 
 # Single source of truth for third-party dependency versions and feature

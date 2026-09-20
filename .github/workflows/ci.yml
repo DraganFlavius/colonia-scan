@@ -21,7 +21,7 @@ env:
   # code that needs a newer compiler than what the workspace promises to
   # support. If the MSRV in Cargo.toml ever changes, this line must be
   # updated in the same PR.
-  RUST_TOOLCHAIN: "1.85.0"
+  RUST_TOOLCHAIN: "1.88.0"
 
 jobs:
   fmt:
@@ -101,12 +101,9 @@ jobs:
       # Deliberately NOT the pinned MSRV toolchain. This job never builds or
       # tests colonia itself -- cargo-audit only reads Cargo.lock as data --
       # so the workspace's MSRV floor is irrelevant here. What *does*
-      # matter is that cargo-audit's own binary can be compiled at all: the
-      # latest cargo-audit (0.22.2) requires rustc 1.88+, newer than our
-      # 1.85.0 MSRV. Pinning this job to 1.85.0 (as originally written)
-      # made `cargo install cargo-audit` itself fail outright, before the
-      # security check ever ran -- floating `stable` is what fixes that,
-      # not a weaker check.
+      # matter is that cargo-audit's own binary can be compiled at all;
+      # floating `stable` sidesteps having to track cargo-audit's own MSRV
+      # here at all.
       - name: Install stable Rust toolchain (for building cargo-audit only)
         uses: dtolnay/rust-toolchain@stable
 
@@ -139,9 +136,8 @@ jobs:
 
       # Same reasoning as the `audit` job above: cargo-deny only reads
       # Cargo.lock/Cargo.toml as data, never compiles colonia, so it isn't
-      # tied to our MSRV. The latest cargo-deny (0.20.2) requires rustc
-      # 1.88+, so pinning this job to our 1.85.0 MSRV broke `cargo install
-      # cargo-deny` itself, before `cargo deny check` ever ran.
+      # tied to our MSRV -- floating `stable` avoids tracking cargo-deny's
+      # own MSRV here separately.
       - name: Install stable Rust toolchain (for building cargo-deny only)
         uses: dtolnay/rust-toolchain@stable
 
@@ -163,7 +159,7 @@ jobs:
     name: cargo fmt/clippy/test (floating stable toolchain)
     runs-on: ubuntu-latest
     # Everything else in this workflow is deliberately pinned to the exact
-    # MSRV (1.85.0) so CI catches code that silently needs a newer
+    # MSRV (1.88.0) so CI catches code that silently needs a newer
     # compiler than the workspace promises to support. But nothing in CI
     # was testing the toolchain contributors actually develop against day
     # to day (1.98.1 locally, as of this writing) -- an MSRV-only gate can
@@ -171,7 +167,7 @@ jobs:
     # miss a future-stable regression entirely. This job runs the same
     # three checks as the pinned `fmt`/`clippy`/`test` jobs, but against
     # whatever `stable` actually is today. Both this job and the pinned
-    # 1.85.0 jobs must pass -- this is additive, not a replacement.
+    # MSRV jobs must pass -- this is additive, not a replacement.
     steps:
       - uses: actions/checkout@v4
 
