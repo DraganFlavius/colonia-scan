@@ -87,6 +87,7 @@ wait_for_http "http://localhost:8085/.env" 15
 wait_for_http "http://localhost:8085/backup.sql.bak" 15
 wait_for_http "http://localhost:8085/actuator/health" 15
 wait_for_http "http://localhost:8085/swagger-ui.html" 15
+wait_for_http "http://localhost:8085/api-docs" 15
 wait_for_http "http://localhost:8085/phpmyadmin/" 15
 wait_for_http "http://localhost:8085/listing/" 15
 wait_for_cmd 30 "${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING
@@ -278,6 +279,25 @@ if [[ "${sw_sha}" != "${sw_recorded}" ]]; then
   exit 1
 fi
 echo "[ok] /swagger-ui.html fingerprint (${sw_sha})"
+
+curl -sS --fail -o "${tmp}" "http://localhost:8085/api-docs"
+if ! grep -q '"openapi"' "${tmp}"; then
+  echo "/api-docs missing \"openapi\" field" >&2
+  exit 1
+fi
+if ! grep -q '"paths"' "${tmp}"; then
+  echo "/api-docs missing \"paths\" field" >&2
+  exit 1
+fi
+if ! grep -q '"info"' "${tmp}"; then
+  echo "/api-docs missing \"info\" field" >&2
+  exit 1
+fi
+if ! cmp -s "${FIXTURE_ROOT}/known-paths/api-docs.json" "${tmp}"; then
+  echo "/api-docs body mismatch against api-docs.json" >&2
+  exit 1
+fi
+echo "[ok] /api-docs OpenAPI document"
 
 curl -sS --fail -o "${tmp}" "http://localhost:8085/phpmyadmin/"
 for sig in '<title>phpMyAdmin</title>' 'pma_username' 'pma_password' 'version:"5.2.3"'; do

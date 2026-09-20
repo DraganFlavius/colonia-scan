@@ -1,0 +1,20 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Colonia Fixture API",
+    "version": "0.0.0",
+    "description": "Minimal OpenAPI 3 document for the known-paths-host /api-docs fixture. Not a real product API."
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Dummy health",
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    }
+  }
+}

@@ -12,7 +12,7 @@ That warning still applies to every Milestone 2 service below. These containers 
 | `dangling-cname-host` | nginx:alpine | **8082** | `dangling.colonia.test` | Subdomain takeover | HTTP 404 whose body matches the real GitHub Pages “no site here” page byte-for-byte |
 | `response-hygiene-good-host` | nginx:alpine | **8083** | `hygiene-good.colonia.test` | Response hygiene (control) | Same trivial page as the bad host, **with** CSP, HSTS, X-Content-Type-Options, X-Frame-Options: DENY, and a Set-Cookie with Secure / HttpOnly / SameSite=Strict |
 | `response-hygiene-bad-host` | nginx:alpine | **8084** | `hygiene-bad.colonia.test` | Response hygiene, open redirect, CORS | Same trivial page **without** those headers; `/redirect?url=` unchecked 302; `/cors` reflects any `Origin` in `Access-Control-Allow-Origin` **and** sets `Access-Control-Allow-Credentials: true` (the dangerous pair, not `ACAO: *`) |
-| `known-paths-host` | nginx:alpine | **8085** | `known-paths.colonia.test` | Known-path exposure | `/.env`, `/backup.sql.bak`, `/actuator/health`, `/phpmyadmin/`, `/swagger-ui.html`, `/listing/` autoindex |
+| `known-paths-host` | nginx:alpine | **8085** | `known-paths.colonia.test` | Known-path exposure | `/.env`, `/backup.sql.bak`, `/actuator/health`, `/phpmyadmin/`, `/swagger-ui.html`, `/api-docs`, `/listing/` autoindex |
 | `unauth-redis-host` | redis:alpine | **6380** | `redis.colonia.test` | Unauthenticated Redis | `redis-server --protected-mode no` and no password. **Intentionally insecure, local-only.** Host port 6380 avoids clashing with a developer Redis on 6379. |
 | `unauth-mongo-host` | mongo:7 | **27018** | `mongo.colonia.test` | Unauthenticated MongoDB | `mongod --bind_ip_all` with no `--auth` and no `MONGO_INITDB_ROOT_*`. **Intentionally insecure, local-only.** Host port 27018 avoids clashing with a developer mongod on 27017. |
 
@@ -37,6 +37,7 @@ curl http://localhost:8085/.env
 curl http://localhost:8085/actuator/health
 curl http://localhost:8085/phpmyadmin/ | head
 curl http://localhost:8085/swagger-ui.html
+curl http://localhost:8085/api-docs
 curl http://localhost:8085/listing/
 ```
 
@@ -80,8 +81,9 @@ deterministic:
 | `/actuator/health` | Spring Boot 3.5.0 health-endpoint docs + a published live capture of the default compact body `{"status":"UP"}` (`application/vnd.spring-boot.actuator.v3+json`) | See `known-paths/actuator-health.SOURCE.txt` |
 | `/phpmyadmin/` | Live `GET /` against `phpmyadmin:latest` 5.2.3 (image digest in the SOURCE file), 2026-09-20 | CSRF `token` / `set_session` rotate per request; those two fields were frozen to zeros. Static signatures (`<title>phpMyAdmin</title>`, `pma_username`, `pma_password`, `version:"5.2.3"`) are asserted as well as SHA-256 of the snapshot. See `known-paths/phpmyadmin-index.SOURCE.txt` |
 | `/swagger-ui.html` | Live `GET /` against `swaggerapi/swagger-ui:latest` (image digest in the SOURCE file), 2026-09-20 | Static per image. See `known-paths/swagger-ui.SOURCE.txt` |
+| `/api-docs` | Minimal OpenAPI 3.0.3 document authored to the OpenAPI Object shape (`openapi` + `info` + `paths`) | See `known-paths/api-docs.SOURCE.txt`. Not a live springdoc capture. |
 | `/.env`, `/backup.sql.bak` | Dummy files invented for this fixture | Not product fingerprints; dummy values only (`dummy-not-real-…`) |
-| `/listing/` | nginx `autoindex on`, same pattern as Milestone 1 `exposed-git/nginx.conf` | Directory listing is the finding |
+| `/listing/` | nginx `autoindex on`, same pattern as Milestone 1 `exposed-git/nginx.conf` | Directory listing is the finding. **nginx-only** markup; not Apache FancyIndexing. |
 
 ## Hostnames
 

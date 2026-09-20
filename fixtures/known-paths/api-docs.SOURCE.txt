@@ -1,0 +1,15 @@
+# Provenance for api-docs.json (body of GET /api-docs).
+#
+# This is a minimal OpenAPI Specification 3.0.x document authored for the
+# fixture — not a live springdoc/capture of a third-party host. Shape checked
+# against the OpenAPI 3.0.3 schema requirements for an OpenAPI Object:
+#   - required field "openapi" (semver string)
+#   - required field "info" (Info Object with title + version)
+#   - required field "paths" (Paths Object; may be empty in the spec, here
+#     contains one dummy /health GET for realism)
+#
+# Spec reference: https://spec.openapis.org/oas/v3.0.3.html#openapi-object
+# Written: 2026-09-20
+#
+# Scanner signatures use the JSON keys "openapi" and "paths" (stable field
+# names), not a pinned "3.0.3" exact-match beyond what the document carries.

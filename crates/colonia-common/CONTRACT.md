@@ -165,16 +165,21 @@ not invent a second candidate pipeline.
   takeover only.**
 - **`PathFingerprint`** — one entry in a known-path fingerprint database:
   "if `GET path` returns a body containing `body_signature` (and every
-  `extra_body_signatures` marker, and optionally matching `http_status`),
-  it's `service_name` exposed there."
+  `extra_body_signatures` marker, and optionally matching `http_status`
+  and/or `body_magic`), it's `service_name` exposed there."
   - **`body_signature`** is a stable product marker (title, version-string
     *format*, login field names), never a request-varying CSRF/session
     token.
   - **`extra_body_signatures`** is deliberate: requiring multiple stable
     markers is stricter than a single substring and is the preferred
     Mechanism 2 design (keep it; do not collapse back to one marker).
-  - **`.matches_body(body)`** is the substring check scanners and tests
-    must use.
+    Entries must not repeat `body_signature` in the extras array.
+  - **`body_magic`** (optional raw bytes) is for binary formats. ZIP
+    exposures must match `ZIP_LOCAL_FILE_HEADER_MAGIC` (`PK\x03\x04`), not
+    the printable substring `"PK"`.
+  - **`.matches_bytes(body)`** / **`.matches_body(body)`** are the checks
+    scanners and tests must use (`matches_body` delegates to
+    `matches_bytes`).
   - **Scope: Mechanism 2 (known-path exposure) only.** Do not reuse this
     type for response hygiene, DNS hygiene, TLS, or unauthenticated
     network services — those mechanisms have different evidence shapes and
@@ -182,6 +187,13 @@ not invent a second candidate pipeline.
   - The table that *uses* this type (`DEFAULT_PATH_FINGERPRINTS` in
     `colonia-validator`) is populated incrementally by Mechanism 2
     prompts; this contract defines the type, not the full table.
+  - **Deliberate omission — editor swap files (`index.html~`, `*~`):**
+    not seeded in `DEFAULT_PATH_FINGERPRINTS`. A signature of bare
+    `<html` / `</html>` false-positives on SPA catch-all shells that return
+    the same HTML for every unmatched path. A differential control-path
+    check (fetch a definitely-nonexistent baseline and require the swap
+    path to differ) is not yet in the Mechanism 2 checker; omit until one
+    exists. This is an intentional gap, not an oversight.
 
 ## `proof` — how a candidate gets proven
 

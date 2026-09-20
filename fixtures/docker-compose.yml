@@ -61,6 +61,7 @@ services:
       - ./known-paths/backup.sql.bak:/usr/share/nginx/html/backup.sql.bak:ro
       - ./known-paths/actuator-health.json:/usr/share/nginx/html/actuator/health:ro
       - ./known-paths/swagger-ui.html:/usr/share/nginx/html/swagger-ui.html:ro
+      - ./known-paths/api-docs.json:/usr/share/nginx/html/api-docs:ro
       - ./known-paths/phpmyadmin-index.html:/usr/share/nginx/html/phpmyadmin/index.html:ro
       - ./known-paths/phpmyadmin-index.html:/usr/share/nginx/html/phpmyadmin/index.php:ro
       - ./known-paths/listing:/usr/share/nginx/html/listing:ro

@@ -17,9 +17,10 @@ use uuid::Uuid;
 
 /// `assert_in_scope` once, then GET each fingerprint's path. Flags a
 /// [`Candidate`] only when the optional expected status matches **and**
-/// [`PathFingerprint::matches_body`] succeeds. Network errors on an
+/// [`PathFingerprint::matches_bytes`] succeeds. Network errors on an
 /// individual path are logged and skipped so one dead path cannot abort
-/// the rest of the table.
+/// the rest of the table. Bodies are read as raw bytes so binary magics
+/// (e.g. ZIP local-file headers) are not corrupted by UTF-8 decoding.
 pub async fn check_known_paths(
     host: &str,
     http: &Client,
@@ -47,7 +48,7 @@ pub async fn check_known_paths(
         let status = response.status().as_u16();
         let status_matches = fp.http_status.is_none_or(|expected| status == expected);
 
-        let body = match response.text().await {
+        let body = match response.bytes().await {
             Ok(body) => body,
             Err(err) => {
                 tracing::warn!(
@@ -62,10 +63,11 @@ pub async fn check_known_paths(
 
         // Both signals must agree. Status alone (e.g. a generic 200) is never
         // enough — mirrors check_takeover's CNAME+body discipline.
-        if !status_matches || !fp.matches_body(&body) {
+        if !status_matches || !fp.matches_bytes(&body) {
             continue;
         }
 
+        let body_for_evidence = String::from_utf8_lossy(&body);
         let (vuln_class, severity) = classify(fp);
         out.push(Candidate {
             finding_draft: Finding {
@@ -76,13 +78,16 @@ pub async fn check_known_paths(
                 discovered_at: Utc::now(),
                 evidence: Evidence {
                     raw_request: Some(format!("GET {url}")),
-                    raw_response: Some(truncate_for_evidence(&body)),
+                    raw_response: Some(truncate_for_evidence(&body_for_evidence)),
                     extra: serde_json::json!({
                         "path": fp.path,
                         "service_name": fp.service_name,
                         "http_status": status,
                         "matched_body_signature": fp.body_signature,
                         "matched_extra_body_signatures": fp.extra_body_signatures,
+                        "matched_body_magic": fp.body_magic.map(|m| {
+                            m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+                        }),
                     }),
                 },
             },
@@ -98,9 +103,7 @@ fn classify(fp: &PathFingerprint) -> (VulnClass, Severity) {
         "dotenv" | "dotenv-local" | "dotenv-production" => {
             (VulnClass::ExposedSecretFile, Severity::Critical)
         }
-        "sql-backup" | "zip-backup" | "editor-swap" => {
-            (VulnClass::ExposedBackupFile, Severity::High)
-        }
+        "sql-backup" | "zip-backup" => (VulnClass::ExposedBackupFile, Severity::High),
         "Spring Boot Actuator" | "phpMyAdmin" => (VulnClass::ExposedAdminPanel, Severity::High),
         "Swagger UI" | "OpenAPI docs" => (VulnClass::ExposedApiDocumentation, Severity::Medium),
         "Directory listing" => (VulnClass::DirectoryListingEnabled, Severity::Medium),
@@ -204,6 +207,7 @@ mod tests {
             "/actuator/health",
             "/phpmyadmin/",
             "/swagger-ui.html",
+            "/api-docs",
             "/listing/",
         ] {
             assert!(
@@ -222,7 +226,69 @@ mod tests {
         // Paths the fixture does not serve must not be forced into findings.
         assert!(!paths.iter().any(|p| p == "/.env.local"));
         assert!(!paths.iter().any(|p| p == "/backup.zip"));
-        assert!(!paths.iter().any(|p| p == "/api-docs"));
+    }
+
+    #[tokio::test]
+    async fn page_that_merely_contains_printable_pk_is_not_flagged_as_zip() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backup.zip"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    "Please install PK enterprise edition before restoring backups.",
+                ),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only_zip: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/backup.zip")
+            .collect();
+
+        let candidates = check_known_paths(&host, &http, &token, &only_zip)
+            .await
+            .expect("request should succeed");
+        assert!(
+            candidates.is_empty(),
+            "printable \"PK\" prose must not match ZIP magic, got {:?}",
+            paths_of(&candidates)
+        );
+    }
+
+    #[tokio::test]
+    async fn real_zip_local_file_header_magic_is_flagged() {
+        let mock_server = MockServer::start().await;
+        let mut zip_body = vec![0x50u8, 0x4B, 0x03, 0x04];
+        zip_body.extend_from_slice(b"\x14\x00\x00\x00dummy-archive");
+        Mock::given(method("GET"))
+            .and(path("/backup.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip_body))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only_zip: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/backup.zip")
+            .collect();
+
+        let candidates = check_known_paths(&host, &http, &token, &only_zip)
+            .await
+            .expect("request should succeed");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].finding_draft.vuln_class,
+            VulnClass::ExposedBackupFile
+        );
+        assert_eq!(candidates[0].confidence, Confidence::Confirmed);
     }
 
     // ---- plausible-but-wrong (mirror exposed-git discipline) ------------

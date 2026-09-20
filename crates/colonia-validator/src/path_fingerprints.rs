@@ -16,8 +16,14 @@
 //! phpMyAdmin rotates CSRF `token` / `set_session` per GET; the fixture
 //! freezes those to zeros for SHA-256 integrity. Scanner signatures use
 //! stable markers only ([`PHPMYADMIN_BODY_SIGNATURE`] + extras).
+//!
+//! # Deliberate omission: editor swap files (`index.html~`, `*~`)
+//! Not seeded. A signature of bare `<html` / `</html>` false-positives on
+//! SPA catch-all shells that return the same HTML for every unmatched path.
+//! A differential control-path check is not in Mechanism 2 yet; omit until
+//! one exists. See `crates/colonia-common/CONTRACT.md`.
 
-use colonia_common::validator_contract::PathFingerprint;
+use colonia_common::validator_contract::{PathFingerprint, ZIP_LOCAL_FILE_HEADER_MAGIC};
 
 /// Primary `body_signature` for the phpMyAdmin [`PathFingerprint`] entry.
 pub const PHPMYADMIN_BODY_SIGNATURE: &str = "<title>phpMyAdmin</title>";
@@ -29,19 +35,18 @@ const PHPMYADMIN_EXTRA_BODY_SIGNATURES: &[&str] = &[
 ];
 
 const DOTENV_EXTRA: &[&str] = &["APP_ENV=", "DATABASE_URL="];
-const SQL_BACKUP_EXTRA: &[&str] = &["CREATE TABLE", "INSERT INTO"];
+const SQL_BACKUP_EXTRA: &[&str] = &["INSERT INTO"];
 const ACTUATOR_EXTRA: &[&str] = &[]; // compact default health is a single marker
 const SWAGGER_EXTRA: &[&str] = &[r#"id="swagger-ui""#, "swagger-ui-bundle.js"];
-const OPENAPI_EXTRA: &[&str] = &[r#""openapi""#, r#""paths""#];
+const OPENAPI_EXTRA: &[&str] = &[r#""paths""#];
 const LISTING_EXTRA: &[&str] = &["<hr><pre>", "</pre><hr>"];
 
 /// The default known-path fingerprint table.
 ///
 /// Paths that the Milestone 2 `known-paths-host` fixture serves are exercised
-/// by integration tests. Additional common naming patterns (`.env.*`, `.zip`,
-/// editor swap files, `/api-docs`) are seeded so the checker is ready for
-/// real hosts without inventing signatures from memory for products we could
-/// capture — OpenAPI JSON markers match springdoc's usual `/api-docs` body.
+/// by integration tests. Additional common naming patterns (`.env.*`, `.zip`)
+/// are seeded so the checker is ready for real hosts. Editor swap files are
+/// deliberately omitted — see module docs and `CONTRACT.md`.
 pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     // ---- secret / config files ----
     PathFingerprint {
@@ -50,6 +55,7 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
     },
     PathFingerprint {
         path: "/.env.local",
@@ -57,6 +63,7 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
     },
     PathFingerprint {
         path: "/.env.production",
@@ -64,30 +71,26 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
     },
-    // ---- backups / swap ----
+    // ---- backups ----
     PathFingerprint {
         path: "/backup.sql.bak",
         service_name: "sql-backup",
         http_status: Some(200),
         body_signature: "CREATE TABLE",
         extra_body_signatures: SQL_BACKUP_EXTRA,
+        body_magic: None,
     },
     PathFingerprint {
         path: "/backup.zip",
         service_name: "zip-backup",
         http_status: Some(200),
-        // PK\x03\x04 is the ZIP local-file magic; as text this is the printable
-        // "PK" prefix scanners commonly look for on a mis-served archive.
-        body_signature: "PK",
+        // Text markers intentionally empty: confirm via ZIP local-file magic
+        // only. The printable "PK" substring is too common in ordinary prose.
+        body_signature: "",
         extra_body_signatures: &[],
-    },
-    PathFingerprint {
-        path: "/index.html~",
-        service_name: "editor-swap",
-        http_status: Some(200),
-        body_signature: "<html",
-        extra_body_signatures: &["</html>"],
+        body_magic: Some(ZIP_LOCAL_FILE_HEADER_MAGIC),
     },
     // ---- management / admin ----
     // Compact Spring Boot default health (show-details=never). Provenance:
@@ -98,6 +101,7 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: r#"{"status":"UP"}"#,
         extra_body_signatures: ACTUATOR_EXTRA,
+        body_magic: None,
     },
     PathFingerprint {
         path: "/phpmyadmin/",
@@ -105,6 +109,7 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: PHPMYADMIN_BODY_SIGNATURE,
         extra_body_signatures: PHPMYADMIN_EXTRA_BODY_SIGNATURES,
+        body_magic: None,
     },
     // ---- API docs ----
     // Live-captured swagger-ui index.html. Provenance:
@@ -115,13 +120,17 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: "<title>Swagger UI</title>",
         extra_body_signatures: SWAGGER_EXTRA,
+        body_magic: None,
     },
+    // Minimal OpenAPI 3 document (fixture: /api-docs). Provenance:
+    // fixtures/known-paths/api-docs.json + api-docs.SOURCE.txt.
     PathFingerprint {
         path: "/api-docs",
         service_name: "OpenAPI docs",
         http_status: Some(200),
         body_signature: r#""openapi""#,
         extra_body_signatures: OPENAPI_EXTRA,
+        body_magic: None,
     },
     // ---- directory listing ----
     // nginx autoindex only (fixture: /listing/ with autoindex on). The
@@ -134,6 +143,7 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         http_status: Some(200),
         body_signature: "Index of",
         extra_body_signatures: LISTING_EXTRA,
+        body_magic: None,
     },
 ];
 
@@ -148,6 +158,13 @@ mod tests {
             .iter()
             .find(|fp| fp.service_name == "phpMyAdmin")
             .expect("phpMyAdmin PathFingerprint must be present")
+    }
+
+    fn zip_fingerprint() -> &'static PathFingerprint {
+        DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .find(|fp| fp.path == "/backup.zip")
+            .expect("zip-backup PathFingerprint must be present")
     }
 
     fn phpmyadmin_shaped_html(csrf_token: &str, set_session: &str) -> String {
@@ -230,6 +247,36 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
     }
 
     #[test]
+    fn zip_fingerprint_rejects_prose_that_merely_contains_pk() {
+        let fp = zip_fingerprint();
+        assert!(!fp.matches_body("Please install PK enterprise edition before restoring backups."));
+        assert!(
+            !fp.matches_bytes(b"Please install PK enterprise edition before restoring backups.")
+        );
+    }
+
+    #[test]
+    fn zip_fingerprint_accepts_real_local_file_header_magic() {
+        let fp = zip_fingerprint();
+        let mut zip = ZIP_LOCAL_FILE_HEADER_MAGIC.to_vec();
+        zip.extend_from_slice(b"\x14\x00\x00\x00dummy");
+        assert!(fp.matches_bytes(&zip));
+    }
+
+    #[test]
+    fn extras_do_not_duplicate_body_signature() {
+        for fp in DEFAULT_PATH_FINGERPRINTS {
+            for extra in fp.extra_body_signatures {
+                assert_ne!(
+                    *extra, fp.body_signature,
+                    "{}: extra_body_signatures must not repeat body_signature",
+                    fp.path
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fixture_bodies_match_their_seeded_fingerprints() {
         let cases: &[(&str, &str)] = &[
             (
@@ -247,6 +294,10 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
             (
                 "Swagger UI",
                 include_str!("../../../fixtures/known-paths/swagger-ui.html"),
+            ),
+            (
+                "OpenAPI docs",
+                include_str!("../../../fixtures/known-paths/api-docs.json"),
             ),
         ];
         for (service, body) in cases {
@@ -270,7 +321,6 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
             "/.env.production",
             "/backup.sql.bak",
             "/backup.zip",
-            "/index.html~",
             "/actuator/health",
             "/phpmyadmin/",
             "/swagger-ui.html",
@@ -282,5 +332,9 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
                 "DEFAULT_PATH_FINGERPRINTS missing {required}"
             );
         }
+        assert!(
+            !paths.iter().any(|p| p.contains('~')),
+            "editor-swap paths must remain deliberately omitted"
+        );
     }
 }

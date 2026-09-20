@@ -42,6 +42,11 @@ pub struct TakeoverFingerprint {
     pub body_signature: &'static str,
 }
 
+/// ZIP local-file header magic (`PK\x03\x04`). Use with
+/// [`PathFingerprint::body_magic`] — never the printable substring `"PK"`
+/// alone, which appears in ordinary prose.
+pub const ZIP_LOCAL_FILE_HEADER_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
+
 /// A known-path fingerprint: "if `GET path` returns a body containing
 /// `body_signature` (and every `extra_body_signatures` marker, and, if
 /// present, matching `http_status`), this is `service_name` exposed on
@@ -69,6 +74,11 @@ pub struct TakeoverFingerprint {
 /// weak (a page that merely mentions "phpMyAdmin" is not a login panel).
 /// Requiring several stable markers together is stricter than a single
 /// substring and is the preferred design for Mechanism 2 entries.
+/// Markers listed here must not duplicate `body_signature`.
+///
+/// `body_magic`, when `Some`, requires those exact bytes in the raw response
+/// (e.g. [`ZIP_LOCAL_FILE_HEADER_MAGIC`]). Text markers alone must not be
+/// used for binary formats whose printable prefix is a common coincidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathFingerprint {
     pub path: &'static str,
@@ -76,18 +86,97 @@ pub struct PathFingerprint {
     pub http_status: Option<u16>,
     pub body_signature: &'static str,
     /// Additional stable markers that must all be present. Empty when
-    /// `body_signature` alone is sufficient.
+    /// `body_signature` alone is sufficient. Must not repeat `body_signature`.
     pub extra_body_signatures: &'static [&'static str],
+    /// Optional raw-byte magic that must appear in the response body.
+    /// When set with empty text markers, magic alone confirms the body.
+    pub body_magic: Option<&'static [u8]>,
 }
 
 impl PathFingerprint {
-    /// True when `body` contains [`Self::body_signature`] and every extra
-    /// stable marker. This is a plain substring check, not a regex.
+    /// True when `body` satisfies this fingerprint's text markers.
+    /// Prefer [`Self::matches_bytes`] for responses that may be binary
+    /// (ZIP, etc.); this delegates to it so magic-byte entries stay correct
+    /// even when called with a UTF-8 string view.
     pub fn matches_body(&self, body: &str) -> bool {
-        body.contains(self.body_signature)
+        self.matches_bytes(body.as_bytes())
+    }
+
+    /// True when the raw response confirms this fingerprint.
+    ///
+    /// - If [`Self::body_magic`] is `Some`, those bytes must appear.
+    /// - If text markers are configured (`body_signature` and/or extras),
+    ///   the UTF-8 lossy view must contain every marker.
+    /// - If only magic is configured (empty text markers), magic alone
+    ///   confirms the body.
+    /// - If neither magic nor text markers are configured, returns `false`
+    ///   (never confirm on an empty signature).
+    pub fn matches_bytes(&self, body: &[u8]) -> bool {
+        let magic_ok = match self.body_magic {
+            Some(magic) => contains_slice(body, magic),
+            None => true,
+        };
+        if !magic_ok {
+            return false;
+        }
+
+        let text_configured =
+            !self.body_signature.is_empty() || !self.extra_body_signatures.is_empty();
+        if !text_configured {
+            // Magic-only entry (e.g. ZIP). Refuse empty fingerprints.
+            return self.body_magic.is_some();
+        }
+
+        let text = String::from_utf8_lossy(body);
+        text.contains(self.body_signature)
             && self
                 .extra_body_signatures
                 .iter()
-                .all(|marker| body.contains(*marker))
+                .all(|marker| text.contains(*marker))
+    }
+}
+
+fn contains_slice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[cfg(test)]
+mod path_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn zip_magic_rejects_printable_pk_prose() {
+        let fp = PathFingerprint {
+            path: "/backup.zip",
+            service_name: "zip-backup",
+            http_status: Some(200),
+            body_signature: "",
+            extra_body_signatures: &[],
+            body_magic: Some(ZIP_LOCAL_FILE_HEADER_MAGIC),
+        };
+        let prose = b"Download PK enterprise edition from the portal.";
+        assert!(!fp.matches_bytes(prose));
+        assert!(!fp.matches_body("Download PK enterprise edition from the portal."));
+    }
+
+    #[test]
+    fn zip_magic_accepts_local_file_header() {
+        let fp = PathFingerprint {
+            path: "/backup.zip",
+            service_name: "zip-backup",
+            http_status: Some(200),
+            body_signature: "",
+            extra_body_signatures: &[],
+            body_magic: Some(ZIP_LOCAL_FILE_HEADER_MAGIC),
+        };
+        // Minimal local-file header prefix: magic + dummy remainder.
+        let mut zip = vec![0x50, 0x4B, 0x03, 0x04];
+        zip.extend_from_slice(b"dummy-zip-payload");
+        assert!(fp.matches_bytes(&zip));
     }
 }
