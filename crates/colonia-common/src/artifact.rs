@@ -27,8 +27,9 @@ use crate::proof::Proof;
 ///
 /// Milestone 1 used only [`crate::proof::HttpReplayProof`]. Milestone 2
 /// also represents [`crate::proof::RawExchangeProof`] via the same opaque
-/// `proof_kind` / `proof_evidence` fields (no tagged enum yet — both
-/// implementations share the request||NUL||response evidence layout).
+/// `proof_kind` / `proof_evidence` fields. The two kinds use **different**
+/// evidence encodings (NUL-delimited HTTP text vs length-prefixed opaque
+/// bytes) — consumers must branch on `proof_kind` before parsing.
 ///
 /// # What `signature` covers — and, just as importantly, what it doesn't
 /// `signature` is computed over `evidence_sha256` **only** (32 bytes) — not

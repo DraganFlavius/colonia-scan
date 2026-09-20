@@ -348,14 +348,14 @@ async fn prove_dns_hygiene(
         .await
         .with_context(|| format!("TXT lookup for {queried_name} failed"))?;
 
-    Ok(RawExchangeProof {
-        request: format!("DNS TXT {queried_name} (reason={reason})"),
-        response: if txts.is_empty() {
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("DNS TXT {queried_name} (reason={reason})"),
+        if txts.is_empty() {
             "(no TXT records)".to_string()
         } else {
             txts.join("\n")
         },
-    })
+    ))
 }
 
 async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<RawExchangeProof> {
@@ -396,10 +396,10 @@ async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<R
         })
         .expect("still==true guarantees a match");
 
-    Ok(RawExchangeProof {
-        request: format!("TLS handshake inspection https://{host}/ (reason={reason})"),
-        response: matched.finding_draft.evidence.extra.to_string(),
-    })
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("TLS handshake inspection https://{host}/ (reason={reason})"),
+        matched.finding_draft.evidence.extra.to_string(),
+    ))
 }
 
 async fn prove_unauth_service(
@@ -446,13 +446,13 @@ async fn prove_unauth_service(
 
     // Safety: never embed Redis/Mongo/ES response bodies in the proof —
     // only the same success signal the validator records.
-    Ok(RawExchangeProof {
-        request: format!("read-only {service} probe to {host}:{port} ({probe})"),
-        response: format!(
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("read-only {service} probe to {host}:{port} ({probe})"),
+        format!(
             "unauthenticated_confirmed=true\nprobe={probe}\nread_only=true\n\
              (response body deliberately omitted from proof evidence)"
         ),
-    })
+    ))
 }
 
 fn bare_host(target: &str) -> &str {
