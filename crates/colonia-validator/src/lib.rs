@@ -1,9 +1,11 @@
 //! `colonia-validator`: turns `colonia-recon` output into candidate
 //! findings (`colonia_common::validator_contract::Candidate`).
 //!
-//! Two independent checks live here. Both are deliberately conservative:
-//! each only produces a `Candidate` when it has *directly* confirmed the
-//! issue, never from a single heuristic signal alone.
+//! Independent checks live here. Each only produces a `Candidate` when it
+//! has *directly* confirmed the issue, never from a single heuristic signal
+//! alone. Milestone 1: takeover fingerprint confirmation and exposed-`.git`
+//! detection. Milestone 2: [`response_hygiene`] (security headers, cookies,
+//! CORS, open redirect).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -33,9 +35,14 @@
 
 mod fingerprints;
 mod path_fingerprints;
+pub mod response_hygiene;
 
 pub use fingerprints::DEFAULT_FINGERPRINTS;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
+pub use response_hygiene::{
+    CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
+    check_open_redirect, check_response_hygiene, check_security_headers,
+};
 
 use std::sync::LazyLock;
 

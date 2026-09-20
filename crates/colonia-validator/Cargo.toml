@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Turns colonia-recon output into candidate findings for Colonia: takeover-fingerprint confirmation and exposed-.git detection."
+description = "Turns colonia-recon output into candidate findings for Colonia: takeover confirmation, exposed-.git detection, and response-hygiene checks."
 
 [dependencies]
 colonia-common = { path = "../colonia-common" }
