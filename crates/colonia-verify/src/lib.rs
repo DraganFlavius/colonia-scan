@@ -319,17 +319,54 @@ pub async fn replay(
 /// in `text`, in order. Deliberately a plain string scan, not a regex or
 /// an HTTP-parsing dependency: the two shapes this needs to handle in
 /// practice -- `GET <url> HTTP/1.1` alone on a line, and `[N] GET <url>
-/// HTTP/1.1` with a bracketed index prefix -- are both covered by finding
-/// the literal substring `"GET "` and the literal suffix `" HTTP/1.1"` on
-/// each line. Anything not shaped exactly like that is silently not
-/// extracted, never guessed at.
+/// HTTP/1.1` with a bracketed index prefix -- are both covered by
+/// stripping an optional `[N] ` prefix and then requiring what remains to
+/// *begin with* the literal verb `GET ` and *end with* the literal
+/// `HTTP/1.1`.
+///
+/// # This is a structural verb check, not a substring search
+/// This uses [`str::strip_prefix`] on `"GET "`, which only succeeds if the
+/// (index-prefix-stripped) line **begins with** exactly those four bytes
+/// -- not `line.find("GET ")`, which would also match `"GET "` occurring
+/// *anywhere* in a line, including inside words like `"FORGET "` or
+/// `"TARGET "` that are not the GET verb at all. An earlier version of
+/// this function used `find` and had exactly that hole: a line like
+/// `"FORGET http://evil/ HTTP/1.1"` would have been misread as a GET
+/// request to `http://evil/`. With `strip_prefix`, a line not beginning
+/// with the literal verb `GET ` can never be extracted, full stop -- there
+/// is no byte pattern that reaches [`replay`]'s request loop without
+/// having started with that exact four-byte prefix. See
+/// `extract_get_urls_never_matches_a_get_like_substring_inside_another_word`
+/// for the regression test this fix earned.
 fn extract_get_urls(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
-            let after_get = &line[line.find("GET ")? + 4..];
+            let after_get = strip_bracketed_index_prefix(line).strip_prefix("GET ")?;
             after_get.strip_suffix(" HTTP/1.1").map(str::to_string)
         })
         .collect()
+}
+
+/// Strips a leading `"[<digits>] "` prefix if `line` has one (the shape
+/// `colonia-prover`'s multi-exchange proof rendering uses, e.g. `"[1] "`),
+/// otherwise returns `line` completely unchanged. Never strips anything
+/// that isn't exactly `[`, one or more ASCII digits, `]`, then a space.
+fn strip_bracketed_index_prefix(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix('[') else {
+        return line;
+    };
+    let Some(close) = rest.find(']') else {
+        return line;
+    };
+    let (digits, after_bracket) = rest.split_at(close);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return line;
+    }
+    // `after_bracket` still starts with `]`; skip it, then the one space.
+    match after_bracket[1..].strip_prefix(' ') {
+        Some(rest) => rest,
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +601,111 @@ GET http://plain-host/ HTTP/1.1";
                 "http://host/.git/objects/ab/cdef",
                 "http://plain-host/",
             ]
+        );
+    }
+
+    /// Regression test for the exact hole an earlier `line.find("GET ")`
+    /// implementation had: `"GET "` is a substring of plenty of things
+    /// that are not the GET verb (`FORGET `, `TARGET `, `FORGETFUL `,
+    /// ...). None of these must ever be mistaken for an extractable
+    /// request line -- `--replay` must be structurally unable to issue a
+    /// request derived from a line that didn't *begin* with the literal
+    /// verb `GET `.
+    #[test]
+    fn extract_get_urls_never_matches_a_get_like_substring_inside_another_word() {
+        let text = "\
+FORGET http://evil.example/ HTTP/1.1
+TARGET http://evil.example/ HTTP/1.1
+FORGETFUL http://evil.example/ HTTP/1.1
+[1] FORGET http://evil.example/ HTTP/1.1
+xGET http://evil.example/ HTTP/1.1
+GET http://the-only-real-one/ HTTP/1.1";
+        let urls = extract_get_urls(text);
+        assert_eq!(
+            urls,
+            vec!["http://the-only-real-one/"],
+            "only the line that genuinely begins with the GET verb may ever be extracted"
+        );
+    }
+
+    #[test]
+    fn strip_bracketed_index_prefix_only_strips_a_genuine_numeric_index() {
+        assert_eq!(
+            strip_bracketed_index_prefix("[1] GET http://x/ HTTP/1.1"),
+            "GET http://x/ HTTP/1.1"
+        );
+        assert_eq!(
+            strip_bracketed_index_prefix("[42] GET http://x/ HTTP/1.1"),
+            "GET http://x/ HTTP/1.1"
+        );
+        // Not a numeric index -- must be left completely alone, not
+        // partially stripped.
+        assert_eq!(
+            strip_bracketed_index_prefix("[GET] http://x/ HTTP/1.1"),
+            "[GET] http://x/ HTTP/1.1"
+        );
+        assert_eq!(
+            strip_bracketed_index_prefix("GET http://x/ HTTP/1.1"),
+            "GET http://x/ HTTP/1.1"
+        );
+        assert_eq!(
+            strip_bracketed_index_prefix("[1]GET http://x/ HTTP/1.1"),
+            "[1]GET http://x/ HTTP/1.1"
+        );
+    }
+
+    /// Regression coverage for malformed or unexpected bracket shapes: none
+    /// of these may ever cause `strip_bracketed_index_prefix` to consume
+    /// more or less than a genuine `"[<digits>] "` prefix, and none may
+    /// ever let a line reach `extract_get_urls`'s `strip_prefix("GET ")`
+    /// check in a way that extracts something it shouldn't.
+    #[test]
+    fn strip_bracketed_index_prefix_is_safe_against_malformed_brackets() {
+        // Unclosed bracket: no closing `]` at all -- must be left
+        // completely alone, not have some other character mistaken for
+        // the close.
+        assert_eq!(
+            strip_bracketed_index_prefix("[1 GET http://x/ HTTP/1.1"),
+            "[1 GET http://x/ HTTP/1.1"
+        );
+        // Empty index (`[]`) -- digits is empty, must be rejected, not
+        // treated as index "0" or stripped anyway.
+        assert_eq!(
+            strip_bracketed_index_prefix("[] GET http://x/ HTTP/1.1"),
+            "[] GET http://x/ HTTP/1.1"
+        );
+        // Nested/doubled brackets -- `find(']')` locks onto the *first*
+        // `]`, which lands the "digits" span on `"[1"` (not all-digit), so
+        // this must be rejected outright, not partially unwrapped.
+        assert_eq!(
+            strip_bracketed_index_prefix("[[1]] GET http://x/ HTTP/1.1"),
+            "[[1]] GET http://x/ HTTP/1.1"
+        );
+        // A `]` appearing later in the line, with no leading `[` at all --
+        // must never be mistaken for closing a prefix that doesn't exist.
+        assert_eq!(
+            strip_bracketed_index_prefix("GET http://x/1] HTTP/1.1"),
+            "GET http://x/1] HTTP/1.1"
+        );
+        // A bracket pair with nothing after it at all.
+        assert_eq!(strip_bracketed_index_prefix("[1]"), "[1]");
+    }
+
+    /// End-to-end version of the above: fed through the full
+    /// `extract_get_urls` pipeline, none of these malformed-prefix lines
+    /// may ever be extracted as a URL, and the one genuinely well-formed
+    /// line among them must still be extracted correctly.
+    #[test]
+    fn extract_get_urls_rejects_malformed_bracket_prefixed_lines() {
+        let text = "\
+[1 GET http://unclosed-bracket.example/ HTTP/1.1
+[] GET http://empty-index.example/ HTTP/1.1
+[[1]] GET http://nested-brackets.example/ HTTP/1.1
+[1] GET http://the-only-real-one/ HTTP/1.1";
+        assert_eq!(
+            extract_get_urls(text),
+            vec!["http://the-only-real-one/"],
+            "malformed bracket prefixes must never let a line through to extraction"
         );
     }
 
