@@ -358,7 +358,18 @@ dependencies = [
 name = "colonia-verify"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
  "colonia-common",
+ "ed25519-dalek",
+ "hex",
+ "reqwest",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

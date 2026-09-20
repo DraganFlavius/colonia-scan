@@ -1,0 +1,8 @@
+# Root-level .gitattributes. See fixtures/.gitattributes for fixture-specific
+# rules (some fixture files need the OPPOSITE of this -- byte-exact -text --
+# for reasons specific to what they're used for; read that file's comments
+# before assuming this one's defaults apply there too).
+
+# A bash script: CRLF here is at best diff noise and at worst breaks direct
+# execution (`./verify.sh`) via a mangled shebang line on Linux/macOS.
+verify.sh text eol=lf

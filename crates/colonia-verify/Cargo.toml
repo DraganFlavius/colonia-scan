@@ -4,7 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Independently re-verifies signed artifacts for Colonia. Scaffolding only for Milestone 1 — implementation lands in a later milestone."
+description = "Standalone, minimal-dependency re-verifier for colonia-prover's signed artifacts. Touches only SignedArtifact from colonia-common in its production logic, so a third party auditing the signing scheme has as little else to trust as possible."
+
+[[bin]]
+name = "colonia-verify"
+path = "src/main.rs"
 
 [dependencies]
 colonia-common = { path = "../colonia-common" }
+clap = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+uuid = { workspace = true }
+wiremock = { workspace = true }
