@@ -236,8 +236,15 @@ pub async fn check_cors(
 }
 
 /// Tries [`OPEN_REDIRECT_PARAM_NAMES`] with [`OPEN_REDIRECT_PROBE_URL`] and
-/// flags only when `Location` equals that probe value **exactly**. Never
-/// follows the redirect (`redirect::Policy::none()`).
+/// flags only when `Location` equals that probe value **exactly** (byte-exact
+/// string equality after trimming surrounding whitespace from the header
+/// value). Never follows the redirect (`redirect::Policy::none()`).
+///
+/// Scope: [`assert_in_scope`] runs once at the top of this function, before
+/// any probe request. Re-checking inside the parameter loop is unnecessary
+/// — `ScopeToken` is immutable for the call, and every iteration targets the
+/// same `host` already authorized. There is no path that issues these
+/// requests without that check having succeeded first.
 pub async fn check_open_redirect(
     host: &str,
     http: &Client,
@@ -350,7 +357,12 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// Framing is denied if `X-Frame-Options` is `DENY`/`SAMEORIGIN`, or CSP
-/// includes a `frame-ancestors` directive that is not a bare `*`.
+/// `frame-ancestors` lists sources **without** a bare `*` token.
+///
+/// Wildcard detection splits the directive value on whitespace and compares
+/// each source token to the literal `*`. It is **not** a substring search
+/// on the raw header (which would misfire on host wildcards like
+/// `*.example.com`).
 fn framing_is_denied(headers: &HeaderMap) -> bool {
     if let Some(xfo) = header_value(headers, "x-frame-options") {
         let xfo = xfo.to_ascii_lowercase();
@@ -361,13 +373,19 @@ fn framing_is_denied(headers: &HeaderMap) -> bool {
     if let Some(csp) = header_value(headers, "content-security-policy")
         && let Some(ancestors) = csp_directive_value(&csp, "frame-ancestors")
     {
-        let trimmed = ancestors.trim();
-        // `frame-ancestors *` still allows any framer; everything else
-        // (including 'none', 'self', and explicit allow-lists) counts
-        // as an equally-valid alternative to X-Frame-Options.
-        if !trimmed.is_empty() && trimmed != "*" {
-            return true;
+        let tokens: Vec<&str> = ancestors.split_whitespace().collect();
+        if tokens.is_empty() {
+            return false;
         }
+        // Bare `*` means any origin may frame. Host wildcards like
+        // `*.example.com` are different tokens and still count as a
+        // restriction (an allow-list), i.e. framing is denied for everyone
+        // outside that list — including our probe perspective of "is there
+        // *any* framing control present".
+        if tokens.contains(&"*") {
+            return false;
+        }
+        return true;
     }
     false
 }
@@ -795,6 +813,71 @@ mod tests {
         assert!(
             !classes_of(&candidates).contains(&VulnClass::ClickjackingExposure),
             "CSP frame-ancestors 'none' must count as framing denial, got {:?}",
+            classes_of(&candidates)
+        );
+    }
+
+    #[tokio::test]
+    async fn csp_frame_ancestors_self_and_host_wildcard_is_treated_as_protected() {
+        // `*.example.com` is a host-part wildcard, not the CSP "any origin"
+        // token `*`. Token-splitting must not confuse the two.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "Content-Security-Policy",
+                        "default-src 'self'; frame-ancestors 'self' *.example.com",
+                    )
+                    .insert_header("X-Content-Type-Options", "nosniff")
+                    .set_body_string("ok"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+
+        let candidates = check_response_hygiene(&host, &http, &token)
+            .await
+            .expect("hygiene GET must succeed");
+        assert!(
+            !classes_of(&candidates).contains(&VulnClass::ClickjackingExposure),
+            "frame-ancestors 'self' *.example.com is an allow-list (no bare * token) \
+             and must suppress ClickjackingExposure, got {:?}",
+            classes_of(&candidates)
+        );
+    }
+
+    #[tokio::test]
+    async fn csp_frame_ancestors_bare_star_does_not_suppress_clickjacking() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "Content-Security-Policy",
+                        "default-src 'self'; frame-ancestors *",
+                    )
+                    .insert_header("X-Content-Type-Options", "nosniff")
+                    .set_body_string("ok"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+
+        let candidates = check_response_hygiene(&host, &http, &token)
+            .await
+            .expect("hygiene GET must succeed");
+        assert!(
+            classes_of(&candidates).contains(&VulnClass::ClickjackingExposure),
+            "bare frame-ancestors * still allows any framer and must be flagged, got {:?}",
             classes_of(&candidates)
         );
     }
