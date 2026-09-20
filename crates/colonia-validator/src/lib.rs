@@ -7,9 +7,10 @@
 //! detection. Milestone 2: [`response_hygiene`], [`known_paths`] (data-
 //! driven path fingerprints — complementary to, and separate from,
 //! [`check_exposed_git`]), [`dns_hygiene`] (SPF/DMARC via
-//! `colonia_common::recon_contract::DnsResolve`), and [`tls_health`]
+//! `colonia_common::recon_contract::DnsResolve`), [`tls_health`]
 //! (certificate expiry / trust + deprecated TLS versions via reqwest's
-//! rustls `TlsInfo`).
+//! rustls `TlsInfo`), and [`unauth_services`] (read-only Redis/Mongo/ES
+//! probes — never write commands).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -43,6 +44,7 @@ mod known_paths;
 mod path_fingerprints;
 pub mod response_hygiene;
 mod tls_health;
+mod unauth_services;
 
 pub use dns_hygiene::{
     REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, check_dns_hygiene,
@@ -59,6 +61,7 @@ pub use tls_health::{
     REASON_CERT_EXPIRES_SOON, REASON_CERT_SELF_SIGNED, REASON_TLS_DEPRECATED_PROTOCOL,
     TlsHandshakeObservation, check_tls_health, evaluate_tls_health,
 };
+pub use unauth_services::{ServiceKind, check_unauthenticated_service};
 
 use std::sync::LazyLock;
 
