@@ -104,14 +104,52 @@ Colonia is allowed to touch the network without going through it.
   of that evidence + an Ed25519 signature over the hash + the signer's
   public key, all bundled into one JSON-serializable value.
   `SignedArtifact::sign(finding, &proof, &signing_key)` builds one;
-  `.verify()` re-derives the hash and checks the signature — this is the
-  *only* way this type should ever be trusted, exactly like `ScopeToken`.
+  `.verify()` re-derives the hash and checks the signature.
   `.to_json()` / `.from_json()` handle serialization; deserializing does
   **not** imply the result is authentic — always call `.verify()` first.
 - **`ArtifactError`** — why `.verify()` failed: the stored hash doesn't
   match the stored evidence (tampering/corruption), the signature itself is
   invalid, the signer's public key bytes are malformed, or a JSON
   (de)serialization error occurred.
+
+### `.verify()` alone is *not* enough to trust a persisted artifact — read this before using one in `colonia-verify`
+
+`SignedArtifact.signature` is computed over `evidence_sha256` **only** — 32
+bytes, not `finding`, not `proof_kind`, not `signer_pubkey`. So `.verify()`
+proves exactly two things: `evidence_sha256 == SHA256(proof_evidence)`, and
+that hash was really signed by `signer_pubkey`. It proves **nothing** about
+`finding` — swap `finding.severity`, `finding.target`, or any other
+`finding` field in a `SignedArtifact` and `.verify()` still returns `Ok(())`,
+unchanged, because none of `finding` ever entered that signature.
+
+This is exactly why `colonia-prover` writes a **second, detached** signature
+alongside every artifact it persists:
+
+- `artifact-{finding_id}.json` — the `SignedArtifact`, as above.
+- `artifact-{finding_id}.sig` — a hex-encoded Ed25519 signature over the
+  **entire raw byte content of the `.json` file**, by the same signing key.
+  This one *does* cover `finding` (and everything else in the document),
+  precisely because it signs the whole file rather than one field inside it.
+
+The two signatures are **not redundant** — they cover disjoint things:
+
+| Signature | Covers | Catches tampering with |
+|---|---|---|
+| `SignedArtifact.signature` (`.verify()`) | `evidence_sha256` only | `proof_evidence` (via the hash re-check) |
+| `colonia-prover`'s detached `.sig` file | the whole JSON document, as bytes | `finding`, `proof_kind`, `signer_pubkey`, and `proof_evidence`/`evidence_sha256` |
+
+**Rule for anything that consumes a persisted artifact, `colonia-verify`
+included: whenever both the `.json` and `.sig` file are available, check
+both — `.verify()` alone is insufficient to trust `finding`'s contents.**
+`colonia-prover`'s `read_and_verify_artifact_files` is the reference
+implementation of "check both correctly"; call it directly or mirror its
+logic exactly rather than re-deriving this from first principles. Calling
+only `.verify()` on a persisted artifact is a real gap, not a stylistic
+choice — there is a passing test in `colonia-prover`
+(`internal_verify_alone_does_not_catch_tampering_with_finding_metadata`)
+that demonstrates a tampered `finding` passing `.verify()` and failing the
+detached-signature check, specifically so this can't be discovered the hard
+way later.
 
 ## Things this crate deliberately does *not* do
 

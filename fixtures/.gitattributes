@@ -1,5 +1,21 @@
+# NOTE ON PATHS: this file lives at fixtures/.gitattributes, so every
+# pattern below is already rooted at fixtures/ -- git resolves a pattern
+# containing a slash relative to the directory of the .gitattributes file
+# that declares it, exactly like .gitignore. A previous version of this
+# file wrote these patterns *with* a leading `fixtures/` (e.g.
+# `fixtures/exposed-git/secret-config.txt`), which actually meant
+# `fixtures/fixtures/exposed-git/secret-config.txt` -- a path that doesn't
+# exist -- so none of these three rules ever matched anything, silently,
+# since this file was first added. Confirmed empty output from
+# `git check-attr -a <path>` against all three targets before this fix,
+# and the real, live-fetched byte-for-byte GitHub Pages 404 fingerprint
+# (verified against the raw committed blob via `git show HEAD:<path>`)
+# had already been silently corrupted to CRLF in the working tree on at
+# least one real checkout as a direct result -- see the commit that
+# introduced this comment for the renormalization that fixed it.
+
 # Keep the GitHub Pages fingerprint byte-identical across checkouts.
-fixtures/dangling-cname/github-pages-404.html -text
+dangling-cname/github-pages-404.html -text
 # Fixture git metadata must stay intact.
-fixtures/exposed-git/git-dir/** -text
-fixtures/exposed-git/secret-config.txt text eol=lf
+exposed-git/git-dir/** -text
+exposed-git/secret-config.txt text eol=lf

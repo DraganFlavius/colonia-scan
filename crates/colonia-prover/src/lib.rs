@@ -287,6 +287,52 @@ mod tests {
     }
 
     #[test]
+    fn internal_verify_alone_does_not_catch_tampering_with_finding_metadata() {
+        // This is the concrete, empirical case for why `colonia-verify`
+        // (and anything else consuming a persisted artifact) must check
+        // *both* the artifact's internal signature and the detached
+        // `.sig` file, not just call `SignedArtifact::verify()`. See the
+        // "What `signature` covers" section on `SignedArtifact`'s doc
+        // comment and `colonia-common/CONTRACT.md` for the full
+        // explanation: `signature` is computed over `evidence_sha256`
+        // only, so it says nothing about `finding` at all.
+        let dir = unique_temp_dir("finding-tamper");
+        let signing_key = generate_dev_keypair();
+        let artifact = sample_signed_artifact(&signing_key);
+        assert_eq!(
+            artifact.finding.severity,
+            Severity::Critical,
+            "sanity check on the fixture"
+        );
+        let (json_path, sig_path) =
+            write_artifact_files(&artifact, &dir, &signing_key).expect("writing must succeed");
+
+        // Tamper with `finding` only -- leave proof_evidence/evidence_sha256/
+        // signature/signer_pubkey completely untouched.
+        let mut tampered =
+            SignedArtifact::from_json(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        tampered.finding.severity = Severity::Low;
+        std::fs::write(&json_path, tampered.to_json().unwrap()).unwrap();
+
+        // The internal check alone is fooled: it never looked at `finding`
+        // in the first place, so this must genuinely return Ok(()) here --
+        // that's the whole point being demonstrated, not a bug.
+        tampered
+            .verify()
+            .expect("SignedArtifact::verify() does not cover `finding` by design -- this must succeed even though `finding` was tampered with");
+
+        // The combined check this crate provides catches it, because the
+        // detached signature covers the whole file, `finding` included.
+        let result = read_and_verify_artifact_files(&json_path, &sig_path);
+        assert!(
+            result.is_err(),
+            "read_and_verify_artifact_files must catch `finding` tampering that SignedArtifact::verify() alone misses"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn flipping_one_byte_of_the_raw_json_file_also_fails_verification() {
         // Complementary to the test above: tamper with the raw file bytes
         // directly (not via re-serializing a modified struct), proving the
