@@ -1,49 +1,156 @@
 //! Known-path fingerprint database.
 //!
-//! These are compiled-in substring markers for "this HTTP path looks like
-//! a real instance of product X", used so Colonia can confirm a known-path
-//! finding against a local fixture (or a live in-scope host) without
-//! depending on request-varying bytes.
+//! Compiled-in substring markers for "this HTTP path looks like a real
+//! instance of product / file class X". Used by [`super::known_paths`] so
+//! Colonia can confirm exposures against local fixtures (or in-scope hosts)
+//! without depending on request-varying bytes.
 //!
-//! phpMyAdmin's login page rotates a CSRF `token` and a `set_session`
-//! value on every GET. The checked-in fixture freezes those to zeros so
-//! `fixtures/verify.sh` can SHA-256 the snapshot; that freeze is fixture
-//! integrity, **not** the scanner signature. [`PHPMYADMIN_BODY_SIGNATURE`]
-//! and the extra markers below are the stable product surface.
+//! # Provenance
+//! Product fingerprints (phpMyAdmin, Swagger UI, Spring Boot Actuator
+//! compact health JSON, nginx autoindex markers) were captured from real
+//! current instances or documented live responses — see
+//! `fixtures/known-paths/*.SOURCE.txt`. Dummy `.env` / backup bodies use
+//! multi-marker signatures so a page that merely *mentions* those words
+//! cannot match.
+//!
+//! phpMyAdmin rotates CSRF `token` / `set_session` per GET; the fixture
+//! freezes those to zeros for SHA-256 integrity. Scanner signatures use
+//! stable markers only ([`PHPMYADMIN_BODY_SIGNATURE`] + extras).
+//!
+//! # Deliberate omission: editor swap files (`index.html~`, `*~`)
+//! Not seeded. A signature of bare `<html` / `</html>` false-positives on
+//! SPA catch-all shells that return the same HTML for every unmatched path.
+//! A differential control-path check is not in Mechanism 2 yet; omit until
+//! one exists. See `crates/colonia-common/CONTRACT.md`.
 
-use colonia_common::validator_contract::PathFingerprint;
+use colonia_common::validator_contract::{PathFingerprint, ZIP_LOCAL_FILE_HEADER_MAGIC};
 
 /// Primary `body_signature` for the phpMyAdmin [`PathFingerprint`] entry.
-/// Stable across CSRF rotation; present on the live-captured 5.2.3 login
-/// page and on any phpMyAdmin-shaped response that still uses that title.
 pub const PHPMYADMIN_BODY_SIGNATURE: &str = "<title>phpMyAdmin</title>";
 
-/// Extra stable markers required in addition to
-/// [`PHPMYADMIN_BODY_SIGNATURE`]. The version check is the `version:"`
-/// *format* phpMyAdmin emits in `CommonParams.setAll`, not a pinned
-/// `5.2.3` — a 5.2.4 login page must still match.
 const PHPMYADMIN_EXTRA_BODY_SIGNATURES: &[&str] = &[
     r#"name="pma_username""#,
     r#"name="pma_password""#,
     r#"version:""#,
 ];
 
+const DOTENV_EXTRA: &[&str] = &["APP_ENV=", "DATABASE_URL="];
+const SQL_BACKUP_EXTRA: &[&str] = &["INSERT INTO"];
+const ACTUATOR_EXTRA: &[&str] = &[]; // compact default health is a single marker
+const SWAGGER_EXTRA: &[&str] = &[r#"id="swagger-ui""#, "swagger-ui-bundle.js"];
+const OPENAPI_EXTRA: &[&str] = &[r#""paths""#];
+const LISTING_EXTRA: &[&str] = &["<hr><pre>", "</pre><hr>"];
+
 /// The default known-path fingerprint table.
-pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[PathFingerprint {
-    path: "/phpmyadmin/",
-    service_name: "phpMyAdmin",
-    http_status: Some(200),
-    body_signature: PHPMYADMIN_BODY_SIGNATURE,
-    extra_body_signatures: PHPMYADMIN_EXTRA_BODY_SIGNATURES,
-}];
+///
+/// Paths that the Milestone 2 `known-paths-host` fixture serves are exercised
+/// by integration tests. Additional common naming patterns (`.env.*`, `.zip`)
+/// are seeded so the checker is ready for real hosts. Editor swap files are
+/// deliberately omitted — see module docs and `CONTRACT.md`.
+pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
+    // ---- secret / config files ----
+    PathFingerprint {
+        path: "/.env",
+        service_name: "dotenv",
+        http_status: Some(200),
+        body_signature: "API_KEY=",
+        extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
+    },
+    PathFingerprint {
+        path: "/.env.local",
+        service_name: "dotenv-local",
+        http_status: Some(200),
+        body_signature: "API_KEY=",
+        extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
+    },
+    PathFingerprint {
+        path: "/.env.production",
+        service_name: "dotenv-production",
+        http_status: Some(200),
+        body_signature: "API_KEY=",
+        extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
+    },
+    // ---- backups ----
+    PathFingerprint {
+        path: "/backup.sql.bak",
+        service_name: "sql-backup",
+        http_status: Some(200),
+        body_signature: "CREATE TABLE",
+        extra_body_signatures: SQL_BACKUP_EXTRA,
+        body_magic: None,
+    },
+    PathFingerprint {
+        path: "/backup.zip",
+        service_name: "zip-backup",
+        http_status: Some(200),
+        // Text markers intentionally empty: confirm via ZIP local-file magic
+        // only. The printable "PK" substring is too common in ordinary prose.
+        body_signature: "",
+        extra_body_signatures: &[],
+        body_magic: Some(ZIP_LOCAL_FILE_HEADER_MAGIC),
+    },
+    // ---- management / admin ----
+    // Compact Spring Boot default health (show-details=never). Provenance:
+    // fixtures/known-paths/actuator-health.SOURCE.txt.
+    PathFingerprint {
+        path: "/actuator/health",
+        service_name: "Spring Boot Actuator",
+        http_status: Some(200),
+        body_signature: r#"{"status":"UP"}"#,
+        extra_body_signatures: ACTUATOR_EXTRA,
+        body_magic: None,
+    },
+    PathFingerprint {
+        path: "/phpmyadmin/",
+        service_name: "phpMyAdmin",
+        http_status: Some(200),
+        body_signature: PHPMYADMIN_BODY_SIGNATURE,
+        extra_body_signatures: PHPMYADMIN_EXTRA_BODY_SIGNATURES,
+        body_magic: None,
+    },
+    // ---- API docs ----
+    // Live-captured swagger-ui index.html. Provenance:
+    // fixtures/known-paths/swagger-ui.SOURCE.txt.
+    PathFingerprint {
+        path: "/swagger-ui.html",
+        service_name: "Swagger UI",
+        http_status: Some(200),
+        body_signature: "<title>Swagger UI</title>",
+        extra_body_signatures: SWAGGER_EXTRA,
+        body_magic: None,
+    },
+    // Minimal OpenAPI 3 document (fixture: /api-docs). Provenance:
+    // fixtures/known-paths/api-docs.json + api-docs.SOURCE.txt.
+    PathFingerprint {
+        path: "/api-docs",
+        service_name: "OpenAPI docs",
+        http_status: Some(200),
+        body_signature: r#""openapi""#,
+        extra_body_signatures: OPENAPI_EXTRA,
+        body_magic: None,
+    },
+    // ---- directory listing ----
+    // nginx autoindex only (fixture: /listing/ with autoindex on). The
+    // `<hr><pre>` / `</pre><hr>` sandwich is nginx's markup; Apache's
+    // FancyIndexing / autoindex HTML does not use this shape — do not treat
+    // this fingerprint as covering Apache.
+    PathFingerprint {
+        path: "/listing/",
+        service_name: "Directory listing",
+        http_status: Some(200),
+        body_signature: "Index of",
+        extra_body_signatures: LISTING_EXTRA,
+        body_magic: None,
+    },
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Frozen CSRF/session value used only inside `phpmyadmin-index.html` so
-    /// the fixture SHA-256 is deterministic. Must never appear in
-    /// [`PathFingerprint::body_signature`].
     const FROZEN_FIXTURE_TOKEN: &str = "00000000000000000000000000000000";
 
     fn phpmyadmin_fingerprint() -> &'static PathFingerprint {
@@ -53,8 +160,13 @@ mod tests {
             .expect("phpMyAdmin PathFingerprint must be present")
     }
 
-    /// Two live-shaped phpMyAdmin login pages, identical except for
-    /// distinct non-zero CSRF `token` / `set_session` values.
+    fn zip_fingerprint() -> &'static PathFingerprint {
+        DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .find(|fp| fp.path == "/backup.zip")
+            .expect("zip-backup PathFingerprint must be present")
+    }
+
     fn phpmyadmin_shaped_html(csrf_token: &str, set_session: &str) -> String {
         assert_eq!(csrf_token.len(), 32, "phpMyAdmin tokens are 32 hex chars");
         assert_eq!(
@@ -96,25 +208,15 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
         let fp = phpmyadmin_fingerprint();
         assert_eq!(fp.body_signature, PHPMYADMIN_BODY_SIGNATURE);
         assert_eq!(fp.body_signature, "<title>phpMyAdmin</title>");
-        assert!(
-            !fp.body_signature.contains(FROZEN_FIXTURE_TOKEN),
-            "body_signature must not be the frozen CSRF fixture token, got {:?}",
-            fp.body_signature
-        );
+        assert!(!fp.body_signature.contains(FROZEN_FIXTURE_TOKEN));
         for extra in fp.extra_body_signatures {
-            assert!(
-                !extra.contains(FROZEN_FIXTURE_TOKEN),
-                "extra marker {extra:?} must not be the frozen CSRF fixture token"
-            );
+            assert!(!extra.contains(FROZEN_FIXTURE_TOKEN));
         }
     }
 
     #[test]
     fn phpmyadmin_signature_matches_two_bodies_with_distinct_nonzero_csrf_tokens() {
         let fp = phpmyadmin_fingerprint();
-
-        // Plausible 32-hex CSRF values, both non-zero, both different from
-        // the frozen fixture token and from each other.
         const TOKEN_A: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         const SESSION_A: &str = "11111111111111111111111111111111";
         const TOKEN_B: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -122,41 +224,17 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
 
         let body_a = phpmyadmin_shaped_html(TOKEN_A, SESSION_A);
         let body_b = phpmyadmin_shaped_html(TOKEN_B, SESSION_B);
-
-        assert_ne!(body_a, body_b, "the two synthetic bodies must differ");
-        assert!(
-            body_a.contains(TOKEN_A) && body_b.contains(TOKEN_B),
-            "each synthetic body must carry its own CSRF token"
-        );
-        assert!(
-            !body_a.contains(FROZEN_FIXTURE_TOKEN) && !body_b.contains(FROZEN_FIXTURE_TOKEN),
-            "synthetic bodies must not include the frozen fixture token"
-        );
-
-        assert!(
-            fp.matches_body(&body_a),
-            "phpMyAdmin PathFingerprint must match synthetic body A (token {TOKEN_A})"
-        );
-        assert!(
-            fp.matches_body(&body_b),
-            "phpMyAdmin PathFingerprint must match synthetic body B (token {TOKEN_B})"
-        );
+        assert_ne!(body_a, body_b);
+        assert!(fp.matches_body(&body_a));
+        assert!(fp.matches_body(&body_b));
     }
 
     #[test]
     fn phpmyadmin_signature_also_matches_the_frozen_fixture_snapshot() {
         let fp = phpmyadmin_fingerprint();
         let fixture = include_str!("../../../fixtures/known-paths/phpmyadmin-index.html");
-        assert!(
-            fp.matches_body(fixture),
-            "live-captured fixture must still match the stable signature"
-        );
-        // The fixture *does* contain the frozen zeros — that's its
-        // determinism trick — but matching must not *require* them.
-        assert!(
-            fixture.contains(FROZEN_FIXTURE_TOKEN),
-            "test setup: fixture snapshot is supposed to contain the frozen token"
-        );
+        assert!(fp.matches_body(fixture));
+        assert!(fixture.contains(FROZEN_FIXTURE_TOKEN));
         assert!(!fp.body_signature.contains(FROZEN_FIXTURE_TOKEN));
     }
 
@@ -165,9 +243,98 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
         let fp = phpmyadmin_fingerprint();
         let decoy = r#"<html><head><title>Docs</title></head>
 <body>Install phpMyAdmin from the wiki. CSRF token="a1b2c3d4e5f60718293a4b5c6d7e8f90"</body></html>"#;
+        assert!(!fp.matches_body(decoy));
+    }
+
+    #[test]
+    fn zip_fingerprint_rejects_prose_that_merely_contains_pk() {
+        let fp = zip_fingerprint();
+        assert!(!fp.matches_body("Please install PK enterprise edition before restoring backups."));
         assert!(
-            !fp.matches_body(decoy),
-            "a page that merely mentions phpMyAdmin must not match"
+            !fp.matches_bytes(b"Please install PK enterprise edition before restoring backups.")
+        );
+    }
+
+    #[test]
+    fn zip_fingerprint_accepts_real_local_file_header_magic() {
+        let fp = zip_fingerprint();
+        let mut zip = ZIP_LOCAL_FILE_HEADER_MAGIC.to_vec();
+        zip.extend_from_slice(b"\x14\x00\x00\x00dummy");
+        assert!(fp.matches_bytes(&zip));
+    }
+
+    #[test]
+    fn extras_do_not_duplicate_body_signature() {
+        for fp in DEFAULT_PATH_FINGERPRINTS {
+            for extra in fp.extra_body_signatures {
+                assert_ne!(
+                    *extra, fp.body_signature,
+                    "{}: extra_body_signatures must not repeat body_signature",
+                    fp.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_bodies_match_their_seeded_fingerprints() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "dotenv",
+                include_str!("../../../fixtures/known-paths/dot-env"),
+            ),
+            (
+                "sql-backup",
+                include_str!("../../../fixtures/known-paths/backup.sql.bak"),
+            ),
+            (
+                "Spring Boot Actuator",
+                include_str!("../../../fixtures/known-paths/actuator-health.json"),
+            ),
+            (
+                "Swagger UI",
+                include_str!("../../../fixtures/known-paths/swagger-ui.html"),
+            ),
+            (
+                "OpenAPI docs",
+                include_str!("../../../fixtures/known-paths/api-docs.json"),
+            ),
+        ];
+        for (service, body) in cases {
+            let fp = DEFAULT_PATH_FINGERPRINTS
+                .iter()
+                .find(|fp| fp.service_name == *service)
+                .unwrap_or_else(|| panic!("missing fingerprint for {service}"));
+            assert!(
+                fp.matches_body(body),
+                "{service} fixture body must match its seeded signature"
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_table_covers_required_path_families() {
+        let paths: Vec<&str> = DEFAULT_PATH_FINGERPRINTS.iter().map(|fp| fp.path).collect();
+        for required in [
+            "/.env",
+            "/.env.local",
+            "/.env.production",
+            "/backup.sql.bak",
+            "/backup.zip",
+            "/actuator/health",
+            "/phpmyadmin/",
+            "/swagger-ui.html",
+            "/api-docs",
+            "/listing/",
+        ] {
+            assert!(
+                paths.contains(&required),
+                "DEFAULT_PATH_FINGERPRINTS missing {required}"
+            );
+        }
+        assert!(
+            !paths.iter().any(|p| p.contains('~')),
+            "editor-swap paths must remain deliberately omitted"
         );
     }
 }

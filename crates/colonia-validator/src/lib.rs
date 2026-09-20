@@ -4,8 +4,9 @@
 //! Independent checks live here. Each only produces a `Candidate` when it
 //! has *directly* confirmed the issue, never from a single heuristic signal
 //! alone. Milestone 1: takeover fingerprint confirmation and exposed-`.git`
-//! detection. Milestone 2: [`response_hygiene`] (security headers, cookies,
-//! CORS, open redirect).
+//! detection. Milestone 2: [`response_hygiene`] and [`known_paths`] (data-
+//! driven path fingerprints — complementary to, and separate from,
+//! [`check_exposed_git`]).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -34,10 +35,12 @@
 //! because an upstream caller (in the real pipeline) probably already did.
 
 mod fingerprints;
+mod known_paths;
 mod path_fingerprints;
 pub mod response_hygiene;
 
 pub use fingerprints::DEFAULT_FINGERPRINTS;
+pub use known_paths::check_known_paths;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
 pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
