@@ -28,6 +28,39 @@ use crate::proof::Proof;
 /// Only [`crate::proof::HttpReplayProof`] is representable for Milestone 1;
 /// `proof_kind`/`proof_evidence` will grow into a tagged enum once a second
 /// [`Proof`] implementation exists.
+///
+/// # What `signature` covers — and, just as importantly, what it doesn't
+/// `signature` is computed over `evidence_sha256` **only** (32 bytes) — not
+/// over `finding`, `proof_kind`, or `signer_pubkey`. [`SignedArtifact::verify`]
+/// therefore proves exactly two things: (1) `evidence_sha256` really is
+/// `SHA256(proof_evidence)`, and (2) that hash was really signed by
+/// `signer_pubkey`. It proves **nothing** about `finding` — a
+/// `SignedArtifact` with its `finding.severity`, `finding.target`, or any
+/// other `finding` field silently swapped for something else still passes
+/// `.verify()` unchanged, because nothing about `finding` ever entered the
+/// signature computation.
+///
+/// This is why `colonia-prover` additionally writes a **detached** signature
+/// (`artifact-{finding_id}.sig`) over the entire raw JSON file's bytes when
+/// it persists an artifact to disk — that second signature is what actually
+/// covers `finding` (and everything else in the document). The two
+/// signatures are **not redundant**; they cover disjoint things:
+///
+/// | Signature | Covers | Catches tampering with |
+/// |---|---|---|
+/// | `signature` (this field, checked by [`SignedArtifact::verify`]) | `evidence_sha256` only | `proof_evidence` (via the hash check) |
+/// | `colonia-prover`'s detached `.sig` file | the whole serialized JSON document | `finding`, `proof_kind`, `signer_pubkey`, **and** `proof_evidence`/`evidence_sha256` |
+///
+/// **Consequence for anything that consumes a persisted artifact (starting
+/// with `colonia-verify`): calling [`SignedArtifact::verify`] alone is not
+/// sufficient to trust a `finding`'s contents.** Whenever both the `.json`
+/// and detached `.sig` file are available, both must be checked — see
+/// `colonia-prover`'s `read_and_verify_artifact_files`, which does exactly
+/// that and is the reference implementation to call or mirror. `.verify()`
+/// by itself is only meaningful in isolation (e.g. checking an in-memory
+/// `SignedArtifact` that was never round-tripped through a file, where
+/// there's no `finding` field materialized outside this struct for anything
+/// to have tampered with independently).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedArtifact {
     pub finding: Finding,
@@ -85,10 +118,13 @@ impl SignedArtifact {
     /// `SHA256(proof_evidence)`, and that `signature` really is a valid
     /// Ed25519 signature over `evidence_sha256` by `signer_pubkey`.
     ///
-    /// This does **not** verify anything about `finding` itself (there is
-    /// nothing to verify — it is plain data) and does **not** check scope;
-    /// it only establishes "this evidence was not tampered with, or
-    /// corrupted, after signing".
+    /// This does **not** verify anything about `finding`, `proof_kind`, or
+    /// `signer_pubkey` — see the "What `signature` covers" section on
+    /// [`SignedArtifact`]'s own doc comment. A `finding` field silently
+    /// swapped for a different one will not cause this to return `Err`.
+    /// This also does **not** check scope; it only establishes "the
+    /// evidence bytes were not tampered with, or corrupted, after
+    /// signing".
     pub fn verify(&self) -> Result<(), ArtifactError> {
         let recomputed: [u8; 32] = Sha256::digest(&self.proof_evidence).into();
         if recomputed != self.evidence_sha256 {

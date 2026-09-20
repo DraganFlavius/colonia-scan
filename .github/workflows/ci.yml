@@ -155,6 +155,69 @@ jobs:
       - name: cargo deny check
         run: cargo deny check
 
+  fixture-tests:
+    name: cargo test (real fixture integration)
+    runs-on: ubuntu-latest
+    # Neither colonia-recon's nor colonia-prover's real-fixture integration
+    # tests run under the plain `cargo test --workspace` in the `test` job
+    # above -- they're gated behind COLONIA_RECON_FIXTURE_TESTS /
+    # COLONIA_PROVER_FIXTURE_TESTS specifically so a machine without Docker
+    # running doesn't fail `cargo test`. That means, until this job
+    # existed, NOTHING in CI ever actually ran them: a core.autocrlf-driven
+    # CRLF corruption of a fixture file (found and fixed while building
+    # colonia-prover) would have sailed through every other job here green.
+    # This job's entire purpose is closing that gap.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache cargo registry, git index, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-fixture-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-fixture-
+
+      # colonia-recon's real-fixture test resolves git-exposed.colonia.test
+      # / dangling.colonia.test via the *system* resolver -- exactly like a
+      # developer's own machine per fixtures/hosts.txt. Mapping them here
+      # (rather than only exercising colonia-prover's localhost:PORT-based
+      # tests) means this job runs the same DNS-resolution code path a real
+      # user's setup does, not a CI-only shortcut around it.
+      - name: Map fixture hostnames in /etc/hosts
+        run: |
+          echo "127.0.0.1 git-exposed.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 dangling.colonia.test" | sudo tee -a /etc/hosts
+
+      # Brings the fixture stack up and asserts it's genuinely healthy --
+      # compose config validity, real HTTP readiness via polling (not a
+      # fixed sleep), the exposed-.git HEAD shape, and a byte-exact 404
+      # fingerprint match -- using the exact same script a developer runs
+      # locally. Deliberately not reimplemented here: a second,
+      # slightly-different readiness check living only in this YAML would
+      # be one more thing to keep in sync by hand.
+      - name: Bring up and verify the fixture stack
+        run: bash fixtures/verify.sh
+
+      - name: cargo test --workspace (fixture tests enabled)
+        env:
+          COLONIA_RECON_FIXTURE_TESTS: "1"
+          COLONIA_PROVER_FIXTURE_TESTS: "1"
+        run: cargo test --workspace
+
+      - name: Show fixture container logs (on failure only)
+        if: failure()
+        run: docker compose -f fixtures/docker-compose.yml logs
+
   stable:
     name: cargo fmt/clippy/test (floating stable toolchain)
     runs-on: ubuntu-latest

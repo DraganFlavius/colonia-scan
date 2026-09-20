@@ -63,3 +63,13 @@ wiremock = "0.6"
 # (`Box<dyn DnsResolve>`) -- see that module's doc comment for why native
 # `async fn`-in-trait isn't enough on its own.
 async-trait = "0.1"
+# colonia-prover: zlib-inflating raw git loose objects fetched over HTTP.
+flate2 = "1.0"
+# colonia-prover: hex-encoding raw 20-byte SHA-1 object ids read out of a
+# git tree object's binary entries into the 40-char hex form used in
+# `.git/objects/{2}/{38}` paths.
+hex = "0.4"
+# colonia-prover: losslessly embedding binary HTTP response bodies (raw
+# zlib git objects) inside an `HttpReplayProof`'s `String` fields, which
+# must stay valid UTF-8.
+base64 = "0.22"

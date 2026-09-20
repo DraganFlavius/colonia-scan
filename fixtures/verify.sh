@@ -60,6 +60,31 @@ fi
 bytes="$(wc -c < "${tmp}" | tr -d ' ')"
 echo "[ok] dangling-cname 404 fingerprint (${bytes} bytes)"
 
+# 4b) Cross-check against the DOCUMENTED, externally-recorded provenance
+# (github-pages-404.SOURCE.txt), not just internal self-consistency against
+# the checked-out file on disk. The `cmp` above alone would still "pass"
+# even if this exact file had been silently corrupted by a bad checkout
+# (e.g. a git-attributes bug letting core.autocrlf rewrite it) -- because
+# it only compares the live body against the same possibly-corrupted file.
+# This step is what actually catches that class of bug: it anchors to the
+# SHA-256 recorded at the time this fixture was really, live-fetched from
+# GitHub Pages, independent of whatever any given checkout currently has on
+# disk.
+source_note="${FIXTURE_ROOT}/dangling-cname/github-pages-404.SOURCE.txt"
+recorded_sha256="$(sed -n 's/^# SHA256: \([0-9a-f]\{64\}\)$/\1/p' "${source_note}")"
+if [[ -z "${recorded_sha256}" ]]; then
+  echo "could not parse a '# SHA256: <64 hex chars>' line out of ${source_note}" >&2
+  exit 1
+fi
+actual_sha256="$(sha256sum "${tmp}" | awk '{print $1}')"
+if [[ "${actual_sha256}" != "${recorded_sha256}" ]]; then
+  echo "served 404 body's SHA256 does not match its documented provenance:" >&2
+  echo "  expected (from ${source_note}): ${recorded_sha256}" >&2
+  echo "  actual   (live from :8082):     ${actual_sha256}" >&2
+  exit 1
+fi
+echo "[ok] dangling-cname 404 body matches documented provenance (sha256 ${actual_sha256})"
+
 # 5) Scope sanity: compose file must not reference public scan targets
 compose="${FIXTURE_ROOT}/docker-compose.yml"
 for f in hackthebox tryhackme bugcrowd hackerone; do
