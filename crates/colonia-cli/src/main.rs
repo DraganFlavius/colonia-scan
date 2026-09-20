@@ -188,9 +188,9 @@ async fn run_command(args: RunArgs) -> ExitCode {
     {
         Ok(summary) => {
             println!(
-                "PASS: pipeline complete -- {} finding(s) written to {}",
-                summary.total_findings,
-                args.out.display()
+                "PASS: pipeline complete -- {findings} finding(s) written to {out}",
+                findings = summary.total_findings,
+                out = args.out.display()
             );
             println!(
                 "{}",
@@ -218,9 +218,9 @@ fn keygen_command(args: KeygenArgs) -> ExitCode {
     match keygen(&args.out) {
         Ok((key_path, pub_path)) => {
             println!(
-                "PASS: wrote {} and {}",
-                key_path.display(),
-                pub_path.display()
+                "PASS: wrote {key} and {pubk}",
+                key = key_path.display(),
+                pubk = pub_path.display()
             );
             ExitCode::SUCCESS
         }
@@ -262,21 +262,21 @@ fn issue_scope_command(args: IssueScopeArgs) -> ExitCode {
     }
     match std::fs::write(&args.out, json) {
         Ok(()) => {
+            let wildcard = format!("*.{domain}", domain = args.domain);
+            let extras = if args.extra_domain.is_empty() {
+                String::new()
+            } else {
+                format!(", {extra_domains:?}", extra_domains = args.extra_domain)
+            };
             println!(
-                "PASS: wrote a scope token authorizing {:?}, {:?}{} to {}",
-                args.domain,
-                format!("*.{}", args.domain),
-                if args.extra_domain.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {:?}", args.extra_domain)
-                },
-                args.out.display()
+                "PASS: wrote a scope token authorizing {domain:?}, {wildcard:?}{extras} to {out}",
+                domain = args.domain,
+                out = args.out.display()
             );
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("FAIL: could not write {:?}: {err}", args.out);
+            eprintln!("FAIL: could not write {out:?}: {err}", out = args.out);
             ExitCode::FAILURE
         }
     }

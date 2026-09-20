@@ -65,10 +65,10 @@ fn run_colonia_cli(args: &[&str]) -> String {
         .unwrap_or_else(|e| panic!("failed to spawn the colonia binary with {args:?}: {e}"));
     assert!(
         output.status.success(),
-        "colonia {args:?} must exit successfully, got {:?}\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "colonia {args:?} must exit successfully, got {status:?}\nstdout: {stdout}\nstderr: {stderr}",
+        status = output.status,
+        stdout = String::from_utf8_lossy(&output.stdout),
+        stderr = String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).to_string()
 }
@@ -160,20 +160,18 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
     // ---- 4. Assert exactly two findings, one of each class ---------------
     assert_eq!(
         summary.total_findings, 2,
-        "expected exactly two findings (one ExposedGit, one SubdomainTakeover), got {:#?}",
-        summary
+        "expected exactly two findings (one ExposedGit, one SubdomainTakeover), got {summary:#?}"
+    );
+    let findings_by_class = &summary.findings_by_class;
+    assert_eq!(
+        findings_by_class.get("ExposedGit").copied(),
+        Some(1),
+        "expected exactly one ExposedGit finding, got {findings_by_class:#?}"
     );
     assert_eq!(
-        summary.findings_by_class.get("ExposedGit").copied(),
+        findings_by_class.get("SubdomainTakeover").copied(),
         Some(1),
-        "expected exactly one ExposedGit finding, got {:#?}",
-        summary.findings_by_class
-    );
-    assert_eq!(
-        summary.findings_by_class.get("SubdomainTakeover").copied(),
-        Some(1),
-        "expected exactly one SubdomainTakeover finding, got {:#?}",
-        summary.findings_by_class
+        "expected exactly one SubdomainTakeover finding, got {findings_by_class:#?}"
     );
     assert_eq!(summary.artifacts.len(), 2);
 

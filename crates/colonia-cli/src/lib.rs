@@ -346,8 +346,8 @@ pub fn load_signing_key(path: &Path) -> anyhow::Result<SigningKey> {
         .map_err(|e| anyhow::anyhow!("signing key file {path:?} is not valid hex: {e}"))?;
     let array: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
         anyhow::anyhow!(
-            "signing key file {path:?} must contain exactly 32 bytes (a hex-encoded Ed25519 seed), got {}",
-            bytes.len()
+            "signing key file {path:?} must contain exactly 32 bytes (a hex-encoded Ed25519 seed), got {n}",
+            n = bytes.len()
         )
     })?;
     Ok(SigningKey::from_bytes(&array))
