@@ -1,0 +1,16 @@
+[package]
+name = "colonia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Command-line entry point for the Colonia pipeline. Scaffolding only for Milestone 1 — subcommands land in a later milestone."
+
+[[bin]]
+name = "colonia"
+path = "src/main.rs"
+
+[dependencies]
+colonia-common = { path = "../colonia-common" }
+clap = { workspace = true }
+anyhow = { workspace = true }

@@ -1,0 +1,134 @@
+//! The contract between recon (DNS discovery) and everything downstream of
+//! it. Defining [`DnsResolve`] here — rather than in `colonia-recon` — lets
+//! `colonia-validator` and `colonia-prover` depend on the trait without
+//! depending on any concrete resolver implementation, and lets every
+//! consumer's tests substitute [`FakeDnsResolve`] instead of writing their
+//! own slightly-different fake.
+
+use std::net::IpAddr;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// The DNS facts gathered for a single host during recon.
+///
+/// `cname_chain` is ordered from the queried host outward — e.g. for
+/// `www.example.com -> cdn.example.com -> edge.provider.net`, this is
+/// `["cdn.example.com", "edge.provider.net"]`. An empty chain means the host
+/// has no CNAME (it may still have `a_records`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconResult {
+    pub host: String,
+    pub cname_chain: Vec<String>,
+    pub a_records: Vec<IpAddr>,
+}
+
+/// Abstraction over "can resolve DNS for a host", so validators, provers,
+/// and their tests don't need a live resolver.
+///
+/// # Invariant
+/// Implementations must not themselves perform any scope check — the caller
+/// (recon orchestration code) is responsible for calling
+/// [`crate::scope::assert_in_scope`] before invoking these methods with any
+/// user- or attacker-influenced `host`. This trait's job is DNS resolution,
+/// not authorization.
+///
+/// # `#[allow(async_fn_in_trait)]`
+/// This trait is not used as a trait object (`dyn DnsResolve`) anywhere in
+/// this workspace, and every implementation is expected to run on the same
+/// executor as its caller — so the lack of an auto-`Send` bound on the
+/// returned future (the reason this lint exists) is not a real hazard here.
+/// If a future consumer needs `dyn DnsResolve` or cross-thread futures,
+/// revisit this rather than silencing the lint further.
+#[allow(async_fn_in_trait)]
+pub trait DnsResolve {
+    /// Resolves the single CNAME target for `host`, if any. Returns
+    /// `Ok(None)` — not an error — when `host` has no CNAME record.
+    async fn resolve_cname(&self, host: &str) -> Result<Option<String>>;
+    /// Resolves all A records for `host`. Returns an empty `Vec` — not an
+    /// error — when there are none.
+    async fn resolve_a(&self, host: &str) -> Result<Vec<IpAddr>>;
+}
+
+/// A canned [`DnsResolve`] implementation for tests, driven entirely by
+/// data supplied via [`FakeDnsResolve::with_cname`] /
+/// [`FakeDnsResolve::with_a_records`]. Available behind the `test-support`
+/// feature so downstream crates (`colonia-validator`, `colonia-prover`,
+/// ...) and their test suites don't each write a slightly different fake.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct FakeDnsResolve {
+    cnames: std::collections::HashMap<String, String>,
+    a_records: std::collections::HashMap<String, Vec<IpAddr>>,
+}
+
+#[cfg(feature = "test-support")]
+impl FakeDnsResolve {
+    /// An empty fake that resolves nothing until configured.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `host`'s single CNAME target for subsequent
+    /// [`DnsResolve::resolve_cname`] calls.
+    pub fn with_cname(mut self, host: impl Into<String>, target: impl Into<String>) -> Self {
+        self.cnames.insert(host.into(), target.into());
+        self
+    }
+
+    /// Registers `host`'s A records for subsequent
+    /// [`DnsResolve::resolve_a`] calls.
+    pub fn with_a_records(mut self, host: impl Into<String>, records: Vec<IpAddr>) -> Self {
+        self.a_records.insert(host.into(), records);
+        self
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl DnsResolve for FakeDnsResolve {
+    async fn resolve_cname(&self, host: &str) -> Result<Option<String>> {
+        Ok(self.cnames.get(host).cloned())
+    }
+
+    async fn resolve_a(&self, host: &str) -> Result<Vec<IpAddr>> {
+        Ok(self.a_records.get(host).cloned().unwrap_or_default())
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn fake_resolver_round_trips_cname_and_a_records() {
+        let resolver = FakeDnsResolve::new()
+            .with_cname("www.example.com", "cdn.example.net")
+            .with_a_records(
+                "cdn.example.net",
+                vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+            );
+
+        let cname = resolver.resolve_cname("www.example.com").await.unwrap();
+        assert_eq!(cname.as_deref(), Some("cdn.example.net"));
+
+        let a_records = resolver.resolve_a("cdn.example.net").await.unwrap();
+        assert_eq!(a_records, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]);
+
+        // Hosts with no configured data resolve to None/empty, not an error.
+        assert!(
+            resolver
+                .resolve_cname("unknown.example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolver
+                .resolve_a("unknown.example.com")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
