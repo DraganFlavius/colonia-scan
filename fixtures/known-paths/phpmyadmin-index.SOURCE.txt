@@ -1,0 +1,38 @@
+# Provenance for phpmyadmin-index.html (body of GET /phpmyadmin/).
+#
+# IMPORTANT: Do not put this note inside phpmyadmin-index.html.
+#
+# Captured via a real live HTTP fetch against a running official
+# phpMyAdmin container — not typed from memory.
+#
+# Image: docker.io/library/phpmyadmin:latest
+# Image digest: sha256:9e915766488a0f603183367a4b51f5db6309ea801f3eaa25138a83815772b14f
+# phpMyAdmin version (from /var/www/html/package.json in that image): 5.2.3
+# Image created: 2026-09-19T01:22:28Z
+# Capture command: docker run --rm -e PMA_ARBITRARY=1 -p 19080:80 phpmyadmin:latest
+#                   && curl -sS http://127.0.0.1:19080/
+# Captured: 2026-09-20T17:47:10Z (UTC)
+#
+# The live login page is NOT a static document: phpMyAdmin rotates a CSRF
+# `token` and a `set_session` value on every GET. Two back-to-back fetches
+# of the same running container produced different SHA-256 hashes for that
+# reason (7bc2d9cb... vs 1894b87e...). Those two 32-hex values were frozen
+# to 00000000000000000000000000000000 in this stored snapshot so the
+# fixture is deterministic. Everything else — including
+# <title>phpMyAdmin</title>, name="pma_username", name="pma_password",
+# version:"5.2.3", and the HTTP-vs-HTTPS mismatch warning the live
+# instance emitted when fetched over plain HTTP — is the captured body.
+#
+# verify.sh therefore:
+#   1. byte-compares the served body against this frozen snapshot
+#   2. also greps the static signatures above, so a future "simplification"
+#      of this file that dropped the real login form would fail even if
+#      someone "fixed" the SHA-256 to match
+#
+# Distinctive fingerprint text:
+#   <title>phpMyAdmin</title>
+#   name="pma_username"
+#   name="pma_password"
+#   version:"5.2.3"
+# SHA256: 36f09d4d18dc1705f182a2089d554edf7231156c7b5b2fcc90cee35ebd1e7c0e
+# Bytes: 19037

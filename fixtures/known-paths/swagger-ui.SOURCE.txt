@@ -1,0 +1,28 @@
+# Provenance for swagger-ui.html (body of GET /swagger-ui.html).
+#
+# IMPORTANT: Do not put this note inside swagger-ui.html.
+#
+# Captured via a real live HTTP fetch against a running official
+# swagger-ui container — not typed from memory. Two back-to-back fetches
+# produced identical SHA-256 hashes; this file is static per image.
+#
+# Image: docker.io/swaggerapi/swagger-ui:latest
+# Image digest: sha256:f9b8432be04e320406157e26c3ff52a7e9a4bea7eabe5477e9636791737eb119
+# Image created: 2026-09-16T09:21:19Z
+# Capture command: docker run --rm -p 19081:8080 swaggerapi/swagger-ui:latest
+#                   && curl -sS http://127.0.0.1:19081/
+# Captured: 2026-09-20T17:47:10Z (UTC)
+# Upstream Last-Modified on the captured index.html: Wed, 16 Sep 2026 09:19:30 GMT
+#
+# This is the official static-distribution index.html from that image
+# (title "Swagger UI", <div id="swagger-ui">, swagger-ui-bundle.js). The
+# fixture serves it at /swagger-ui.html — the Springfox/known-path that
+# scanners look for — rather than only at /. CSS/JS siblings are not
+# bundled; the HTML signature is the fingerprint.
+#
+# Distinctive fingerprint text:
+#   <title>Swagger UI</title>
+#   id="swagger-ui"
+#   swagger-ui-bundle.js
+# SHA256: bb9928afd0ea8c12e124c42fef58fb080f36770389684badb2a4dcf548624eeb
+# Bytes: 734

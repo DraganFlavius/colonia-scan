@@ -1,15 +1,24 @@
-# Colonia local fixtures (Milestone 1)
+# Colonia local fixtures (Milestone 1 and 2)
 
 This fixture is the canonical test target for Milestone 1. Do not point the pipeline at any domain you do not own or have explicit written authorization to test.
 
+That warning still applies to every Milestone 2 service below. These containers exist so Colonia can be tested against deterministic, local targets. They must never be used as internet scan targets or deployed outside a local/CI lab network.
+
 ## What this provides
 
-| Service | Container | Port | Hostname (see `hosts.txt`) | Purpose |
-|---------|-----------|------|----------------------------|---------|
-| `vulnerable-git-host` | nginx:alpine | **8081** | `git-exposed.colonia.test` | Unprotected `.git` over HTTP (dotfiles + autoindex intentionally enabled) |
-| `dangling-cname-host` | nginx:alpine | **8082** | `dangling.colonia.test` | HTTP 404 whose body matches the real GitHub Pages “no site here” page byte-for-byte |
+| Service | Container | Port | Hostname (see `hosts.txt`) | Mechanism | What it simulates |
+|---------|-----------|------|----------------------------|-----------|-------------------|
+| `vulnerable-git-host` | nginx:alpine | **8081** | `git-exposed.colonia.test` | Exposed Git | Unprotected `.git` over HTTP (dotfiles + autoindex intentionally enabled) |
+| `dangling-cname-host` | nginx:alpine | **8082** | `dangling.colonia.test` | Subdomain takeover | HTTP 404 whose body matches the real GitHub Pages “no site here” page byte-for-byte |
+| `response-hygiene-good-host` | nginx:alpine | **8083** | `hygiene-good.colonia.test` | Response hygiene (control) | Same trivial page as the bad host, **with** CSP, HSTS, X-Content-Type-Options, X-Frame-Options: DENY, and a Set-Cookie with Secure / HttpOnly / SameSite=Strict |
+| `response-hygiene-bad-host` | nginx:alpine | **8084** | `hygiene-bad.colonia.test` | Response hygiene, open redirect, CORS | Same trivial page **without** those headers; `/redirect?url=` unchecked 302; `/cors` reflects any `Origin` in `Access-Control-Allow-Origin` **and** sets `Access-Control-Allow-Credentials: true` (the dangerous pair, not `ACAO: *`) |
+| `known-paths-host` | nginx:alpine | **8085** | `known-paths.colonia.test` | Known-path exposure | `/.env`, `/backup.sql.bak`, `/actuator/health`, `/phpmyadmin/`, `/swagger-ui.html`, `/listing/` autoindex |
+| `unauth-redis-host` | redis:alpine | **6380** | `redis.colonia.test` | Unauthenticated Redis | `redis-server --protected-mode no` and no password. **Intentionally insecure, local-only.** Host port 6380 avoids clashing with a developer Redis on 6379. |
+| `unauth-mongo-host` | mongo:7 | **27018** | `mongo.colonia.test` | Unauthenticated MongoDB | `mongod --bind_ip_all` with no `--auth` and no `MONGO_INITDB_ROOT_*`. **Intentionally insecure, local-only.** Host port 27018 avoids clashing with a developer mongod on 27017. |
 
-Both targets bind to localhost only via Docker port publishing. They must never be used as internet scan targets or deployed outside a local/CI lab network.
+DNS hygiene (SPF/DMARC) has no Docker service. `colonia-recon`'s `DnsResolve` / `FakeDnsResolve` already supplies canned TXT records for those tests; live DNS infrastructure is out of scope here.
+
+Both Milestone 1 targets, and every Milestone 2 target, bind via Docker port publishing on the developer machine / CI runner. They must never be used as internet scan targets or deployed outside a local/CI lab network.
 
 ## Quick start
 
@@ -20,14 +29,25 @@ docker compose -f fixtures/docker-compose.yml up -d
 # Smoke checks (no hosts file required)
 curl http://localhost:8081/.git/HEAD
 curl http://localhost:8082/
+curl -sSI http://localhost:8083/ | head
+curl -sSI http://localhost:8084/
+curl -sSI "http://localhost:8084/redirect?url=http://127.0.0.1:9/"
+curl -sSI -H "Origin: https://attacker.colonia.test" http://localhost:8084/cors
+curl http://localhost:8085/.env
+curl http://localhost:8085/actuator/health
+curl http://localhost:8085/phpmyadmin/ | head
+curl http://localhost:8085/swagger-ui.html
+curl http://localhost:8085/listing/
 ```
 
-Expected:
+Expected (Milestone 1):
 
 - Port 8081: `ref: refs/heads/master` (or `main`, depending on the fixture repo’s default branch)
 - Port 8082: HTTP 404 with the GitHub Pages missing-site HTML fingerprint
 
-Local verification gate (same checks CI should trust for Milestone 1):
+Expected (Milestone 2): see `bash fixtures/verify.sh`.
+
+Local verification gate (same checks CI should trust):
 
 ```bash
 bash fixtures/verify.sh
@@ -49,6 +69,20 @@ See `dangling-cname/github-pages-404.SOURCE.txt`. A comment was intentionally
 **not** embedded inside the HTML file — that would change bytes and break the
 Validator fingerprint.
 
+### Known-path fingerprint provenance
+
+Product fingerprints under `known-paths/` were captured from **real current
+instances** where that is feasible, then frozen into this repo so tests stay
+deterministic:
+
+| Path | Source | Notes |
+|------|--------|-------|
+| `/actuator/health` | Spring Boot 3.5.0 health-endpoint docs + a published live capture of the default compact body `{"status":"UP"}` (`application/vnd.spring-boot.actuator.v3+json`) | See `known-paths/actuator-health.SOURCE.txt` |
+| `/phpmyadmin/` | Live `GET /` against `phpmyadmin:latest` 5.2.3 (image digest in the SOURCE file), 2026-09-20 | CSRF `token` / `set_session` rotate per request; those two fields were frozen to zeros. Static signatures (`<title>phpMyAdmin</title>`, `pma_username`, `pma_password`, `version:"5.2.3"`) are asserted as well as SHA-256 of the snapshot. See `known-paths/phpmyadmin-index.SOURCE.txt` |
+| `/swagger-ui.html` | Live `GET /` against `swaggerapi/swagger-ui:latest` (image digest in the SOURCE file), 2026-09-20 | Static per image. See `known-paths/swagger-ui.SOURCE.txt` |
+| `/.env`, `/backup.sql.bak` | Dummy files invented for this fixture | Not product fingerprints; dummy values only (`dummy-not-real-…`) |
+| `/listing/` | nginx `autoindex on`, same pattern as Milestone 1 `exposed-git/nginx.conf` | Directory listing is the finding |
+
 ## Hostnames
 
 See [`hosts.txt`](./hosts.txt) for WSL (`/etc/hosts`) and Windows (`C:\Windows\System32\drivers\etc\hosts`) mapping instructions. Agents cannot edit those files for you.
@@ -65,3 +99,5 @@ HTTP clients still see `/.git/HEAD`.
 
 - Dummy credentials only (`API_KEY=dummy-not-real-12345`). Not real secrets.
 - The nginx config under `exposed-git/nginx.conf` **intentionally** serves `.git`. That misconfiguration is the point of the fixture and is scoped to this compose stack.
+- `unauth-redis-host` and `unauth-mongo-host` are **intentionally unauthenticated**. That is the finding. They listen on non-default host ports (6380, 27018) so they do not collide with a developer’s own Redis/Mongo, and they must not be published beyond localhost / the CI runner network.
+- `response-hygiene-bad-host` **intentionally** open-redirects and reflects CORS origins. Do not point it at the public internet.

@@ -1,0 +1,8 @@
+-- Dummy SQL backup for the Colonia Milestone 2 known-paths fixture.
+-- NOT real data. Served as /backup.sql.bak over HTTP on purpose.
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL
+);
+INSERT INTO users VALUES (1, 'dummy@colonia.test', 'not-a-real-hash');

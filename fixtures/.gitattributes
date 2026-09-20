@@ -39,3 +39,20 @@ exposed-git/secret-config.txt text eol=lf
 # line, even though every documented/CI invocation uses `bash verify.sh`
 # explicitly and so sidesteps that specific failure mode today.
 verify.sh text eol=lf
+docker-compose.yml text eol=lf
+README.md text eol=lf
+hosts.txt text eol=lf
+response-hygiene/** text eol=lf
+known-paths/nginx.conf text eol=lf
+known-paths/dot-env text eol=lf
+known-paths/backup.sql.bak text eol=lf
+known-paths/actuator-health.json text eol=lf
+known-paths/actuator-health.SOURCE.txt text eol=lf
+known-paths/swagger-ui.html text eol=lf
+known-paths/swagger-ui.SOURCE.txt text eol=lf
+# Live-captured phpMyAdmin login HTML. Treat as binary so a checkout cannot
+# rewrite it; CSRF tokens inside were frozen (see the sibling SOURCE file)
+# but the rest of the bytes are the captured Apache/PHP response.
+known-paths/phpmyadmin-index.html -text
+known-paths/phpmyadmin-index.SOURCE.txt text eol=lf
+known-paths/listing/readme.txt text eol=lf
