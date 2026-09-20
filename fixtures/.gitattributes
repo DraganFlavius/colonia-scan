@@ -63,4 +63,8 @@ known-paths/** text eol=lf
 known-paths/phpmyadmin-index.html -text -eol
 # Real PKZIP sample for the zip body_magic integration test (binary).
 known-paths/sample-backup.zip -text -eol
+tls-health/** text eol=lf
+# PEM material for the self-signed TLS fixture — keep byte-stable.
+tls-health/selfsigned.crt -text -eol
+tls-health/selfsigned.key -text -eol
 

@@ -13,6 +13,7 @@ That warning still applies to every Milestone 2 service below. These containers 
 | `response-hygiene-good-host` | nginx:alpine | **8083** | `hygiene-good.colonia.test` | Response hygiene (control) | Same trivial page as the bad host, **with** CSP, HSTS, X-Content-Type-Options, X-Frame-Options: DENY, and a Set-Cookie with Secure / HttpOnly / SameSite=Strict |
 | `response-hygiene-bad-host` | nginx:alpine | **8084** | `hygiene-bad.colonia.test` | Response hygiene, open redirect, CORS | Same trivial page **without** those headers; `/redirect?url=` unchecked 302; `/cors` reflects any `Origin` in `Access-Control-Allow-Origin` **and** sets `Access-Control-Allow-Credentials: true` (the dangerous pair, not `ACAO: *`) |
 | `known-paths-host` | nginx:alpine | **8085** | `known-paths.colonia.test` | Known-path exposure | `/.env`, `/backup.sql.bak`, `/actuator/health`, `/phpmyadmin/`, `/swagger-ui.html`, `/api-docs`, `/listing/` autoindex |
+| `tls-health-selfsigned-host` | nginx:alpine | **8543** (HTTPS) | `localhost` | TLS health | Self-signed, 1-day leaf over TLS 1.2/1.3 — live path for `check_tls_health` |
 | `unauth-redis-host` | redis:alpine | **6380** | `redis.colonia.test` | Unauthenticated Redis | `redis-server --protected-mode no` and no password. **Intentionally insecure, local-only.** Host port 6380 avoids clashing with a developer Redis on 6379. |
 | `unauth-mongo-host` | mongo:7 | **27018** | `mongo.colonia.test` | Unauthenticated MongoDB | `mongod --bind_ip_all` with no `--auth` and no `MONGO_INITDB_ROOT_*`. **Intentionally insecure, local-only.** Host port 27018 avoids clashing with a developer mongod on 27017. |
 
@@ -39,6 +40,7 @@ curl http://localhost:8085/phpmyadmin/ | head
 curl http://localhost:8085/swagger-ui.html
 curl http://localhost:8085/api-docs
 curl http://localhost:8085/listing/
+curl -vk https://localhost:8543/
 ```
 
 Expected (Milestone 1):
@@ -46,7 +48,7 @@ Expected (Milestone 1):
 - Port 8081: `ref: refs/heads/master` (or `main`, depending on the fixture repo’s default branch)
 - Port 8082: HTTP 404 with the GitHub Pages missing-site HTML fingerprint
 
-Expected (Milestone 2): see `bash fixtures/verify.sh`.
+Expected (Milestone 2): see `bash fixtures/verify.sh`. The TLS fixture on **8543** is self-signed — `curl -vk` is expected; a verifying client must reject it.
 
 Local verification gate (same checks CI should trust):
 

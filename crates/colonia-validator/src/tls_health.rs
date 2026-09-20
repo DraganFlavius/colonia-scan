@@ -10,15 +10,24 @@
 //! `x509-parser`, solely to read `notAfter` / issuer / subject from that
 //! DER — rustls does not surface calendar expiry on `TlsInfo`.
 //!
-//! # Test seam (no Prompt 2.0 Docker fixture)
-//! There is no TLS fixture in the Milestone 2 compose stack. Tests call
-//! [`evaluate_tls_health`] against manually constructed
-//! [`TlsHandshakeObservation`] values so expired / modern / TLS-1.0 cases
-//! stay deterministic. A live Docker self-signed nginx would not cleanly
-//! cover TLS 1.0 anyway: rustls (reqwest's backend) does not negotiate
-//! TLS 1.0/1.1, and modern OpenSSL images disable those protocols by
-//! default. Constructed observations match the prompt's "negotiated
-//! protocol version" wording and keep CI offline.
+//! # How self-signed / invalid-chain detection works
+//! A validating reqwest client (platform verifier **on**) is tried first.
+//! If that handshake fails for a **certificate-trust** reason, a **second,
+//! dedicated** client is built with verification deliberately disabled
+//! (`tls_danger_accept_invalid_certs` / `tls_danger_accept_invalid_hostnames`)
+//! **only** so we can complete the handshake, pull `TlsInfo` leaf DER, and
+//! classify self-signed (issuer==subject) vs other untrusted chain. That
+//! danger client is constructed inside [`observe_live_handshake`], never
+//! returned, never stored, and never used as colonia-validator's general
+//! HTTP client. Connection refused / timeout / non-cert errors do **not**
+//! take this path — they propagate as errors, not as TLS findings.
+//!
+//! # Fixtures / tests
+//! Live path: `fixtures/tls-health` nginx on **localhost:8543** (self-signed,
+//! 1-day leaf). TLS 1.0/1.1 stay synthetic via [`evaluate_tls_health`] —
+//! rustls will not negotiate them. Healthy valid-chain zero-findings are
+//! covered by constructed observations (no platform-trusted HTTPS fixture
+//! exists in the compose stack).
 
 use std::error::Error;
 use std::time::Duration;
@@ -178,6 +187,7 @@ async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObserv
     let (name, port) = split_host_port(host);
     let url = format!("https://{name}:{port}/");
 
+    // Validating client: platform certificate verification ON (the default).
     let validating = Client::builder()
         .tls_info(true)
         .redirect(Policy::none())
@@ -188,6 +198,26 @@ async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObserv
     match validating.get(&url).send().await {
         Ok(response) => observation_from_response(response, true),
         Err(err) if looks_like_certificate_failure(&err) => {
+            // ------------------------------------------------------------------
+            // DELIBERATE, NARROWLY-SCOPED EXCEPTION TO CERTIFICATE VERIFICATION
+            // ------------------------------------------------------------------
+            // The validating handshake above failed for a certificate-trust
+            // reason (self-signed / unknown issuer / hostname mismatch, etc.).
+            // To inspect the leaf we must complete *a* handshake. This client
+            // turns verification OFF (`tls_danger_accept_invalid_certs` and
+            // `tls_danger_accept_invalid_hostnames`) SOLELY for that recovery
+            // probe inside `check_tls_health` / `observe_live_handshake`.
+            //
+            // It is:
+            //   - built here ephemerally (not cached, not returned, not shared);
+            //   - NEVER used as colonia-validator's general HTTP client;
+            //   - NEVER reused by takeover / known-paths / response-hygiene /
+            //     exposed-git code paths.
+            //
+            // Turning verification off here is intentional so we can flag the
+            // bad cert — it is not a silent relaxation of Colonia's scanner
+            // security posture for ordinary HTTP.
+            // ------------------------------------------------------------------
             let accepting = Client::builder()
                 .tls_info(true)
                 .tls_danger_accept_invalid_certs(true)
@@ -195,7 +225,7 @@ async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObserv
                 .redirect(Policy::none())
                 .timeout(Duration::from_secs(15))
                 .build()
-                .context("building cert-accepting TLS client")?;
+                .context("building cert-accepting TLS client (tls_health recovery only)")?;
             let response = accepting.get(&url).send().await.with_context(|| {
                 format!(
                     "TLS handshake to {url} failed even with invalid-cert acceptance \
@@ -267,6 +297,9 @@ fn split_host_port(host: &str) -> (&str, u16) {
     (host, 443)
 }
 
+/// True only when the error chain looks like a *certificate trust* failure.
+/// Connection refused, timeouts, DNS failures, and similar must return false
+/// so they are not misclassified as TLS hygiene findings.
 fn looks_like_certificate_failure(err: &reqwest::Error) -> bool {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(e) = current {
@@ -339,6 +372,17 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    fn fixture_tests_enabled() -> bool {
+        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
+            eprintln!(
+                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
+                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
+            );
+            return false;
+        }
+        true
     }
 
     fn modern_valid_observation(now: DateTime<Utc>) -> TlsHandshakeObservation {
@@ -467,5 +511,37 @@ mod tests {
     fn split_host_port_defaults_to_443() {
         assert_eq!(split_host_port("example.com"), ("example.com", 443));
         assert_eq!(split_host_port("example.com:8443"), ("example.com", 8443));
+    }
+
+    // ---- live fixture (localhost:8543 self-signed) --------------------------
+
+    #[tokio::test]
+    async fn fixture_selfsigned_https_flags_self_signed_via_live_handshake() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8543";
+        let token = token_for(vec![host]);
+
+        let candidates = check_tls_health(host, &token)
+            .await
+            .expect("live TLS handshake against self-signed fixture must succeed");
+        let reasons = reasons_of(&candidates);
+
+        assert!(
+            reasons.iter().any(|r| r == REASON_CERT_SELF_SIGNED),
+            "live fixture must flag cert_self_signed after real tls_info/DER parse, got {reasons:?}"
+        );
+        // 1-day leaf → also inside the 30-day warning window.
+        assert!(
+            reasons.iter().any(|r| r == REASON_CERT_EXPIRES_SOON),
+            "1-day fixture leaf must also flag cert_expires_within_30_days, got {reasons:?}"
+        );
+        assert!(!reasons.iter().any(|r| r == REASON_TLS_DEPRECATED_PROTOCOL));
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c.finding_draft.vuln_class == VulnClass::WeakTlsConfiguration)
+        );
     }
 }
