@@ -25,9 +25,11 @@ use crate::proof::Proof;
 ///   trusted; deserializing one from JSON does not imply it is authentic,
 ///   exactly like [`crate::scope::ScopeToken`].
 ///
-/// Only [`crate::proof::HttpReplayProof`] is representable for Milestone 1;
-/// `proof_kind`/`proof_evidence` will grow into a tagged enum once a second
-/// [`Proof`] implementation exists.
+/// Milestone 1 used only [`crate::proof::HttpReplayProof`]. Milestone 2
+/// also represents [`crate::proof::RawExchangeProof`] via the same opaque
+/// `proof_kind` / `proof_evidence` fields. The two kinds use **different**
+/// evidence encodings (NUL-delimited HTTP text vs length-prefixed opaque
+/// bytes) — consumers must branch on `proof_kind` before parsing.
 ///
 /// # What `signature` covers — and, just as importantly, what it doesn't
 /// `signature` is computed over `evidence_sha256` **only** (32 bytes) — not

@@ -59,7 +59,7 @@ pub use response_hygiene::{
 pub use tls_health::{
     EXPIRY_WARN_WITHIN_DAYS, ObservedTlsVersion, REASON_CERT_CHAIN_INVALID, REASON_CERT_EXPIRED,
     REASON_CERT_EXPIRES_SOON, REASON_CERT_SELF_SIGNED, REASON_TLS_DEPRECATED_PROTOCOL,
-    TlsHandshakeObservation, check_tls_health, evaluate_tls_health,
+    TlsHandshakeObservation, check_tls_health, evaluate_tls_health, observe_tls_handshake,
 };
 pub use unauth_services::{ServiceKind, check_unauthenticated_service};
 

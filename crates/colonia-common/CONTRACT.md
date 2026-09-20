@@ -204,12 +204,18 @@ not invent a second candidate pipeline.
   This trait is intentionally left open: a second implementation,
   `EvmForkProof`, is planned for a later milestone and deliberately isn't
   stubbed out here yet.
-- **`HttpReplayProof`** — the only `Proof` implementation right now: proves
-  a finding by replaying the literal HTTP request/response that
-  demonstrated it (e.g. `GET /.git/HEAD` returning a real ref). Milestone 2
-  mechanisms that need a proof path will either reuse this or add a new
-  `Proof` impl in a later prompt — inventing stub proofs in the contract
-  layer is out of scope here.
+- **`HttpReplayProof`** — proves a finding by replaying the literal HTTP
+  request/response that demonstrated it (e.g. `GET /.git/HEAD` returning a
+  real ref). Milestone 2 HTTP-shaped mechanisms (response hygiene, known
+  paths) reuse this.
+- **`RawExchangeProof`** — the second real `Proof` implementation for
+  non-HTTP exchanges (DNS TXT, TLS handshake observation, raw TCP service
+  probes). Evidence is **length-prefixed** opaque bytes:
+  `u32_le(request_len) || request || u32_le(response_len) || response` —
+  not a NUL delimiter, because DER / BSON / RESP legitimately embed
+  `0x00`. Kind is `"raw-exchange"`. Deliberately minimal: no protocol
+  enum beyond what those classes need today. `colonia-verify --replay`
+  refuses this kind cleanly (HTTP GET replay does not apply).
 
 ## `artifact` — the final, portable output
 

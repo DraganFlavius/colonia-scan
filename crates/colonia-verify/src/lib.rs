@@ -230,7 +230,9 @@ pub struct ReplayedRequest {
 #[derive(Debug, Error)]
 pub enum ReplayError {
     #[error(
-        "proof kind {0:?} is not supported for --replay (only \"http-replay\" is representable in this milestone)"
+        "proof kind {0:?} is not supported for --replay (only \"http-replay\" can be live-replayed; \
+         \"raw-exchange\" and other kinds are cryptographically verifiable via verify_artifact but \
+         have no HTTP GET replay path)"
     )]
     UnsupportedProofKind(String),
     #[error(
@@ -339,6 +341,10 @@ pub async fn replay(
     token: &ScopeToken,
 ) -> Result<Vec<ReplayedRequest>, ReplayError> {
     if artifact.proof_kind != "http-replay" {
+        // Explicit kind gate *before* any NUL-split / GET-line extraction.
+        // A `"raw-exchange"` artifact must not fall through into
+        // HttpReplayProof-shaped parsing (which could yield zero GETs and
+        // a misleading empty success, or a confusing MalformedEvidence).
         return Err(ReplayError::UnsupportedProofKind(
             artifact.proof_kind.clone(),
         ));
@@ -879,6 +885,30 @@ GET http://the-only-real-one/ HTTP/1.1";
         let http = reqwest::Client::new();
         let result = tokio_test_block_on(replay(&artifact, &http, &token));
         assert!(matches!(result, Err(ReplayError::UnsupportedProofKind(_))));
+    }
+
+    #[test]
+    fn replay_rejects_raw_exchange_proof_kind_explicitly() {
+        use colonia_common::proof::RawExchangeProof;
+        let signing_key = generate_dev_keypair();
+        let proof = RawExchangeProof::from_utf8_exchange(
+            "DNS TXT example.com (reason=missing_spf)",
+            "(no TXT records)",
+        );
+        let artifact = SignedArtifact::sign(sample_finding(), &proof, &signing_key);
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+
+        let token = token_for(vec!["irrelevant.example.com"]);
+        let http = reqwest::Client::new();
+        let result = tokio_test_block_on(replay(&artifact, &http, &token));
+        match result {
+            Err(ReplayError::UnsupportedProofKind(kind)) => {
+                assert_eq!(kind, "raw-exchange");
+            }
+            other => {
+                panic!("raw-exchange must be refused with UnsupportedProofKind, got {other:?}")
+            }
+        }
     }
 
     /// The required regression test: a validly-self-signed `ScopeToken`

@@ -74,7 +74,8 @@ impl ObservedTlsVersion {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    /// Stable wire label for evidence / proofs (e.g. `"TLS1.2"`).
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Tls10 => "TLS1.0",
             Self::Tls11 => "TLS1.1",
@@ -90,6 +91,11 @@ impl ObservedTlsVersion {
 }
 
 /// Evidence gathered from one TLS handshake (live or test-constructed).
+///
+/// Carries both classification inputs (`self_signed`, `chain_validated`, …)
+/// and the **raw** handshake facts a third party can re-check without
+/// trusting Colonia's reason strings: issuer/subject/notAfter/protocol
+/// plus the leaf certificate DER (PEM via [`TlsHandshakeObservation::leaf_pem`]).
 #[derive(Debug, Clone)]
 pub struct TlsHandshakeObservation {
     pub negotiated_version: ObservedTlsVersion,
@@ -98,14 +104,50 @@ pub struct TlsHandshakeObservation {
     pub chain_validated: bool,
     /// `true` when leaf issuer DN equals subject DN.
     pub self_signed: bool,
+    /// Leaf certificate issuer DN, verbatim from the DER.
+    pub issuer: String,
+    /// Leaf certificate subject DN, verbatim from the DER.
+    pub subject: String,
+    /// Leaf certificate as raw DER bytes from `TlsInfo::peer_certificate`.
+    pub leaf_der: Vec<u8>,
+}
+
+impl TlsHandshakeObservation {
+    /// PEM encoding of [`Self::leaf_der`], suitable for `openssl x509 -in`.
+    pub fn leaf_pem(&self) -> String {
+        der_to_pem(&self.leaf_der)
+    }
+}
+
+fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        // STANDARD alphabet is ASCII; chunks are valid UTF-8.
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
 }
 
 /// `assert_in_scope` first, then a live HTTPS handshake against `host`
 /// (default port 443). Findings come from [`evaluate_tls_health`].
 pub async fn check_tls_health(host: &str, token: &ScopeToken) -> anyhow::Result<Vec<Candidate>> {
-    assert_in_scope(token, host)?;
-    let observation = observe_live_handshake(host).await?;
+    let observation = observe_tls_handshake(host, token).await?;
     Ok(evaluate_tls_health(host, &observation, Utc::now()))
+}
+
+/// Scoped live handshake capture for provers that need the raw leaf
+/// material (PEM / issuer / subject / notAfter / negotiated version), not
+/// only the validator's derived `reason` strings.
+pub async fn observe_tls_handshake(
+    host: &str,
+    token: &ScopeToken,
+) -> anyhow::Result<TlsHandshakeObservation> {
+    assert_in_scope(token, host)?;
+    observe_live_handshake(host).await
 }
 
 /// Pure evaluator used by production after a live observe and by unit tests
@@ -117,31 +159,36 @@ pub fn evaluate_tls_health(
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     let warn_deadline = now + chrono::Duration::days(EXPIRY_WARN_WITHIN_DAYS);
+    let raw = raw_handshake_extra(observation);
 
     if observation.not_after < now {
         out.push(tls_candidate(
             host,
             Severity::High,
             REASON_CERT_EXPIRED,
-            serde_json::json!({
-                "check": "certificate_expiry",
-                "reason": REASON_CERT_EXPIRED,
-                "not_after": observation.not_after.to_rfc3339(),
-                "now": now.to_rfc3339(),
-            }),
+            merge_extra(
+                &raw,
+                serde_json::json!({
+                    "check": "certificate_expiry",
+                    "reason": REASON_CERT_EXPIRED,
+                    "now": now.to_rfc3339(),
+                }),
+            ),
         ));
     } else if observation.not_after <= warn_deadline {
         out.push(tls_candidate(
             host,
             Severity::Medium,
             REASON_CERT_EXPIRES_SOON,
-            serde_json::json!({
-                "check": "certificate_expiry",
-                "reason": REASON_CERT_EXPIRES_SOON,
-                "not_after": observation.not_after.to_rfc3339(),
-                "warn_within_days": EXPIRY_WARN_WITHIN_DAYS,
-                "now": now.to_rfc3339(),
-            }),
+            merge_extra(
+                &raw,
+                serde_json::json!({
+                    "check": "certificate_expiry",
+                    "reason": REASON_CERT_EXPIRES_SOON,
+                    "warn_within_days": EXPIRY_WARN_WITHIN_DAYS,
+                    "now": now.to_rfc3339(),
+                }),
+            ),
         ));
     }
 
@@ -150,20 +197,26 @@ pub fn evaluate_tls_health(
             host,
             Severity::High,
             REASON_CERT_SELF_SIGNED,
-            serde_json::json!({
-                "check": "certificate_trust",
-                "reason": REASON_CERT_SELF_SIGNED,
-            }),
+            merge_extra(
+                &raw,
+                serde_json::json!({
+                    "check": "certificate_trust",
+                    "reason": REASON_CERT_SELF_SIGNED,
+                }),
+            ),
         ));
     } else if !observation.chain_validated {
         out.push(tls_candidate(
             host,
             Severity::High,
             REASON_CERT_CHAIN_INVALID,
-            serde_json::json!({
-                "check": "certificate_trust",
-                "reason": REASON_CERT_CHAIN_INVALID,
-            }),
+            merge_extra(
+                &raw,
+                serde_json::json!({
+                    "check": "certificate_trust",
+                    "reason": REASON_CERT_CHAIN_INVALID,
+                }),
+            ),
         ));
     }
 
@@ -172,15 +225,41 @@ pub fn evaluate_tls_health(
             host,
             Severity::High,
             REASON_TLS_DEPRECATED_PROTOCOL,
-            serde_json::json!({
-                "check": "protocol_version",
-                "reason": REASON_TLS_DEPRECATED_PROTOCOL,
-                "negotiated_version": observation.negotiated_version.as_str(),
-            }),
+            merge_extra(
+                &raw,
+                serde_json::json!({
+                    "check": "protocol_version",
+                    "reason": REASON_TLS_DEPRECATED_PROTOCOL,
+                }),
+            ),
         ));
     }
 
     out
+}
+
+/// Verbatim handshake facts shared across every TLS finding's `evidence.extra`
+/// so a client can re-examine the leaf without trusting Colonia's `reason`.
+fn raw_handshake_extra(observation: &TlsHandshakeObservation) -> serde_json::Value {
+    serde_json::json!({
+        "issuer": observation.issuer,
+        "subject": observation.subject,
+        "not_after": observation.not_after.to_rfc3339(),
+        "negotiated_version": observation.negotiated_version.as_str(),
+        "chain_validated": observation.chain_validated,
+        "self_signed": observation.self_signed,
+        "leaf_pem": observation.leaf_pem(),
+    })
+}
+
+fn merge_extra(raw: &serde_json::Value, specific: serde_json::Value) -> serde_json::Value {
+    let mut out = raw.as_object().cloned().unwrap_or_default();
+    if let Some(obj) = specific.as_object() {
+        for (k, v) in obj {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::Value::Object(out)
 }
 
 async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObservation> {
@@ -260,22 +339,31 @@ fn observation_from_response(
         not_after: leaf.not_after,
         chain_validated,
         self_signed: leaf.self_signed,
+        issuer: leaf.issuer,
+        subject: leaf.subject,
+        leaf_der: der.to_vec(),
     })
 }
 
 struct LeafCertFacts {
     not_after: DateTime<Utc>,
     self_signed: bool,
+    issuer: String,
+    subject: String,
 }
 
 fn parse_leaf_certificate(der: &[u8]) -> anyhow::Result<LeafCertFacts> {
     let (_, cert) = X509Certificate::from_der(der).context("parsing peer leaf certificate DER")?;
     let not_after = asn1_time_to_utc(&cert.validity().not_after)
         .context("converting certificate notAfter to UTC")?;
-    let self_signed = cert.issuer() == cert.subject();
+    let issuer = cert.issuer().to_string();
+    let subject = cert.subject().to_string();
+    let self_signed = issuer == subject;
     Ok(LeafCertFacts {
         not_after,
         self_signed,
+        issuer,
+        subject,
     })
 }
 
@@ -391,20 +479,49 @@ mod tests {
             not_after: now + Duration::days(365),
             chain_validated: true,
             self_signed: false,
+            issuer: "CN=modern.example.com".into(),
+            subject: "CN=modern.example.com".into(),
+            leaf_der: Vec::new(),
+        }
+    }
+
+    fn obs(
+        version: ObservedTlsVersion,
+        not_after: DateTime<Utc>,
+        chain_validated: bool,
+        self_signed: bool,
+    ) -> TlsHandshakeObservation {
+        let dn = if self_signed {
+            "CN=self".to_string()
+        } else {
+            "CN=subject".to_string()
+        };
+        TlsHandshakeObservation {
+            negotiated_version: version,
+            not_after,
+            chain_validated,
+            self_signed,
+            issuer: if self_signed {
+                dn.clone()
+            } else {
+                "CN=issuer".into()
+            },
+            subject: dn,
+            leaf_der: Vec::new(),
         }
     }
 
     #[test]
     fn expired_certificate_case_flags_cert_expired() {
         let now = Utc::now();
-        let obs = TlsHandshakeObservation {
-            negotiated_version: ObservedTlsVersion::Tls12,
-            not_after: now - Duration::days(1),
-            chain_validated: true,
-            self_signed: false,
-        };
+        let observation = obs(
+            ObservedTlsVersion::Tls12,
+            now - Duration::days(1),
+            true,
+            false,
+        );
 
-        let candidates = evaluate_tls_health("expired.example.com", &obs, now);
+        let candidates = evaluate_tls_health("expired.example.com", &observation, now);
         let reasons = reasons_of(&candidates);
         assert_eq!(
             reasons,
@@ -416,6 +533,23 @@ mod tests {
             VulnClass::WeakTlsConfiguration
         );
         assert!(!reasons.iter().any(|r| r == REASON_CERT_EXPIRES_SOON));
+        // Raw facts are always present alongside the derived reason.
+        assert!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("issuer")
+                .is_some()
+        );
+        assert!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("not_after")
+                .is_some()
+        );
     }
 
     #[test]
@@ -433,14 +567,14 @@ mod tests {
     #[test]
     fn tls_1_0_still_enabled_case_flags_deprecated_protocol() {
         let now = Utc::now();
-        let obs = TlsHandshakeObservation {
-            negotiated_version: ObservedTlsVersion::Tls10,
-            not_after: now + Duration::days(365),
-            chain_validated: true,
-            self_signed: false,
-        };
+        let observation = obs(
+            ObservedTlsVersion::Tls10,
+            now + Duration::days(365),
+            true,
+            false,
+        );
 
-        let candidates = evaluate_tls_health("legacy.example.com", &obs, now);
+        let candidates = evaluate_tls_health("legacy.example.com", &observation, now);
         let reasons = reasons_of(&candidates);
         assert_eq!(
             reasons,
@@ -461,39 +595,47 @@ mod tests {
     #[test]
     fn tls_1_1_is_also_flagged_as_deprecated() {
         let now = Utc::now();
-        let obs = TlsHandshakeObservation {
-            negotiated_version: ObservedTlsVersion::Tls11,
-            not_after: now + Duration::days(365),
-            chain_validated: true,
-            self_signed: false,
-        };
-        let reasons = reasons_of(&evaluate_tls_health("legacy11.example.com", &obs, now));
+        let observation = obs(
+            ObservedTlsVersion::Tls11,
+            now + Duration::days(365),
+            true,
+            false,
+        );
+        let reasons = reasons_of(&evaluate_tls_health(
+            "legacy11.example.com",
+            &observation,
+            now,
+        ));
         assert_eq!(reasons, vec![REASON_TLS_DEPRECATED_PROTOCOL.to_string()]);
     }
 
     #[test]
     fn cert_expiring_within_30_days_is_flagged() {
         let now = Utc::now();
-        let obs = TlsHandshakeObservation {
-            negotiated_version: ObservedTlsVersion::Tls13,
-            not_after: now + Duration::days(10),
-            chain_validated: true,
-            self_signed: false,
-        };
-        let reasons = reasons_of(&evaluate_tls_health("soon.example.com", &obs, now));
+        let observation = obs(
+            ObservedTlsVersion::Tls13,
+            now + Duration::days(10),
+            true,
+            false,
+        );
+        let reasons = reasons_of(&evaluate_tls_health("soon.example.com", &observation, now));
         assert_eq!(reasons, vec![REASON_CERT_EXPIRES_SOON.to_string()]);
     }
 
     #[test]
     fn self_signed_leaf_is_flagged() {
         let now = Utc::now();
-        let obs = TlsHandshakeObservation {
-            negotiated_version: ObservedTlsVersion::Tls13,
-            not_after: now + Duration::days(365),
-            chain_validated: false,
-            self_signed: true,
-        };
-        let reasons = reasons_of(&evaluate_tls_health("selfsigned.example.com", &obs, now));
+        let observation = obs(
+            ObservedTlsVersion::Tls13,
+            now + Duration::days(365),
+            false,
+            true,
+        );
+        let reasons = reasons_of(&evaluate_tls_health(
+            "selfsigned.example.com",
+            &observation,
+            now,
+        ));
         assert_eq!(reasons, vec![REASON_CERT_SELF_SIGNED.to_string()]);
         assert!(!reasons.iter().any(|r| r == REASON_CERT_CHAIN_INVALID));
     }
@@ -542,6 +684,35 @@ mod tests {
             candidates
                 .iter()
                 .all(|c| c.finding_draft.vuln_class == VulnClass::WeakTlsConfiguration)
+        );
+
+        let self_signed = candidates
+            .iter()
+            .find(|c| {
+                c.finding_draft
+                    .evidence
+                    .extra
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    == Some(REASON_CERT_SELF_SIGNED)
+            })
+            .expect("self-signed candidate");
+        let extra = &self_signed.finding_draft.evidence.extra;
+        assert!(
+            extra
+                .get("leaf_pem")
+                .and_then(|v| v.as_str())
+                .is_some_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----")),
+            "finding extra must carry independently-verifiable leaf PEM, got {extra}"
+        );
+        assert!(extra.get("issuer").and_then(|v| v.as_str()).is_some());
+        assert!(extra.get("subject").and_then(|v| v.as_str()).is_some());
+        assert!(extra.get("not_after").and_then(|v| v.as_str()).is_some());
+        assert!(
+            extra
+                .get("negotiated_version")
+                .and_then(|v| v.as_str())
+                .is_some()
         );
     }
 }

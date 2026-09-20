@@ -1,0 +1,848 @@
+//! Single-exchange proofs for Milestone 2 `VulnClass` variants.
+//!
+//! Unlike the multi-step git object walk, each of these mechanisms is
+//! proven by **one** live confirming exchange re-issued at proof time —
+//! the same discipline as [`crate::takeover_proof`]: never sign off the
+//! validator's (possibly stale) capture alone.
+//!
+//! # HTTP vs raw evidence
+//! - Response hygiene + known-path classes → [`HttpReplayProof`] (real HTTP).
+//! - DNS hygiene, TLS health, unauthenticated services → [`RawExchangeProof`]
+//!   (see `colonia_common::proof` for why `HttpReplayProof` would be a lie).
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use colonia_common::artifact::SignedArtifact;
+use colonia_common::finding::VulnClass;
+use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
+use colonia_common::recon_contract::DnsResolve;
+use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::validator_contract::Candidate;
+use colonia_validator::{
+    CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
+    check_cookie_flags, check_cors, check_dns_hygiene, check_known_paths, check_open_redirect,
+    check_response_hygiene, check_security_headers, check_unauthenticated_service,
+    evaluate_tls_health, observe_tls_handshake,
+};
+use ed25519_dalek::SigningKey;
+use reqwest::header::HeaderMap;
+use reqwest::{Client, StatusCode};
+
+/// Re-issues the single confirming exchange for a Milestone 2 candidate,
+/// packages it as the appropriate [`Proof`], and signs a [`SignedArtifact`].
+///
+/// `assert_in_scope` runs before any network I/O. The validator's stored
+/// evidence is used only as a **hint** for what to re-check (path, probe
+/// origin, DNS reason, …) — confirmation must succeed live or this returns
+/// `Err` rather than signing a stale finding.
+///
+/// # DNS
+/// `WeakDnsHygiene` needs a [`DnsResolve`]. Call
+/// [`prove_single_exchange_with_dns`] when you have one (tests: `FakeDnsResolve`;
+/// production: `colonia_recon::HickoryResolve`). This entry point refuses
+/// DNS classes so a missing resolver cannot silently skip re-confirmation.
+pub async fn prove_single_exchange(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+    signing_key: &SigningKey,
+) -> Result<SignedArtifact> {
+    match candidate.finding_draft.vuln_class {
+        VulnClass::WeakDnsHygiene => bail!(
+            "WeakDnsHygiene requires a DnsResolve — call prove_single_exchange_with_dns \
+             (production: HickoryResolve; tests: FakeDnsResolve)"
+        ),
+        _ => prove_single_exchange_inner(candidate, http, token, signing_key, None).await,
+    }
+}
+
+/// Like [`prove_single_exchange`], but accepts a [`DnsResolve`] so
+/// `WeakDnsHygiene` can be re-confirmed without depending on live system DNS
+/// in tests.
+pub async fn prove_single_exchange_with_dns(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+    signing_key: &SigningKey,
+    dns: &dyn DnsResolve,
+) -> Result<SignedArtifact> {
+    prove_single_exchange_inner(candidate, http, token, signing_key, Some(dns)).await
+}
+
+async fn prove_single_exchange_inner(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+    signing_key: &SigningKey,
+    dns: Option<&dyn DnsResolve>,
+) -> Result<SignedArtifact> {
+    let target = candidate.finding_draft.target.as_str();
+    // Scope the host the validator scoped. Unauth findings use `host:port` as
+    // target but scoped the bare host — strip a trailing `:port` for that
+    // class only (mirrors unauth_services).
+    let scope_host = match candidate.finding_draft.vuln_class {
+        VulnClass::UnauthenticatedNetworkService => bare_host(target),
+        _ => target,
+    };
+    assert_in_scope(token, scope_host)?;
+
+    let proof: Box<dyn Proof> = match candidate.finding_draft.vuln_class {
+        VulnClass::MissingSecurityHeaders
+        | VulnClass::InsecureCookie
+        | VulnClass::ClickjackingExposure => {
+            Box::new(prove_hygiene_root_get(candidate, http, token).await?)
+        }
+        VulnClass::CorsMisconfiguration => Box::new(prove_cors(candidate, http, token).await?),
+        VulnClass::OpenRedirect => Box::new(prove_open_redirect(candidate, http, token).await?),
+        VulnClass::ExposedSecretFile
+        | VulnClass::ExposedBackupFile
+        | VulnClass::ExposedAdminPanel
+        | VulnClass::ExposedApiDocumentation
+        | VulnClass::DirectoryListingEnabled => {
+            Box::new(prove_known_path(candidate, http, token).await?)
+        }
+        VulnClass::WeakDnsHygiene => {
+            let dns = dns.context("internal: WeakDnsHygiene reached without DnsResolve")?;
+            Box::new(prove_dns_hygiene(candidate, dns, token).await?)
+        }
+        VulnClass::WeakTlsConfiguration => Box::new(prove_tls_health(candidate, token).await?),
+        VulnClass::UnauthenticatedNetworkService => {
+            Box::new(prove_unauth_service(candidate, token).await?)
+        }
+        other => bail!(
+            "prove_single_exchange does not handle VulnClass::{other:?} \
+             (use the Milestone 1 git/takeover paths)"
+        ),
+    };
+
+    Ok(SignedArtifact::sign(
+        candidate.finding_draft.clone(),
+        proof.as_ref(),
+        signing_key,
+    ))
+}
+
+async fn prove_hygiene_root_get(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    // Re-run the same validator path so classification stays authoritative.
+    let live = check_response_hygiene(host, http, token).await?;
+    let still = live.iter().any(|c| {
+        c.finding_draft.vuln_class == candidate.finding_draft.vuln_class
+            && same_hygiene_identity(candidate, c)
+    });
+    if !still {
+        // Also accept cookie/header findings produced only via the shared GET
+        // when check_response_hygiene returns them under the same class.
+        bail!(
+            "live re-check of response hygiene on {host} no longer reproduces \
+             {:?}; refusing to sign stale evidence",
+            candidate.finding_draft.vuln_class
+        );
+    }
+
+    let url = format!("http://{host}/");
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?;
+    // Belt-and-suspenders: re-classify this exact response.
+    let from_headers = check_security_headers(&response);
+    let from_cookies = check_cookie_flags(&response);
+    let confirmed = from_headers
+        .iter()
+        .chain(from_cookies.iter())
+        .any(|c| c.finding_draft.vuln_class == candidate.finding_draft.vuln_class);
+    if !confirmed {
+        bail!(
+            "live GET {url} no longer classifies as {:?}; refusing to sign",
+            candidate.finding_draft.vuln_class
+        );
+    }
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("failed to read body from {url}"))?;
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format_http_exchange(status, &headers, &truncate_body(&body, 2048)),
+    })
+}
+
+fn same_hygiene_identity(expected: &Candidate, live: &Candidate) -> bool {
+    match expected.finding_draft.vuln_class {
+        VulnClass::InsecureCookie => {
+            expected.finding_draft.evidence.extra.get("cookie_name")
+                == live.finding_draft.evidence.extra.get("cookie_name")
+        }
+        _ => true,
+    }
+}
+
+async fn prove_cors(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let live = check_cors(host, http, token).await?;
+    if live.is_empty() {
+        bail!("live CORS re-check on {host} no longer confirms reflected Origin+credentials");
+    }
+
+    let url = format!("http://{host}/cors");
+    let response = http
+        .get(&url)
+        .header(reqwest::header::ORIGIN, CORS_PROBE_ORIGIN)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (CORS proof) failed"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let acao = header_line(&headers, "access-control-allow-origin");
+    let acac = header_line(&headers, "access-control-allow-credentials");
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1\nOrigin: {CORS_PROBE_ORIGIN}"),
+        response: format!("HTTP/1.1 {status}\n{acao}\n{acac}\n"),
+    })
+}
+
+async fn prove_open_redirect(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let param = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("parameter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("url");
+
+    let live = check_open_redirect(host, http, token).await?;
+    if live.is_empty() {
+        bail!("live open-redirect re-check on {host} no longer confirms Location == probe URL");
+    }
+
+    let no_follow = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build no-follow client for open-redirect proof")?;
+    let url = format!(
+        "http://{host}/redirect?{param}={}",
+        urlencoding_minimal(OPEN_REDIRECT_PROBE_URL)
+    );
+    let response = no_follow
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (open-redirect proof) failed"))?;
+    let status = response.status();
+    let location = header_line(response.headers(), "location");
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format!("HTTP/1.1 {status}\n{location}\n"),
+    })
+}
+
+async fn prove_known_path(
+    candidate: &Candidate,
+    http: &Client,
+    token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let path = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("path")
+        .and_then(|v| v.as_str())
+        .context("known-path candidate missing evidence.extra.path")?;
+
+    let live = check_known_paths(host, http, token, DEFAULT_PATH_FINGERPRINTS).await?;
+    let still = live.iter().any(|c| {
+        c.finding_draft.vuln_class == candidate.finding_draft.vuln_class
+            && c.finding_draft
+                .evidence
+                .extra
+                .get("path")
+                .and_then(|v| v.as_str())
+                == Some(path)
+    });
+    if !still {
+        bail!(
+            "live known-path re-check of {host}{path} no longer confirms {:?}; refusing to sign",
+            candidate.finding_draft.vuln_class
+        );
+    }
+
+    let url = format!("http://{host}{path}");
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .bytes()
+        .await
+        .with_context(|| format!("failed to read body from {url}"))?;
+    let body_text = String::from_utf8_lossy(&body);
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format_http_exchange(status, &headers, &truncate_body(&body_text, 4096)),
+    })
+}
+
+async fn prove_dns_hygiene(
+    candidate: &Candidate,
+    dns: &dyn DnsResolve,
+    token: &ScopeToken,
+) -> Result<RawExchangeProof> {
+    let domain = candidate.finding_draft.target.as_str();
+    let reason = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .context("DNS hygiene candidate missing evidence.extra.reason")?;
+    let queried_name = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("queried_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(domain);
+
+    let live = check_dns_hygiene(domain, dns, token).await?;
+    let still = live.iter().any(|c| {
+        c.finding_draft
+            .evidence
+            .extra
+            .get("reason")
+            .and_then(|v| v.as_str())
+            == Some(reason)
+    });
+    if !still {
+        bail!(
+            "live DNS hygiene re-check of {domain} no longer confirms reason={reason}; refusing to sign"
+        );
+    }
+
+    let txts = dns
+        .resolve_txt(queried_name)
+        .await
+        .with_context(|| format!("TXT lookup for {queried_name} failed"))?;
+
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("DNS TXT {queried_name} (reason={reason})"),
+        if txts.is_empty() {
+            "(no TXT records)".to_string()
+        } else {
+            txts.join("\n")
+        },
+    ))
+}
+
+async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<RawExchangeProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let reason = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .context("TLS health candidate missing evidence.extra.reason")?;
+
+    // Live re-confirm: scoped handshake + evaluate — never trust the
+    // validator's stored extra alone. The proof response carries the raw
+    // leaf material (issuer/subject/notAfter/protocol + PEM) so a client
+    // can re-check with openssl without trusting Colonia's `reason`.
+    let observation = observe_tls_handshake(host, token).await?;
+    let live = evaluate_tls_health(host, &observation, Utc::now());
+    let still = live.iter().any(|c| {
+        c.finding_draft
+            .evidence
+            .extra
+            .get("reason")
+            .and_then(|v| v.as_str())
+            == Some(reason)
+    });
+    if !still {
+        bail!(
+            "live TLS health re-check of {host} no longer confirms reason={reason}; refusing to sign"
+        );
+    }
+
+    let response = serde_json::json!({
+        "reason": reason,
+        "check": live.iter()
+            .find(|c| {
+                c.finding_draft.evidence.extra.get("reason").and_then(|v| v.as_str())
+                    == Some(reason)
+            })
+            .and_then(|c| c.finding_draft.evidence.extra.get("check").cloned())
+            .unwrap_or(serde_json::Value::Null),
+        "issuer": observation.issuer,
+        "subject": observation.subject,
+        "not_after": observation.not_after.to_rfc3339(),
+        "negotiated_version": observation.negotiated_version.as_str(),
+        "chain_validated": observation.chain_validated,
+        "self_signed": observation.self_signed,
+        "leaf_pem": observation.leaf_pem(),
+    });
+
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("TLS handshake inspection https://{host}/ (reason={reason})"),
+        response.to_string(),
+    ))
+}
+
+async fn prove_unauth_service(
+    candidate: &Candidate,
+    token: &ScopeToken,
+) -> Result<RawExchangeProof> {
+    let target = candidate.finding_draft.target.as_str();
+    let (host, port) = split_host_port(target)?;
+    let service = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("service")
+        .and_then(|v| v.as_str())
+        .context("unauth candidate missing evidence.extra.service")?;
+    let kind = match service {
+        "redis" => ServiceKind::Redis,
+        "mongodb" => ServiceKind::MongoDb,
+        "elasticsearch" => ServiceKind::Elasticsearch,
+        other => bail!("unknown unauth service kind {other:?}"),
+    };
+    let probe = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("probe")
+        .and_then(|v| v.as_str())
+        .unwrap_or(service);
+
+    let live = check_unauthenticated_service(host, port, kind, token)
+        .await?
+        .context("live unauth re-check no longer confirms an unauthenticated service")?;
+
+    if live
+        .finding_draft
+        .evidence
+        .extra
+        .get("unauthenticated_confirmed")
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
+        bail!("live unauth re-check missing unauthenticated_confirmed signal");
+    }
+
+    // Safety: never embed Redis/Mongo/ES response bodies in the proof —
+    // only the same success signal the validator records.
+    Ok(RawExchangeProof::from_utf8_exchange(
+        format!("read-only {service} probe to {host}:{port} ({probe})"),
+        format!(
+            "unauthenticated_confirmed=true\nprobe={probe}\nread_only=true\n\
+             (response body deliberately omitted from proof evidence)"
+        ),
+    ))
+}
+
+fn bare_host(target: &str) -> &str {
+    match target.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => target,
+    }
+}
+
+fn split_host_port(target: &str) -> Result<(&str, u16)> {
+    let (host, port_str) = target
+        .rsplit_once(':')
+        .context("unauth target must be host:port")?;
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port in unauth target {target:?}"))?;
+    Ok((host, port))
+}
+
+fn format_http_exchange(status: StatusCode, headers: &HeaderMap, body: &str) -> String {
+    let mut out = format!("HTTP/1.1 {status}\n");
+    for (name, value) in headers.iter() {
+        if let Ok(v) = value.to_str() {
+            out.push_str(name.as_str());
+            out.push_str(": ");
+            out.push_str(v);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(body);
+    out
+}
+
+fn header_line(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| format!("{name}: {v}"))
+        .unwrap_or_else(|| format!("{name}:"))
+}
+
+fn truncate_body(body: &str, max: usize) -> String {
+    if body.len() <= max {
+        body.to_string()
+    } else {
+        format!("{}…", &body[..max])
+    }
+}
+
+fn urlencoding_minimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use colonia_common::finding::{Evidence, Finding, Severity};
+    use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::validator_contract::Confidence;
+    use colonia_validator::{
+        DEFAULT_PATH_FINGERPRINTS, REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind,
+        check_dns_hygiene, check_known_paths, check_response_hygiene, check_tls_health,
+        check_unauthenticated_service,
+    };
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn token_for(domains: Vec<&str>) -> ScopeToken {
+        let signing_key = generate_dev_keypair();
+        let issued_at = Utc::now();
+        let expires_at = issued_at + Duration::hours(1);
+        ScopeToken::sign_new(
+            domains.into_iter().map(String::from).collect(),
+            issued_at,
+            expires_at,
+            &signing_key,
+        )
+    }
+
+    fn fixture_tests_enabled() -> bool {
+        if std::env::var("COLONIA_PROVER_FIXTURE_TESTS").is_err() {
+            eprintln!(
+                "skipping: set COLONIA_PROVER_FIXTURE_TESTS=1 with the fixture stack running \
+                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("colonia-prover-m2-{label}-{}", Uuid::new_v4()))
+    }
+
+    /// Write artifact + detached sig + pubkey, then require
+    /// `colonia_verify::verify_artifact` PASS — not a hand-rolled check.
+    fn assert_verifies_via_colonia_verify(artifact: &SignedArtifact, signing_key: &SigningKey) {
+        let dir = unique_temp_dir("verify");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (json_path, sig_path) =
+            crate::write_artifact_files(artifact, &dir, signing_key).expect("write artifacts");
+        let pubkey_path = dir.join("issuer.pub");
+        std::fs::write(
+            &pubkey_path,
+            hex::encode(signing_key.verifying_key().to_bytes()),
+        )
+        .unwrap();
+
+        let verified = colonia_verify::verify_artifact(&json_path, &sig_path, &pubkey_path)
+            .expect("colonia-verify must PASS on a freshly proven M2 artifact");
+        assert_eq!(verified.finding.id, artifact.finding.id);
+        assert_eq!(verified.proof_kind, artifact.proof_kind);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fixture_response_hygiene_proves_and_verifies() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8084";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+
+        let candidates = check_response_hygiene(host, &http, &token)
+            .await
+            .expect("hygiene fixture must respond");
+        let candidate = candidates
+            .into_iter()
+            .find(|c| c.finding_draft.vuln_class == VulnClass::MissingSecurityHeaders)
+            .expect("bad hygiene fixture must yield MissingSecurityHeaders");
+
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove_single_exchange must succeed against hygiene fixture");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_known_paths_proves_and_verifies() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8085";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+
+        let candidates = check_known_paths(host, &http, &token, DEFAULT_PATH_FINGERPRINTS)
+            .await
+            .expect("known-paths fixture must respond");
+        let candidate = candidates
+            .into_iter()
+            .find(|c| c.finding_draft.vuln_class == VulnClass::ExposedSecretFile)
+            .expect("known-paths fixture must expose /.env");
+
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove_single_exchange must succeed against known-paths fixture");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fake_dns_hygiene_proves_and_verifies() {
+        // No Docker DNS fixture — FakeDnsResolve is the intentional seam.
+        let domain = "dns-hygiene.colonia.test";
+        let token = token_for(vec![domain]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let dns = colonia_common::recon_contract::FakeDnsResolve::new()
+            .with_txt(domain, vec![]) // missing SPF
+            .with_txt(format!("_dmarc.{domain}"), vec![]);
+
+        let candidates = check_dns_hygiene(domain, &dns, &token)
+            .await
+            .expect("fake DNS check must succeed");
+        let candidate = candidates
+            .into_iter()
+            .find(|c| {
+                c.finding_draft
+                    .evidence
+                    .extra
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    == Some(REASON_MISSING_SPF)
+            })
+            .expect("missing SPF candidate");
+
+        let artifact =
+            prove_single_exchange_with_dns(&candidate, &http, &token, &signing_key, &dns)
+                .await
+                .expect("DNS prove must succeed against FakeDnsResolve");
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_tls_health_proves_and_verifies() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8543";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+
+        let candidates = check_tls_health(host, &token)
+            .await
+            .expect("tls fixture handshake must run");
+        let candidate = candidates
+            .into_iter()
+            .find(|c| {
+                c.finding_draft
+                    .evidence
+                    .extra
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    == Some(REASON_CERT_SELF_SIGNED)
+            })
+            .expect("self-signed TLS fixture must flag cert_self_signed");
+
+        // Finding extra must already carry independently-verifiable raw facts
+        // (not only a derived reason) — the shape before proving.
+        let finding_extra = &candidate.finding_draft.evidence.extra;
+        assert!(
+            finding_extra
+                .get("leaf_pem")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p.contains("-----BEGIN CERTIFICATE-----")),
+            "validator TLS finding extra must include leaf PEM, got {finding_extra}"
+        );
+
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove_single_exchange must succeed against TLS fixture");
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+
+        // PEM (and raw fields) must round-trip through the signed evidence blob.
+        use colonia_common::proof::{Proof, RawExchangeProof};
+        let decoded = RawExchangeProof::from_evidence_bytes(&artifact.proof_evidence)
+            .expect("raw-exchange evidence must decode");
+        let response_json: serde_json::Value =
+            serde_json::from_slice(&decoded.response).expect("TLS proof response must be JSON");
+        let pem = response_json
+            .get("leaf_pem")
+            .and_then(|v| v.as_str())
+            .expect("TLS proof response must include leaf_pem");
+        assert!(
+            pem.contains("-----BEGIN CERTIFICATE-----")
+                && pem.contains("-----END CERTIFICATE-----"),
+            "leaf_pem must be a full PEM block"
+        );
+        assert!(
+            response_json
+                .get("issuer")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("not_after")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("negotiated_version")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        // Round-trip: re-encoding the decoded proof must match the artifact bytes.
+        assert_eq!(
+            RawExchangeProof {
+                request: decoded.request.clone(),
+                response: decoded.response.clone(),
+            }
+            .evidence_bytes(),
+            artifact.proof_evidence
+        );
+
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_unauth_redis_proves_and_verifies() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost";
+        let port = 6380;
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+
+        let candidate = check_unauthenticated_service(host, port, ServiceKind::Redis, &token)
+            .await
+            .expect("redis probe must not error")
+            .expect("unauth redis fixture must produce a candidate");
+
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove_single_exchange must succeed against redis fixture");
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+        // Safety: proof must not embed a Redis INFO-style dump.
+        let evidence = String::from_utf8_lossy(&artifact.proof_evidence);
+        assert!(evidence.contains("unauthenticated_confirmed=true"));
+        assert!(!evidence.contains("redis_version"));
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_is_rejected_before_http() {
+        let token = token_for(vec!["in-scope.example.com"]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: "out-of-scope.example.com".to_string(),
+                vuln_class: VulnClass::MissingSecurityHeaders,
+                severity: Severity::Medium,
+                discovered_at: Utc::now(),
+                evidence: Evidence::default(),
+            },
+            confidence: Confidence::Confirmed,
+        };
+        let err = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect_err("out-of-scope must fail assert_in_scope");
+        let _ = err;
+    }
+
+    #[tokio::test]
+    async fn dns_entry_point_without_resolver_refuses_weak_dns() {
+        let token = token_for(vec!["example.com"]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: "example.com".to_string(),
+                vuln_class: VulnClass::WeakDnsHygiene,
+                severity: Severity::Medium,
+                discovered_at: Utc::now(),
+                evidence: Evidence {
+                    raw_request: None,
+                    raw_response: None,
+                    extra: serde_json::json!({"reason": REASON_MISSING_SPF}),
+                },
+            },
+            confidence: Confidence::Confirmed,
+        };
+        let err = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect_err("prove_single_exchange must refuse DNS without a resolver");
+        assert!(
+            err.to_string().contains("DnsResolve"),
+            "error should mention DnsResolve, got: {err}"
+        );
+    }
+}
