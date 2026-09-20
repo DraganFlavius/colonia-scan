@@ -246,13 +246,30 @@ async fn resolve_ref_to_sha(
     exchanges: &mut Vec<HttpExchange>,
 ) -> Result<String> {
     let loose_path = format!(".git/{head_ref}");
-    if let Ok(bytes) = fetch(http, host, &loose_path, exchanges).await {
-        let text = String::from_utf8(bytes).context("loose ref file is not valid UTF-8")?;
-        let sha = text.trim();
-        if is_valid_sha(sha) {
-            return Ok(sha.to_string());
+    match fetch(http, host, &loose_path, exchanges).await {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).context("loose ref file is not valid UTF-8")?;
+            let sha = text.trim();
+            if is_valid_sha(sha) {
+                return Ok(sha.to_string());
+            }
+            bail!("loose ref file {loose_path} did not contain a valid 40-hex-char SHA: {sha:?}");
         }
-        bail!("loose ref file {loose_path} did not contain a valid 40-hex-char SHA: {sha:?}");
+        Err(err) => {
+            // Not a hard failure: a repository that has been `git gc`'d
+            // has no loose ref files at all, only `packed-refs` -- this is
+            // an expected, routine fallback, not a problem with the walk.
+            // Logged (rather than the previous silent `if let Ok`) so a
+            // real run's trace output shows *which* path was actually
+            // taken, matching how colonia-recon/colonia-validator log
+            // their own best-effort/skip-and-continue branches instead of
+            // discarding the reason silently.
+            tracing::debug!(
+                loose_path = %loose_path,
+                error = %err,
+                "loose ref file unavailable; falling back to packed-refs"
+            );
+        }
     }
 
     let bytes = fetch(http, host, ".git/packed-refs", exchanges)

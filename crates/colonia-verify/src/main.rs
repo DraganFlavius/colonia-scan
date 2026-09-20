@@ -5,7 +5,8 @@
 //! really checks.
 
 use clap::Parser;
-use colonia_verify::{VerifyError, replay, verify_artifact};
+use colonia_common::scope::ScopeToken;
+use colonia_verify::{VerifyError, load_scope_token, replay, verify_artifact};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -33,14 +34,46 @@ struct Cli {
     /// live, and report whether the live response still matches what was
     /// recorded. Read-only: only ever re-issues the exact GETs already
     /// present in the artifact -- never anything else, and never anything
-    /// that could claim or register a dangling resource.
+    /// that could claim or register a dangling resource. Requires
+    /// --scope-token: --replay makes live network requests, so (like every
+    /// other network-facing operation in this workspace) it is not allowed
+    /// to run without an explicit authorization check.
     #[arg(long)]
     replay: bool,
+
+    /// Path to a ScopeToken JSON file authorizing the host(s) about to be
+    /// replayed. Required if, and only if, --replay is passed -- the
+    /// default (non-replay) check makes no network request at all and
+    /// needs no scope token.
+    #[arg(long)]
+    scope_token: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    // Checked before any file I/O or network action at all: --replay
+    // makes live network requests, so it may not run without an explicit
+    // scope authorization to check them against.
+    let scope_token: Option<ScopeToken> = if cli.replay {
+        let Some(scope_token_path) = &cli.scope_token else {
+            println!(
+                "FAIL: --replay requires --scope-token <path> (a ScopeToken JSON file authorizing \
+                 the host(s) about to be replayed) -- refusing to make any live request without one"
+            );
+            return ExitCode::FAILURE;
+        };
+        match load_scope_token(scope_token_path) {
+            Ok(token) => Some(token),
+            Err(err) => {
+                println!("FAIL: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
 
     let artifact = match verify_artifact(&cli.artifact, &cli.signature, &cli.pubkey) {
         Ok(artifact) => artifact,
@@ -57,15 +90,20 @@ async fn main() -> ExitCode {
     );
 
     if cli.replay {
-        return run_replay(&artifact).await;
+        let token = scope_token
+            .expect("checked above: cli.replay implies scope_token was loaded successfully");
+        return run_replay(&artifact, &token).await;
     }
 
     ExitCode::SUCCESS
 }
 
-async fn run_replay(artifact: &colonia_common::artifact::SignedArtifact) -> ExitCode {
+async fn run_replay(
+    artifact: &colonia_common::artifact::SignedArtifact,
+    token: &ScopeToken,
+) -> ExitCode {
     let http = reqwest::Client::new();
-    match replay(artifact, &http).await {
+    match replay(artifact, &http, token).await {
         Ok(results) => {
             let mut all_matched = true;
             for r in &results {

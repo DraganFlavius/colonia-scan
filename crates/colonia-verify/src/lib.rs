@@ -3,19 +3,29 @@
 //! `colonia-prover`.
 //!
 //! # Why this crate's production logic touches almost nothing from colonia-common
-//! [`verify_artifact`] and [`replay`] -- the two functions that actually
-//! do the verifying -- read exactly one type from `colonia-common`:
-//! [`colonia_common::artifact::SignedArtifact`]. They never touch
-//! `colonia-common`'s scope, recon, or validator machinery. That's
-//! deliberate: this tool is meant to be small enough that a third party --
-//! someone on a client's own security team, auditing the signing scheme
-//! itself rather than trusting this project's own say-so -- can read the
-//! whole thing and be convinced, without first having to understand the
-//! rest of the Colonia pipeline. (This crate's *tests*, below, do also
-//! reach into `colonia_common::finding` / `colonia_common::proof` /
-//! `colonia_common::scope` to build sample fixtures to verify against --
-//! that's test-only scaffolding, not part of what this crate ships or
-//! relies on to do its actual job.)
+//! [`verify_artifact`] -- the default, no-network check -- reads exactly
+//! one type from `colonia-common`: [`colonia_common::artifact::SignedArtifact`].
+//! It never touches `colonia-common`'s scope, recon, or validator
+//! machinery. That's deliberate: this tool is meant to be small enough
+//! that a third party -- someone on a client's own security team, auditing
+//! the signing scheme itself rather than trusting this project's own
+//! say-so -- can read the whole thing and be convinced, without first
+//! having to understand the rest of the Colonia pipeline.
+//!
+//! [`replay`] is the one exception, and a deliberate, reviewed one: `
+//! --replay` makes *live* network requests, so it takes a
+//! [`colonia_common::scope::ScopeToken`] and calls
+//! [`colonia_common::scope::assert_in_scope`] on every URL before issuing
+//! any of them -- the same non-negotiable rule every other network-facing
+//! function in this workspace already follows (see
+//! `colonia-common/CONTRACT.md`'s scope section). Before this was added,
+//! `colonia-verify` was the one crate in the workspace that could issue a
+//! live HTTP request with no scope check anywhere: anyone holding an
+//! Ed25519 keypair could build their own self-consistent
+//! `SignedArtifact` naming an arbitrary URL, sign it themselves, and run
+//! `colonia-verify --replay --pubkey <their-own-key>` to make this tool
+//! issue a live GET to that URL. `verify_artifact` itself still makes no
+//! network request and needs no scope token -- only `--replay` does.
 //!
 //! # Why `--pubkey` is a separate, externally-supplied file
 //! `SignedArtifact` carries its own `signer_pubkey` field, and
@@ -47,6 +57,7 @@
 //! artifact to do.
 
 use colonia_common::artifact::SignedArtifact;
+use colonia_common::scope::{ScopeToken, assert_in_scope};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -230,8 +241,60 @@ pub enum ReplayError {
     NotUtf8,
     #[error("no \"GET <url> HTTP/1.1\" request line found in the recorded evidence to replay")]
     NoRequestsFound,
+    #[error("recorded evidence contains a URL that could not be parsed as a URL: {0:?}")]
+    MalformedUrl(String),
+    #[error("refusing to replay {url:?}: out of scope for the given --scope-token ({reason})")]
+    OutOfScope { url: String, reason: String },
     #[error("GET {url} failed: {reason}")]
     RequestFailed { url: String, reason: String },
+}
+
+/// Everything that can go wrong loading a `--scope-token` file for
+/// [`replay`].
+#[derive(Debug, Error)]
+pub enum ScopeTokenLoadError {
+    #[error("could not read --scope-token file ({path}): {reason}")]
+    Unreadable { path: String, reason: String },
+    #[error("--scope-token file ({path}) is not a valid ScopeToken JSON document: {reason}")]
+    Malformed { path: String, reason: String },
+}
+
+/// Reads and parses `path` as a [`ScopeToken`] JSON document.
+///
+/// This does **not** independently verify the token's signature or
+/// expiry here -- exactly as everywhere else in this workspace, that
+/// verification happens inside [`assert_in_scope`] (which [`replay`]
+/// calls per-URL below), not as a separate up-front step. A syntactically
+/// well-formed but invalid/expired/tampered token still loads
+/// successfully here; it is rejected later, at the point it's actually
+/// used to authorize a URL, with the same [`colonia_common::scope::ScopeError`]
+/// reasons `assert_in_scope` produces everywhere else in the codebase.
+pub fn load_scope_token(path: &Path) -> Result<ScopeToken, ScopeTokenLoadError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ScopeTokenLoadError::Unreadable {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    serde_json::from_str(&text).map_err(|e| ScopeTokenLoadError::Malformed {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })
+}
+
+/// Extracts the `host` (or `host:port`, matching the exact
+/// `host[:port]` string convention `colonia_common::scope::assert_in_scope`
+/// and every other network-facing function in this workspace already use
+/// as their "target host" for scope checks) out of a full URL like
+/// `http://localhost:8081/.git/HEAD`.
+fn url_authority(url_str: &str) -> Result<String, ReplayError> {
+    let parsed =
+        reqwest::Url::parse(url_str).map_err(|_| ReplayError::MalformedUrl(url_str.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ReplayError::MalformedUrl(url_str.to_string()))?;
+    Ok(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
 }
 
 /// Re-issues every `GET` request captured in `artifact`'s evidence, live,
@@ -250,9 +313,30 @@ pub enum ReplayError {
 /// no writes, no claims, and nothing beyond exactly re-issuing requests
 /// that were already, literally, issued once before to produce this same
 /// artifact.
+///
+/// # Scope enforcement, and what it doesn't cover
+/// Every URL extracted from the evidence is checked against `token` via
+/// [`assert_in_scope`] **before any of them are issued** -- if even one
+/// URL is out of scope, the entire replay is refused with
+/// [`ReplayError::OutOfScope`] naming that URL; this never silently
+/// replays the in-scope subset and drops the rest. This is a fail-closed,
+/// all-or-nothing check, run once up front, not a per-request filter.
+///
+/// What this confirms: the live requests `--replay` is about to make stay
+/// within a scope the *operator* explicitly supplied via `--scope-token`.
+/// What this does **not** yet confirm: that the scope token's own issuer
+/// is a trusted identity -- exactly like every other `ScopeToken` use in
+/// this workspace today, `token` is accepted on nothing more than its own
+/// internal self-consistency (a valid, unexpired signature over its own
+/// contents), not against any external trust anchor or registry of
+/// approved issuers. Pinning a real trust anchor for *who* is allowed to
+/// issue scope tokens at all is a control-plane-era concern -- deliberately
+/// out of scope for this local CLI tool today, same as it is everywhere
+/// else `assert_in_scope` is called in this codebase.
 pub async fn replay(
     artifact: &SignedArtifact,
     http: &reqwest::Client,
+    token: &ScopeToken,
 ) -> Result<Vec<ReplayedRequest>, ReplayError> {
     if artifact.proof_kind != "http-replay" {
         return Err(ReplayError::UnsupportedProofKind(
@@ -278,6 +362,17 @@ pub async fn replay(
     let urls = extract_get_urls(request_text);
     if urls.is_empty() {
         return Err(ReplayError::NoRequestsFound);
+    }
+
+    // Fail closed: check every URL against `token` before issuing *any*
+    // of them. One out-of-scope URL refuses the whole replay -- see the
+    // "Scope enforcement" section on this function's own doc comment.
+    for url in &urls {
+        let authority = url_authority(url)?;
+        assert_in_scope(token, &authority).map_err(|err| ReplayError::OutOfScope {
+            url: url.clone(),
+            reason: err.to_string(),
+        })?;
     }
 
     let mut results = Vec::with_capacity(urls.len());
@@ -402,6 +497,22 @@ mod tests {
             request: "GET http://git-exposed.colonia.test/.git/HEAD HTTP/1.1".to_string(),
             response: "HTTP/1.1 200\n\nref: refs/heads/master".to_string(),
         }
+    }
+
+    /// Same shape used by every other network-facing function's tests
+    /// across this workspace (`colonia-recon`, `colonia-validator`,
+    /// `colonia-prover`) -- a freshly self-signed, short-lived token
+    /// authorizing exactly `domains`.
+    fn token_for(domains: Vec<&str>) -> ScopeToken {
+        let signing_key = generate_dev_keypair();
+        let issued_at = Utc::now();
+        let expires_at = issued_at + chrono::Duration::hours(1);
+        ScopeToken::sign_new(
+            domains.into_iter().map(String::from).collect(),
+            issued_at,
+            expires_at,
+            &signing_key,
+        )
     }
 
     /// Writes a locally-built [`SignedArtifact`] to disk as the three
@@ -737,8 +848,10 @@ GET http://the-only-real-one/ HTTP/1.1";
         let mut artifact = SignedArtifact::sign(sample_finding(), &sample_proof(), &signing_key);
         artifact.proof_evidence = evidence;
 
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
         let http = reqwest::Client::new();
-        let results = replay(&artifact, &http)
+        let results = replay(&artifact, &http, &token)
             .await
             .expect("replay must succeed against a live mock server");
         assert_eq!(results.len(), 2);
@@ -758,9 +871,75 @@ GET http://the-only-real-one/ HTTP/1.1";
         let mut artifact = SignedArtifact::sign(sample_finding(), &sample_proof(), &signing_key);
         artifact.proof_kind = "some-future-proof-kind".to_string();
 
+        // The unsupported-proof-kind check is the very first thing `replay`
+        // does, before evidence is even parsed for URLs -- so which
+        // domains this token authorizes is irrelevant here; it's never
+        // consulted.
+        let token = token_for(vec!["irrelevant.example.com"]);
         let http = reqwest::Client::new();
-        let result = tokio_test_block_on(replay(&artifact, &http));
+        let result = tokio_test_block_on(replay(&artifact, &http, &token));
         assert!(matches!(result, Err(ReplayError::UnsupportedProofKind(_))));
+    }
+
+    /// The required regression test: a validly-self-signed `ScopeToken`
+    /// authorizing one domain, an artifact whose evidence URL points at a
+    /// *different*, out-of-scope host. `--replay` must refuse the entire
+    /// replay with a clear scope-violation reason -- and, mock-enforced
+    /// (not just log-checked, matching the `.expect(0)` pattern
+    /// `colonia-validator`'s tests already use), zero HTTP requests may
+    /// ever reach that host.
+    #[tokio::test]
+    async fn replay_refuses_an_out_of_scope_url_and_makes_zero_requests() {
+        let mock_server = MockServer::start().await;
+        // `.expect(0)`: wiremock panics on drop if this is ever matched.
+        // If `replay` reached the network before (or despite) the scope
+        // check below, this mock is well-formed enough to match and this
+        // test would fail on drop independent of the assertions below.
+        Mock::given(method("GET"))
+            .and(wm_path("/.git/HEAD"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ref: refs/heads/master"))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let out_of_scope_host = mock_server.address().to_string();
+        let request = format!("GET http://{out_of_scope_host}/.git/HEAD HTTP/1.1");
+        let response = "HTTP/1.1 200\n\nref: refs/heads/master";
+        let mut evidence = request.into_bytes();
+        evidence.push(0);
+        evidence.extend_from_slice(response.as_bytes());
+
+        let signing_key = generate_dev_keypair();
+        let mut artifact = SignedArtifact::sign(sample_finding(), &sample_proof(), &signing_key);
+        artifact.proof_evidence = evidence;
+
+        // Authorizes a completely different domain than the mock server's
+        // actual address.
+        let token = token_for(vec!["totally-different.example.com"]);
+        let http = reqwest::Client::new();
+
+        let result = replay(&artifact, &http, &token).await;
+        match result {
+            Err(ReplayError::OutOfScope { url, .. }) => {
+                assert!(
+                    url.contains(&out_of_scope_host),
+                    "the OutOfScope error must name the actual out-of-scope URL, got {url:?}"
+                );
+            }
+            other => {
+                panic!("expected replay to refuse with ReplayError::OutOfScope, got {other:?}")
+            }
+        }
+
+        let received = mock_server
+            .received_requests()
+            .await
+            .expect("mock server must support request recording");
+        assert!(
+            received.is_empty(),
+            "an out-of-scope URL must never be requested at all, got {} request(s)",
+            received.len()
+        );
     }
 
     /// Tiny helper so the one synchronous test above doesn't need to be
