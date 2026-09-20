@@ -32,8 +32,10 @@
 //! because an upstream caller (in the real pipeline) probably already did.
 
 mod fingerprints;
+mod path_fingerprints;
 
 pub use fingerprints::DEFAULT_FINGERPRINTS;
+pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
 
 use std::sync::LazyLock;
 

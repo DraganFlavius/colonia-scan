@@ -84,6 +84,13 @@ Colonia is allowed to touch the network without going through it.
   `body_signature` (and optionally matches `http_status`), it's
   `service_name`'s de-provisioned page." All fields are `'static` because
   these are compiled-in constants, not runtime data.
+- **`PathFingerprint`** — one entry in a known-path fingerprint database:
+  "if `GET path` returns a body containing `body_signature` (and every
+  `extra_body_signatures` marker, and optionally matching `http_status`),
+  it's `service_name` exposed there." `body_signature` is a stable product
+  marker (title, version-string format, login field names), never a
+  request-varying CSRF/session token. `.matches_body(body)` is the
+  substring check scanners and tests must use.
 
 ## `proof` — how a candidate gets proven
 

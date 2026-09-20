@@ -48,6 +48,33 @@ echo "== colonia fixtures verify =="
 "${COMPOSE[@]}" config >/dev/null
 echo "[ok] docker compose config"
 
+# 1b) .gitattributes directory globs must apply to files that do not yet
+# exist. `git check-attr -a` omits unspecified attributes, so a per-file
+# list can look complete on today's tracked files while the next HTML
+# added under known-paths/ silently inherits core.autocrlf. These canary
+# paths are deliberately not tracked.
+assert_git_attr() {
+  local path="$1"
+  local attr="$2"
+  local want="$3"
+  local line value
+  line="$(git check-attr "${attr}" -- "${path}")"
+  value="${line##*: }"
+  if [[ "${value}" != "${want}" ]]; then
+    echo "git check-attr ${attr} ${path}: expected ${want}, got ${value} (${line})" >&2
+    exit 1
+  fi
+}
+assert_git_attr "fixtures/response-hygiene/__eol_canary.html" text set
+assert_git_attr "fixtures/response-hygiene/__eol_canary.html" eol lf
+assert_git_attr "fixtures/known-paths/__eol_canary.html" text set
+assert_git_attr "fixtures/known-paths/__eol_canary.html" eol lf
+assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" text set
+assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" eol lf
+# phpMyAdmin capture stays binary even though it lives under known-paths/**
+assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
+echo "[ok] .gitattributes directory globs apply to new files"
+
 # 2) Ensure stack is up and actually responding (no fixed sleep)
 "${COMPOSE[@]}" up -d
 wait_for_http "http://localhost:8081/.git/HEAD" 15
