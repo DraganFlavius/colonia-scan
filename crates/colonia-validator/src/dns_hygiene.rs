@@ -355,4 +355,96 @@ mod tests {
             .expect_err("out-of-scope domain must fail assert_in_scope");
         let _ = err;
     }
+
+    /// Regression for the off-by-one SPF prefix bug: `get(..7)` on a real
+    /// `v=spf1 …` record captured `v=spf1 ` (trailing space) and failed the
+    /// equality check, so every valid SPF was treated as missing.
+    #[test]
+    fn spf_valid_record_missed_by_old_seven_byte_prefix_check_is_recognized() {
+        assert!(
+            is_spf_record("v=spf1 -all"),
+            "bare v=spf1 + space + mechanism must match"
+        );
+        assert!(
+            is_spf_record("v=spf1 include:_spf.google.com -all"),
+            "real multi-mechanism SPF must match (this was missed under len=7)"
+        );
+        assert!(
+            is_spf_record("V=SPF1 mx -all"),
+            "version token is case-insensitive"
+        );
+        assert!(
+            is_spf_record("v=spf1"),
+            "version-only record (unusual but in-spec) matches"
+        );
+    }
+
+    /// Boundary-less `starts_with("v=spf1")` would wrongly accept these.
+    #[test]
+    fn spf_malformed_tag_without_boundary_is_not_treated_as_spf() {
+        assert!(!is_spf_record("v=spf123"));
+        assert!(!is_spf_record("v=spf1extra"));
+        assert!(
+            !is_spf_record("google-site-verification=abc v=spf1 -all"),
+            "v=spf1 must be at the start of the TXT RDATA, not a substring"
+        );
+    }
+
+    #[test]
+    fn dmarc_requires_version_prefix_with_boundary_not_substring() {
+        assert!(is_dmarc_record("v=DMARC1; p=reject;"));
+        assert!(is_dmarc_record("v=DMARC1;p=none;"));
+        assert!(!is_dmarc_record("v=DMARC12; p=none;"));
+        assert!(
+            !is_dmarc_record("nota=dmarc v=DMARC1; p=none;"),
+            "v=DMARC1 must start the record, not appear mid-string"
+        );
+    }
+
+    #[tokio::test]
+    async fn dmarc_p_quarantine_is_not_flagged() {
+        // p=quarantine is an enforcing organizational policy (mail is quarantined),
+        // not monitor-only. Only p=none is flagged as weak in this checker.
+        let domain = "quarantine.example.com";
+        let resolver = FakeDnsResolve::new()
+            .with_txt(domain, vec!["v=spf1 -all".into()])
+            .with_txt(
+                format!("_dmarc.{domain}"),
+                vec!["v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com".into()],
+            );
+        let token = token_for(vec![domain]);
+
+        let candidates = check_dns_hygiene(domain, &resolver, &token)
+            .await
+            .expect("hygiene check must succeed");
+        assert!(
+            candidates.is_empty(),
+            "p=quarantine must not be flagged, got {:?}",
+            reasons_of(&candidates)
+        );
+    }
+
+    #[tokio::test]
+    async fn spf_valid_record_missed_by_old_seven_byte_prefix_check_is_not_flagged_missing() {
+        let domain = "spf-len-regression.example.com";
+        let resolver = FakeDnsResolve::new()
+            .with_txt(domain, vec!["v=spf1 include:_spf.google.com -all".into()])
+            .with_txt(
+                format!("_dmarc.{domain}"),
+                vec!["v=DMARC1; p=reject;".into()],
+            );
+        let token = token_for(vec![domain]);
+
+        let candidates = check_dns_hygiene(domain, &resolver, &token)
+            .await
+            .expect("hygiene check must succeed");
+        assert!(
+            !reasons_of(&candidates)
+                .iter()
+                .any(|r| r == REASON_MISSING_SPF),
+            "valid SPF must not be flagged missing_spf, got {:?}",
+            reasons_of(&candidates)
+        );
+        assert!(candidates.is_empty());
+    }
 }
