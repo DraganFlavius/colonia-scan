@@ -365,6 +365,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "reqwest",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

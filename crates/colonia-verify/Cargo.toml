@@ -18,6 +18,10 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
+# Needed to deserialize a `--scope-token` file into
+# `colonia_common::scope::ScopeToken` for `--replay`'s scope check -- see
+# `load_scope_token` in `src/lib.rs`.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
