@@ -315,6 +315,7 @@ dependencies = [
  "hex",
  "reqwest",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "uuid",

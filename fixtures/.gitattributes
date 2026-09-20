@@ -16,6 +16,26 @@
 
 # Keep the GitHub Pages fingerprint byte-identical across checkouts.
 dangling-cname/github-pages-404.html -text
-# Fixture git metadata must stay intact.
+# Now machine-parsed by both fixtures/verify.sh and colonia-prover's
+# fixture-gated regression test (both extract "# SHA256: <64 hex>" via an
+# end-of-line-anchored pattern) -- a CRLF line ending here would leave a
+# trailing \r inside what a naive line-splitter treats as "the line",
+# breaking that end-anchor silently on exactly the kind of checkout this
+# whole rule exists to guard against. Not just documentation anymore.
+dangling-cname/github-pages-404.SOURCE.txt text eol=lf
+# Fixture git metadata must stay intact. Confirmed (see the commit that
+# added this comment) that git's own binary-content heuristic already
+# protects every file under here regardless of this rule -- verified by
+# checking out on a core.autocrlf=true machine *before* this rule was
+# effective (it had a path-prefix bug) and finding every git-dir/** file,
+# including a 181-byte commit object with no literal NUL byte in it, still
+# byte-identical to its committed blob. This rule stays anyway as explicit,
+# reviewable defense-in-depth rather than relying solely on a heuristic for
+# something this security-relevant.
 exposed-git/git-dir/** -text
 exposed-git/secret-config.txt text eol=lf
+# A bash script: CRLF here is at best cosmetic noise in diffs and at worst
+# breaks direct execution (`./verify.sh`) on Linux via a mangled shebang
+# line, even though every documented/CI invocation uses `bash verify.sh`
+# explicitly and so sidesteps that specific failure mode today.
+verify.sh text eol=lf

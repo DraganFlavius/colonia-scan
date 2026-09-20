@@ -154,6 +154,7 @@ mod tests {
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::validator_contract::Confidence;
+    use sha2::Digest;
     use std::io::Read;
     use uuid::Uuid;
 
@@ -484,6 +485,71 @@ mod tests {
         artifact
             .verify()
             .expect("artifact built from a real fixture walk must verify");
+    }
+
+    /// Permanent regression guard for the `fixtures/.gitattributes`
+    /// path-prefix bug (see this PR): that bug silently let
+    /// `core.autocrlf` corrupt `github-pages-404.html` from LF to CRLF for
+    /// an unknown number of prompts, and neither `fixtures/verify.sh`'s
+    /// `cmp` nor the byte-for-byte test above would have caught it, because
+    /// both only compare the live body against the *same*
+    /// possibly-corrupted on-disk file -- internally self-consistent, but
+    /// blind to drift from the real world. This test instead anchors to
+    /// the documented, externally-recorded provenance in
+    /// `github-pages-404.SOURCE.txt` (captured via a real live fetch
+    /// against the actual GitHub Pages 404 page), independent of whatever
+    /// any given checkout currently has on disk.
+    #[tokio::test]
+    async fn dangling_fixture_body_matches_its_documented_external_provenance() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+
+        let source_note =
+            std::fs::read_to_string("../../fixtures/dangling-cname/github-pages-404.SOURCE.txt")
+                .expect("provenance file must exist relative to the workspace root");
+        let recorded_sha256 = source_note
+            .lines()
+            .find_map(|line| line.strip_prefix("# SHA256: "))
+            .expect("provenance file must have a '# SHA256: <hex>' line")
+            .trim()
+            .to_ascii_lowercase();
+        // Belt-and-suspenders: this literal was reviewed as part of this
+        // PR. If the provenance file's own recorded hash ever silently
+        // drifted (as opposed to a deliberate, reviewed re-capture), this
+        // catches that too, rather than only trusting "whatever the file
+        // currently says" as automatically correct.
+        assert_eq!(
+            recorded_sha256, "70d613e3acfba24fd2876fcbacaf639e1e111ef4d54baf70761c47673f37d6a3",
+            "github-pages-404.SOURCE.txt's recorded SHA256 no longer matches what was reviewed in the PR that added \
+             this test -- if the fixture body was legitimately re-captured update this literal deliberately, don't \
+             just delete this assertion"
+        );
+
+        let http = reqwest::Client::new();
+        let response = http
+            .get("http://localhost:8082/")
+            .send()
+            .await
+            .expect("GET against the real dangling-cname fixture must succeed");
+        let body = response
+            .bytes()
+            .await
+            .expect("must read the live response body")
+            .to_vec();
+
+        assert_eq!(
+            body.len(),
+            9115,
+            "live dangling-cname body length no longer matches its documented provenance"
+        );
+        let actual_sha256 = hex::encode(sha2::Sha256::digest(&body));
+        assert_eq!(
+            actual_sha256, recorded_sha256,
+            "the live dangling-cname-host body's SHA256 no longer matches its documented provenance in \
+             github-pages-404.SOURCE.txt -- the fixture has drifted from the real GitHub Pages fingerprint \
+             it's supposed to replicate"
+        );
     }
 
     #[tokio::test]
