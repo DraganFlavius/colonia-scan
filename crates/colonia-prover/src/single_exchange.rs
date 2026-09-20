@@ -11,6 +11,7 @@
 //!   (see `colonia_common::proof` for why `HttpReplayProof` would be a lie).
 
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
@@ -20,8 +21,8 @@ use colonia_common::validator_contract::Candidate;
 use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
     check_cookie_flags, check_cors, check_dns_hygiene, check_known_paths, check_open_redirect,
-    check_response_hygiene, check_security_headers, check_tls_health,
-    check_unauthenticated_service,
+    check_response_hygiene, check_security_headers, check_unauthenticated_service,
+    evaluate_tls_health, observe_tls_handshake,
 };
 use ed25519_dalek::SigningKey;
 use reqwest::header::HeaderMap;
@@ -368,7 +369,12 @@ async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<R
         .and_then(|v| v.as_str())
         .context("TLS health candidate missing evidence.extra.reason")?;
 
-    let live = check_tls_health(host, token).await?;
+    // Live re-confirm: scoped handshake + evaluate — never trust the
+    // validator's stored extra alone. The proof response carries the raw
+    // leaf material (issuer/subject/notAfter/protocol + PEM) so a client
+    // can re-check with openssl without trusting Colonia's `reason`.
+    let observation = observe_tls_handshake(host, token).await?;
+    let live = evaluate_tls_health(host, &observation, Utc::now());
     let still = live.iter().any(|c| {
         c.finding_draft
             .evidence
@@ -383,22 +389,27 @@ async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<R
         );
     }
 
-    // Evidence is the observation that confirmed the reason — not an HTTP body.
-    let matched = live
-        .iter()
-        .find(|c| {
-            c.finding_draft
-                .evidence
-                .extra
-                .get("reason")
-                .and_then(|v| v.as_str())
-                == Some(reason)
-        })
-        .expect("still==true guarantees a match");
+    let response = serde_json::json!({
+        "reason": reason,
+        "check": live.iter()
+            .find(|c| {
+                c.finding_draft.evidence.extra.get("reason").and_then(|v| v.as_str())
+                    == Some(reason)
+            })
+            .and_then(|c| c.finding_draft.evidence.extra.get("check").cloned())
+            .unwrap_or(serde_json::Value::Null),
+        "issuer": observation.issuer,
+        "subject": observation.subject,
+        "not_after": observation.not_after.to_rfc3339(),
+        "negotiated_version": observation.negotiated_version.as_str(),
+        "chain_validated": observation.chain_validated,
+        "self_signed": observation.self_signed,
+        "leaf_pem": observation.leaf_pem(),
+    });
 
     Ok(RawExchangeProof::from_utf8_exchange(
         format!("TLS handshake inspection https://{host}/ (reason={reason})"),
-        matched.finding_draft.evidence.extra.to_string(),
+        response.to_string(),
     ))
 }
 
@@ -523,7 +534,11 @@ mod tests {
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::validator_contract::Confidence;
-    use colonia_validator::{REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF};
+    use colonia_validator::{
+        DEFAULT_PATH_FINGERPRINTS, REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind,
+        check_dns_hygiene, check_known_paths, check_response_hygiene, check_tls_health,
+        check_unauthenticated_service,
+    };
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -685,10 +700,71 @@ mod tests {
             })
             .expect("self-signed TLS fixture must flag cert_self_signed");
 
+        // Finding extra must already carry independently-verifiable raw facts
+        // (not only a derived reason) — the shape before proving.
+        let finding_extra = &candidate.finding_draft.evidence.extra;
+        assert!(
+            finding_extra
+                .get("leaf_pem")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p.contains("-----BEGIN CERTIFICATE-----")),
+            "validator TLS finding extra must include leaf PEM, got {finding_extra}"
+        );
+
         let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
             .await
             .expect("prove_single_exchange must succeed against TLS fixture");
         assert_eq!(artifact.proof_kind, "raw-exchange");
+
+        // PEM (and raw fields) must round-trip through the signed evidence blob.
+        use colonia_common::proof::{Proof, RawExchangeProof};
+        let decoded = RawExchangeProof::from_evidence_bytes(&artifact.proof_evidence)
+            .expect("raw-exchange evidence must decode");
+        let response_json: serde_json::Value =
+            serde_json::from_slice(&decoded.response).expect("TLS proof response must be JSON");
+        let pem = response_json
+            .get("leaf_pem")
+            .and_then(|v| v.as_str())
+            .expect("TLS proof response must include leaf_pem");
+        assert!(
+            pem.contains("-----BEGIN CERTIFICATE-----")
+                && pem.contains("-----END CERTIFICATE-----"),
+            "leaf_pem must be a full PEM block"
+        );
+        assert!(
+            response_json
+                .get("issuer")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("not_after")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(
+            response_json
+                .get("negotiated_version")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        // Round-trip: re-encoding the decoded proof must match the artifact bytes.
+        assert_eq!(
+            RawExchangeProof {
+                request: decoded.request.clone(),
+                response: decoded.response.clone(),
+            }
+            .evidence_bytes(),
+            artifact.proof_evidence
+        );
+
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
