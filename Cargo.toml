@@ -51,6 +51,14 @@ sha2 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 hickory-resolver = "0.26"
 uuid = { version = "1.26", features = ["v4", "serde"] }
+# Used by colonia-validator to match .git/HEAD's content against a narrow,
+# deterministic pattern (a symbolic ref pointer or a 40-hex-char SHA), not
+# for anything fuzzy or attacker-input-driven.
+regex = "1.11"
+# Dev-only: HTTP mocking for colonia-validator's tests, so "does this
+# function correctly confirm/reject a live HTTP response" is testable
+# without a real exposed-.git or dangling-CNAME target on the network.
+wiremock = "0.6"
 # Only needed to make `colonia_common::recon_contract::DnsResolve` object-safe
 # (`Box<dyn DnsResolve>`) -- see that module's doc comment for why native
 # `async fn`-in-trait isn't enough on its own.
