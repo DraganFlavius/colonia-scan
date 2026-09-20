@@ -47,6 +47,14 @@ pub struct TakeoverFingerprint {
 /// present, matching `http_status`), this is `service_name` exposed on
 /// that path".
 ///
+/// # Scope: Mechanism 2 only
+/// This type is deliberately scoped to **known-path exposure** (Milestone 2
+/// Mechanism 2). It is **not** the fingerprint shape for response hygiene,
+/// DNS hygiene, TLS, or unauthenticated network services — those mechanisms
+/// use their own evidence and do not go through [`PathFingerprint`]. Do not
+/// stretch this type to cover them; that would smuggle mechanism-specific
+/// assumptions into a shared contract.
+///
 /// All fields are `'static` because these values are compiled-in constants
 /// (the fingerprint database built on top of this type lives in
 /// `colonia-validator`), not user-supplied data.
@@ -56,6 +64,11 @@ pub struct TakeoverFingerprint {
 /// request-varying value such as a CSRF token. phpMyAdmin rotates `token`
 /// and `set_session` on every GET; a signature built from the frozen
 /// fixture zeros would miss every live instance.
+///
+/// `extra_body_signatures` is intentional: one marker alone is often too
+/// weak (a page that merely mentions "phpMyAdmin" is not a login panel).
+/// Requiring several stable markers together is stricter than a single
+/// substring and is the preferred design for Mechanism 2 entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathFingerprint {
     pub path: &'static str,

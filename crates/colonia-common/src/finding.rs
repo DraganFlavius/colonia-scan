@@ -10,9 +10,21 @@ use uuid::Uuid;
 
 /// The class of vulnerability a [`Finding`] represents.
 ///
-/// This is a closed set for Milestone 1. Adding a new vuln class is a
-/// deliberate, reviewed change to this enum, not something a caller can do
-/// by passing an arbitrary string.
+/// # Architectural choice: flat, exhaustive enum (not an open `check_id`)
+/// This stays a closed Rust enum on purpose, even though Milestone 2 alone
+/// roughly doubles its size and later milestones will add more. Exhaustive
+/// `match` is a real safety property in this codebase: `colonia-prover`
+/// dispatches proof paths by `VulnClass`, and `colonia-cli` reports by
+/// name. An open shape such as `{ category, check_id: &'static str }`
+/// would let a new mechanism land without a proof path or a display name
+/// ever being written — the compiler would not complain. The deliberate
+/// friction of updating every exhaustive match when a class is added is
+/// the point: forgetting is a compile error, not a silent omission at
+/// scan time. See `CONTRACT.md` for the full rationale and the rejected
+/// alternative.
+///
+/// Adding a variant is a deliberate, reviewed change to this enum — not
+/// something a caller can improvise with a string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VulnClass {
     /// A DNS record (typically a CNAME) points at a de-provisioned or
@@ -23,6 +35,50 @@ pub enum VulnClass {
     /// readable over HTTP(S), potentially leaking source code, history, or
     /// secrets.
     ExposedGit,
+
+    // ---- Milestone 2: response hygiene ----
+    /// One or more expected security response headers (CSP, HSTS,
+    /// `X-Content-Type-Options`, `X-Frame-Options`, …) are missing or
+    /// weak on an HTTP response.
+    MissingSecurityHeaders,
+    /// A `Set-Cookie` lacks required hardening attributes (`Secure`,
+    /// `HttpOnly`, and/or `SameSite`).
+    InsecureCookie,
+    /// CORS allows a reflected (or otherwise attacker-controlled) `Origin`
+    /// together with credentials — the dangerous combination, not a lone
+    /// `Access-Control-Allow-Origin: *`.
+    CorsMisconfiguration,
+    /// Framing is not denied (missing/weak `X-Frame-Options` / CSP
+    /// `frame-ancestors`), enabling clickjacking.
+    ClickjackingExposure,
+    /// An HTTP redirect follows a caller-controlled destination without
+    /// an allow-list check (open redirect).
+    OpenRedirect,
+
+    // ---- Milestone 2: known-path exposure ----
+    /// A secret or config file (e.g. `.env`) is reachable over HTTP.
+    ExposedSecretFile,
+    /// A backup / dump file (e.g. `*.sql.bak`) is reachable over HTTP.
+    ExposedBackupFile,
+    /// An admin UI (e.g. phpMyAdmin login) is reachable without being
+    /// intentionally published.
+    ExposedAdminPanel,
+    /// API documentation UI (e.g. Swagger UI) is reachable on a host that
+    /// should not expose it.
+    ExposedApiDocumentation,
+    /// A directory listing (autoindex) is enabled where it should not be.
+    DirectoryListingEnabled,
+
+    // ---- Milestone 2: DNS / TLS / network ----
+    /// SPF and/or DMARC TXT records are missing or too weak for the
+    /// scanned domain.
+    WeakDnsHygiene,
+    /// TLS is offered with weak protocol versions, cipher suites, or
+    /// certificate properties.
+    WeakTlsConfiguration,
+    /// A network service (e.g. Redis, MongoDB) accepts connections without
+    /// authentication.
+    UnauthenticatedNetworkService,
 }
 
 /// How serious a [`Finding`] is, ordered from least to most severe. Derives

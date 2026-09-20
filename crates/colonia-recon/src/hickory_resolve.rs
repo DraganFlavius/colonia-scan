@@ -109,4 +109,23 @@ impl DnsResolve for HickoryResolve {
             Err(err) => Err(err).with_context(|| format!("A record lookup failed for {host}")),
         }
     }
+
+    async fn resolve_txt(&self, name: &str) -> Result<Vec<String>> {
+        let fqdn = to_fqdn(name);
+        match self.resolver.lookup(fqdn.as_str(), RecordType::TXT).await {
+            Ok(lookup) => Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    // Display concatenates character-strings within one TXT
+                    // RR (lossy UTF-8), which matches how SPF/DMARC consumers
+                    // reassemble a single RDATA value.
+                    RData::TXT(txt) => Some(txt.to_string()),
+                    _ => None,
+                })
+                .collect()),
+            Err(err) if is_no_records(&err) => Ok(Vec::new()),
+            Err(err) => Err(err).with_context(|| format!("TXT lookup failed for {name}")),
+        }
+    }
 }
