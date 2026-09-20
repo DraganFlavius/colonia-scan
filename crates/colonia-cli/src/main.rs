@@ -1,22 +1,283 @@
 //! `colonia` CLI entry point.
 //!
-//! **Scaffolding only.** No subcommand here performs any network I/O yet.
-//! When one does, it MUST accept a scope token (e.g. a path to a signed
-//! `colonia_common::scope::ScopeToken` JSON file) and call
-//! `colonia_common::scope::assert_in_scope` before doing anything else —
-//! see `crates/colonia-common/CONTRACT.md`.
+//! Three subcommands:
+//! - `colonia run`: the real pipeline (recon -> validate -> prove),
+//!   scope-checked throughout by the crates it calls into.
+//! - `colonia keygen` / `colonia issue-scope`: **local development tools
+//!   only**, clearly marked as such in their own `--help` text below --
+//!   see `colonia_cli::keygen`/`colonia_cli::issue_scope`'s doc comments
+//!   for why neither is the production key-management or
+//!   scope-token-issuance story.
 
-use clap::Parser;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-/// Colonia: authorized-scope security scanning pipeline.
-#[derive(Debug, Parser)]
-#[command(name = "colonia", version, about)]
+use clap::{Parser, Subcommand};
+use colonia_cli::{
+    ScopeTokenLoadError, issue_scope, keygen, load_and_verify_scope_token, load_signing_key,
+    run_pipeline,
+};
+use colonia_common::scope::generate_dev_keypair;
+
+#[derive(Parser)]
+#[command(
+    name = "colonia",
+    version,
+    about = "Colonia: a scope-checked recon -> validate -> prove pipeline for authorized security testing."
+)]
 struct Cli {
-    // No subcommands are implemented yet (Milestone 1 scaffolding).
+    #[command(subcommand)]
+    command: Command,
 }
 
-fn main() -> anyhow::Result<()> {
-    let _cli = Cli::parse();
-    println!("colonia: no subcommands implemented yet (Milestone 1 scaffolding)");
-    Ok(())
+#[derive(Subcommand)]
+enum Command {
+    /// Runs the full recon -> validate -> prove pipeline against one
+    /// operator-authorized domain and writes signed artifacts plus a
+    /// run-summary.json to --out.
+    Run(RunArgs),
+    /// LOCAL DEV TOOL, NOT THE PRODUCTION SIGNING FLOW: generates a
+    /// throwaway Ed25519 keypair for local testing. A real deployment's
+    /// prover/issuer identity must be managed and generated completely
+    /// outside this codebase.
+    Keygen(KeygenArgs),
+    /// LOCAL DEV TOOL, NOT THE PRODUCTION ISSUANCE FLOW: self-signs a
+    /// short-lived ScopeToken for local testing, using a keypair from
+    /// `colonia keygen`. A real deployment's scope-token issuer is
+    /// expected to run out-of-band, with real operator sign-off, not as a
+    /// one-line local CLI command.
+    IssueScope(IssueScopeArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// The authorized domain to recon (queried against crt.sh unless
+    /// --skip-crtsh is set).
+    #[arg(long)]
+    domain: String,
+    /// Path to a signed ScopeToken JSON file authorizing this run. Loaded
+    /// and verified (signature, then expiry) before any pipeline stage
+    /// runs -- an invalid or expired token is rejected immediately, with
+    /// a specific reason, and nothing is scanned.
+    #[arg(long)]
+    scope_token: PathBuf,
+    /// Directory to write signed artifacts, run-summary.json, and
+    /// prover.pub (this run's prover public key) to.
+    #[arg(long)]
+    out: PathBuf,
+    /// Skip crt.sh certificate-transparency enumeration entirely and recon
+    /// only the hosts named by --seed-host. See colonia_cli's module doc
+    /// for why this exists (crt.sh has, and can have, no entries for a
+    /// domain like the Milestone 1 fixture's own `colonia.test`).
+    #[arg(long)]
+    skip_crtsh: bool,
+    /// An additional known host (optionally `host:port`) to recon
+    /// directly, alongside (or, with --skip-crtsh, instead of) whatever
+    /// crt.sh discovers. May be passed more than once.
+    #[arg(long = "seed-host")]
+    seed_host: Vec<String>,
+    /// Load an existing prover signing key (see `colonia keygen`) instead
+    /// of generating a fresh throwaway one for this run. Either way, this
+    /// run's public key is written to --out/prover.pub so artifacts can
+    /// always be verified afterwards without having to already know it.
+    #[arg(long)]
+    signing_key: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct KeygenArgs {
+    /// Directory to write issuer.key (hex-encoded 32-byte seed) and
+    /// issuer.pub (hex-encoded 32-byte public key) to.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(clap::Args)]
+struct IssueScopeArgs {
+    /// The domain to authorize. The issued token grants both `domain`
+    /// itself and `*.domain` (its subdomains) -- see
+    /// `colonia_cli::issue_scope`'s doc comment.
+    #[arg(long)]
+    domain: String,
+    /// How many days from now the token should remain valid.
+    #[arg(long, default_value_t = 7)]
+    days: i64,
+    /// Path to a signing key produced by `colonia keygen` (its
+    /// `issuer.key` file).
+    #[arg(long)]
+    key: PathBuf,
+    /// Path to write the signed ScopeToken JSON to.
+    #[arg(long)]
+    out: PathBuf,
+    /// An additional exact `host` or `host:port` to authorize, beyond
+    /// `domain`/`*.domain`. May be passed more than once. See
+    /// `colonia_cli::issue_scope`'s doc comment for why this exists.
+    #[arg(long = "extra-domain")]
+    extra_domain: Vec<String>,
+}
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Run(args) => run_command(args).await,
+        Command::Keygen(args) => keygen_command(args),
+        Command::IssueScope(args) => issue_scope_command(args),
+    }
+}
+
+async fn run_command(args: RunArgs) -> ExitCode {
+    let token = match load_and_verify_scope_token(&args.scope_token) {
+        Ok(token) => token,
+        Err(err) => {
+            print_scope_token_load_failure(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let http = reqwest::Client::new();
+    let recon = match colonia_recon::Recon::with_system_resolver(http.clone()) {
+        Ok(recon) => recon,
+        Err(err) => {
+            eprintln!("FAIL: could not construct the system DNS resolver: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let signing_key = match &args.signing_key {
+        Some(path) => match load_signing_key(path) {
+            Ok(key) => key,
+            Err(err) => {
+                eprintln!("FAIL: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        },
+        // No persistent identity supplied: Milestone 1 has no production
+        // key-management story yet (see colonia_common::scope::generate_dev_keypair's
+        // own doc comment), so a fresh throwaway key is generated per run.
+        // Its public half is always written to --out/prover.pub below, so
+        // this run's artifacts remain independently verifiable regardless.
+        None => generate_dev_keypair(),
+    };
+
+    let crtsh_options = colonia_recon::CrtShOptions::default();
+
+    match run_pipeline(
+        &token,
+        &args.domain,
+        &recon,
+        &http,
+        colonia_validator::DEFAULT_FINGERPRINTS,
+        &signing_key,
+        &args.out,
+        &crtsh_options,
+        &args.seed_host,
+        args.skip_crtsh,
+    )
+    .await
+    {
+        Ok(summary) => {
+            println!(
+                "PASS: pipeline complete -- {} finding(s) written to {}",
+                summary.total_findings,
+                args.out.display()
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .unwrap_or_else(|_| "<failed to render run summary as JSON>".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("FAIL: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_scope_token_load_failure(err: &ScopeTokenLoadError) {
+    eprintln!("FAIL: --scope-token rejected, nothing was scanned: {err}");
+}
+
+fn keygen_command(args: KeygenArgs) -> ExitCode {
+    eprintln!(
+        "colonia keygen: LOCAL DEV TOOL ONLY -- generating a throwaway Ed25519 keypair. \
+         This is NOT how a real deployment should manage its signing identity."
+    );
+    match keygen(&args.out) {
+        Ok((key_path, pub_path)) => {
+            println!(
+                "PASS: wrote {} and {}",
+                key_path.display(),
+                pub_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("FAIL: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn issue_scope_command(args: IssueScopeArgs) -> ExitCode {
+    eprintln!(
+        "colonia issue-scope: LOCAL DEV TOOL ONLY -- self-signing a scope token for local \
+         testing. This is NOT how a real deployment should issue authorization to scan a \
+         domain; that requires real, out-of-band operator sign-off."
+    );
+    let signing_key = match load_signing_key(&args.key) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("FAIL: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let token = issue_scope(&args.domain, &args.extra_domain, args.days, &signing_key);
+    let json = match serde_json::to_string_pretty(&token) {
+        Ok(json) => json,
+        Err(err) => {
+            eprintln!("FAIL: could not serialize the issued scope token: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("FAIL: could not create directory for --out ({parent:?}): {err}");
+        return ExitCode::FAILURE;
+    }
+    match std::fs::write(&args.out, json) {
+        Ok(()) => {
+            println!(
+                "PASS: wrote a scope token authorizing {:?}, {:?}{} to {}",
+                args.domain,
+                format!("*.{}", args.domain),
+                if args.extra_domain.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {:?}", args.extra_domain)
+                },
+                args.out.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("FAIL: could not write {:?}: {err}", args.out);
+            ExitCode::FAILURE
+        }
+    }
 }
