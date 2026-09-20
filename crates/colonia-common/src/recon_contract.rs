@@ -55,18 +55,29 @@ pub trait DnsResolve {
     /// Resolves all A records for `host`. Returns an empty `Vec` — not an
     /// error — when there are none.
     async fn resolve_a(&self, host: &str) -> Result<Vec<IpAddr>>;
+    /// Resolves all TXT records for `name`. Returns an empty `Vec` — not
+    /// an error — when there are none.
+    ///
+    /// Each returned `String` is one TXT RDATA value (character-strings
+    /// within a single TXT RR are concatenated, matching common SPF/DMARC
+    /// consumers). Multiple TXT RRs become multiple entries. Used by
+    /// Milestone 2 DNS-hygiene checks (SPF/DMARC); there is no Docker DNS
+    /// fixture — tests use [`FakeDnsResolve`] with canned TXT records.
+    async fn resolve_txt(&self, name: &str) -> Result<Vec<String>>;
 }
 
 /// A canned [`DnsResolve`] implementation for tests, driven entirely by
 /// data supplied via [`FakeDnsResolve::with_cname`] /
-/// [`FakeDnsResolve::with_a_records`]. Available behind the `test-support`
-/// feature so downstream crates (`colonia-validator`, `colonia-prover`,
-/// ...) and their test suites don't each write a slightly different fake.
+/// [`FakeDnsResolve::with_a_records`] / [`FakeDnsResolve::with_txt`].
+/// Available behind the `test-support` feature so downstream crates
+/// (`colonia-validator`, `colonia-prover`, ...) and their test suites
+/// don't each write a slightly different fake.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Default)]
 pub struct FakeDnsResolve {
     cnames: std::collections::HashMap<String, String>,
     a_records: std::collections::HashMap<String, Vec<IpAddr>>,
+    txt_records: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -89,6 +100,13 @@ impl FakeDnsResolve {
         self.a_records.insert(host.into(), records);
         self
     }
+
+    /// Registers `name`'s TXT records for subsequent
+    /// [`DnsResolve::resolve_txt`] calls (e.g. canned SPF/DMARC strings).
+    pub fn with_txt(mut self, name: impl Into<String>, records: Vec<String>) -> Self {
+        self.txt_records.insert(name.into(), records);
+        self
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -100,6 +118,10 @@ impl DnsResolve for FakeDnsResolve {
 
     async fn resolve_a(&self, host: &str) -> Result<Vec<IpAddr>> {
         Ok(self.a_records.get(host).cloned().unwrap_or_default())
+    }
+
+    async fn resolve_txt(&self, name: &str) -> Result<Vec<String>> {
+        Ok(self.txt_records.get(name).cloned().unwrap_or_default())
     }
 }
 
@@ -134,6 +156,27 @@ mod tests {
         assert!(
             resolver
                 .resolve_a("unknown.example.com")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_resolver_round_trips_txt_records() {
+        let resolver = FakeDnsResolve::new().with_txt(
+            "example.com",
+            vec!["v=spf1 -all".to_string(), "v=DMARC1; p=reject;".to_string()],
+        );
+
+        let txt = resolver.resolve_txt("example.com").await.unwrap();
+        assert_eq!(
+            txt,
+            vec!["v=spf1 -all".to_string(), "v=DMARC1; p=reject;".to_string(),]
+        );
+        assert!(
+            resolver
+                .resolve_txt("unknown.example.com")
                 .await
                 .unwrap()
                 .is_empty()

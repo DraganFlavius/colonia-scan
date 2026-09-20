@@ -30,8 +30,8 @@ Colonia is allowed to touch the network without going through it.
   `target_host` is covered by the token's domain list (exact match, or a
   strict subdomain of a `*.example.com` wildcard entry — the wildcard does
   *not* cover the apex `example.com` itself). Every network-touching helper
-  anywhere in this workspace should take `&ScopeToken` as its first,
-  non-optional parameter, precisely so that skipping this check is a
+  anywhere in this workspace should take `&ScopeToken` as a mandatory (never
+  `Option`al) first parameter, precisely so that skipping this check is a
   compile error, not a bug you find in production.
 - **`ScopeError`** — why a scope check failed: bad signature, expired,
   malformed issuer key, or the target simply isn't authorized. It's a
@@ -42,9 +42,57 @@ Colonia is allowed to touch the network without going through it.
 
 ## `finding` — what was found
 
-- **`VulnClass`** — the kind of vulnerability: `SubdomainTakeover` or
-  `ExposedGit`. A closed list on purpose; adding a new class is a deliberate
-  code change, not something a caller can improvise with a string.
+### `VulnClass` — architectural decision (read before adding a variant)
+
+**Decision: keep `VulnClass` a flat, exhaustive Rust enum.** Do not migrate
+to an open `{ category, check_id: &'static str }` shape for Milestone 2 or
+the foreseeable Milestone 3 growth.
+
+**Why (a) wins over (b):**
+
+| Property | Flat enum (chosen) | Open `{ category, check_id }` (rejected) |
+|---|---|---|
+| Forgetting a new class in prover / CLI | **Compile error** — exhaustiveness | Silent omission until a scan reports garbage |
+| Adding a class | Deliberate PR that updates every match | Append a string; nothing forces a proof path |
+| Wire format | Stable serde variant names | Free-form strings drift across crates |
+| Category grouping | Can still be documented / sorted in docs | Built-in, but bought by losing exhaustiveness |
+
+Colonia's authorization rule is already "make skipping a check a compile
+error." `VulnClass` follows the same philosophy for *what was found*:
+`colonia-prover` dispatches proof paths by variant, and `colonia-cli`
+renders names by variant. The friction of updating those matches when a
+class is added is intentional. An open `check_id` would let Mechanism N
+ship a finding whose proof path was never written.
+
+Milestone 2 alone adds many variants; that is expected and accepted. Group
+them with comments in the source (hygiene / known-path / DNS-TLS-network),
+not by collapsing them into a smaller enum.
+
+**Current variants:**
+
+| Variant | Mechanism family |
+|---|---|
+| `SubdomainTakeover` | Milestone 1 takeover |
+| `ExposedGit` | Milestone 1 exposed `.git` |
+| `MissingSecurityHeaders` | Response hygiene |
+| `InsecureCookie` | Response hygiene |
+| `CorsMisconfiguration` | Response hygiene |
+| `ClickjackingExposure` | Response hygiene |
+| `OpenRedirect` | Response hygiene |
+| `ExposedSecretFile` | Known-path exposure |
+| `ExposedBackupFile` | Known-path exposure |
+| `ExposedAdminPanel` | Known-path exposure |
+| `ExposedApiDocumentation` | Known-path exposure |
+| `DirectoryListingEnabled` | Known-path exposure |
+| `WeakDnsHygiene` | DNS hygiene (SPF/DMARC) |
+| `WeakTlsConfiguration` | Weak TLS |
+| `UnauthenticatedNetworkService` | Unauthenticated Redis/Mongo/etc. |
+
+Adding a variant is a deliberate, reviewed change to this enum — not
+something a caller can improvise with a string.
+
+### Other finding types
+
 - **`Severity`** — `Low` / `Medium` / `High` / `Critical`, ordered so
   findings sort by how bad they are.
 - **`Finding`** — one discovered issue: a stable `id`, the exact `target`
@@ -53,26 +101,56 @@ Colonia is allowed to touch the network without going through it.
   moves through recon → validate → prove → verify.
 - **`Evidence`** — the raw material behind a finding: an optional
   `raw_request` / `raw_response` pair, plus an open-ended `extra` JSON blob
-  for anything vuln-class-specific that doesn't deserve its own field yet.
+  for anything vuln-class-specific that doesn't deserve its own field yet
+  (matched fingerprint markers, missing header names, reflected Origin,
+  SPF/DMARC TXT bodies, etc.).
 
 ## `recon_contract` — how DNS facts get in
 
 - **`ReconResult`** — what recon learned about one host: its `cname_chain`
   (ordered outward from the queried host) and its `a_records`.
 - **`DnsResolve`** — the trait recon implementations satisfy:
-  `resolve_cname` and `resolve_a`, both `async`. A "no CNAME" or "no A
-  records" answer is `Ok(None)` / `Ok(vec![])`, not an error. Implementations
-  must not do their own scope checking — that's the caller's job, before
-  ever calling into this trait with an untrusted host. Marked `#[async_trait]`
-  (not plain `async fn`) so it's usable as `Box<dyn DnsResolve>` —
-  `colonia-recon`'s `Recon` struct depends on being able to inject either a
-  real resolver or `FakeDnsResolve` behind one trait-object field.
+  `resolve_cname`, `resolve_a`, and `resolve_txt`, all `async`.
+  - No CNAME / no A / no TXT → `Ok(None)` / `Ok(vec![])`, not an error.
+  - Implementations must not do their own scope checking — that's the
+    caller's job, before ever calling into this trait with an untrusted
+    name.
+  - Marked `#[async_trait]` (not plain `async fn`) so it's usable as
+    `Box<dyn DnsResolve>` — `colonia-recon`'s `Recon` struct depends on
+    injecting either a real resolver or `FakeDnsResolve` behind one
+    trait-object field.
+  - **`resolve_txt(name)`** returns one `String` per TXT RDATA (character-
+    strings inside a single TXT RR are concatenated). Milestone 2 DNS
+    hygiene (SPF/DMARC) uses this seam; there is **no** Docker DNS fixture —
+    tests configure canned TXT via `FakeDnsResolve`.
 - **`FakeDnsResolve`** *(behind the `test-support` feature)* — a
-  fill-in-the-blanks fake resolver for tests, so every crate's test suite
-  doesn't need to write its own slightly-different one. Configure it with
-  `.with_cname(...)` / `.with_a_records(...)`.
+  fill-in-the-blanks fake resolver for tests. Configure it with
+  `.with_cname(...)` / `.with_a_records(...)` / `.with_txt(...)`.
 
 ## `validator_contract` — how a hit becomes a candidate
+
+### Existing shapes are enough for Milestone 2 (no new Candidate types)
+
+**Do not add parallel `Candidate` / `Finding` / `Confidence` types for the
+new mechanisms.** The Milestone 1 shapes are already generic enough:
+
+- `Finding.vuln_class` identifies *which* issue (now including all M2
+  classes above).
+- `Finding.evidence.raw_request` / `raw_response` carry HTTP (or other)
+  transcripts when useful.
+- `Finding.evidence.extra` carries mechanism-specific structured detail
+  (matched `PathFingerprint` markers, missing header lists, CORS Origin,
+  TXT bodies, Redis/Mongo probe results, …) without a new top-level type
+  per mechanism.
+- `Candidate { finding_draft, confidence }` and `Confidence::{Confirmed,
+  NeedsProof}` already cover both "validator matched a fingerprint
+  precisely" and "plausible but needs live proof."
+
+If a later milestone discovers a load-bearing field that every consumer
+must depend on, promote it out of `extra` into a real typed field — do
+not invent a second candidate pipeline.
+
+### Fingerprints
 
 - **`Candidate`** — a draft `Finding` plus a `Confidence` level, produced by
   the validator before any proof exists.
@@ -83,14 +161,27 @@ Colonia is allowed to touch the network without going through it.
   "if the CNAME ends in `cname_suffix` and the response looks like
   `body_signature` (and optionally matches `http_status`), it's
   `service_name`'s de-provisioned page." All fields are `'static` because
-  these are compiled-in constants, not runtime data.
+  these are compiled-in constants, not runtime data. **Mechanism: subdomain
+  takeover only.**
 - **`PathFingerprint`** — one entry in a known-path fingerprint database:
   "if `GET path` returns a body containing `body_signature` (and every
   `extra_body_signatures` marker, and optionally matching `http_status`),
-  it's `service_name` exposed there." `body_signature` is a stable product
-  marker (title, version-string format, login field names), never a
-  request-varying CSRF/session token. `.matches_body(body)` is the
-  substring check scanners and tests must use.
+  it's `service_name` exposed there."
+  - **`body_signature`** is a stable product marker (title, version-string
+    *format*, login field names), never a request-varying CSRF/session
+    token.
+  - **`extra_body_signatures`** is deliberate: requiring multiple stable
+    markers is stricter than a single substring and is the preferred
+    Mechanism 2 design (keep it; do not collapse back to one marker).
+  - **`.matches_body(body)`** is the substring check scanners and tests
+    must use.
+  - **Scope: Mechanism 2 (known-path exposure) only.** Do not reuse this
+    type for response hygiene, DNS hygiene, TLS, or unauthenticated
+    network services — those mechanisms have different evidence shapes and
+    must not be forced through a path/body-signature model.
+  - The table that *uses* this type (`DEFAULT_PATH_FINGERPRINTS` in
+    `colonia-validator`) is populated incrementally by Mechanism 2
+    prompts; this contract defines the type, not the full table.
 
 ## `proof` — how a candidate gets proven
 
@@ -103,7 +194,10 @@ Colonia is allowed to touch the network without going through it.
   stubbed out here yet.
 - **`HttpReplayProof`** — the only `Proof` implementation right now: proves
   a finding by replaying the literal HTTP request/response that
-  demonstrated it (e.g. `GET /.git/HEAD` returning a real ref).
+  demonstrated it (e.g. `GET /.git/HEAD` returning a real ref). Milestone 2
+  mechanisms that need a proof path will either reuse this or add a new
+  `Proof` impl in a later prompt — inventing stub proofs in the contract
+  layer is out of scope here.
 
 ## `artifact` — the final, portable output
 
@@ -163,4 +257,9 @@ way later.
 - It does not perform any network I/O itself.
 - It does not implement `EvmForkProof` — that's future work, not an
   oversight.
-- It does not implement a real `DnsResolve` (that's `colonia-recon`'s job).
+- It does not implement a real `DnsResolve` (that's `colonia-recon`'s job;
+  `resolve_txt` included).
+- It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
+  `colonia-validator` and grows with Mechanism 2's checker prompts.
+- It does not invent new Candidate/Finding/Confidence types for Milestone 2
+  — the existing shapes already carry every new `VulnClass`.

@@ -126,6 +126,19 @@ fn vuln_class_name(vuln_class: VulnClass) -> &'static str {
     match vuln_class {
         VulnClass::ExposedGit => "ExposedGit",
         VulnClass::SubdomainTakeover => "SubdomainTakeover",
+        VulnClass::MissingSecurityHeaders => "MissingSecurityHeaders",
+        VulnClass::InsecureCookie => "InsecureCookie",
+        VulnClass::CorsMisconfiguration => "CorsMisconfiguration",
+        VulnClass::ClickjackingExposure => "ClickjackingExposure",
+        VulnClass::OpenRedirect => "OpenRedirect",
+        VulnClass::ExposedSecretFile => "ExposedSecretFile",
+        VulnClass::ExposedBackupFile => "ExposedBackupFile",
+        VulnClass::ExposedAdminPanel => "ExposedAdminPanel",
+        VulnClass::ExposedApiDocumentation => "ExposedApiDocumentation",
+        VulnClass::DirectoryListingEnabled => "DirectoryListingEnabled",
+        VulnClass::WeakDnsHygiene => "WeakDnsHygiene",
+        VulnClass::WeakTlsConfiguration => "WeakTlsConfiguration",
+        VulnClass::UnauthenticatedNetworkService => "UnauthenticatedNetworkService",
     }
 }
 

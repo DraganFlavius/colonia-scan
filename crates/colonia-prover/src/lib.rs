@@ -2,12 +2,17 @@
 //! into a signed `colonia_common::artifact::SignedArtifact`, and writes it
 //! to disk as a portable, independently verifiable pair of files.
 //!
-//! Two proof paths exist, one per [`VulnClass`]:
+//! Proof paths currently implemented, one per Milestone 1 [`VulnClass`]:
 //! - [`git_walk::walk_exposed_git`] for `ExposedGit`: a minimal, bounded
 //!   walk of the exposed `.git` directory down to one blob's real content.
 //! - [`takeover_proof::prove_takeover`] for `SubdomainTakeover`: a
 //!   **read-only** live re-confirmation of the CNAME chain plus a matching
 //!   HTTP response body. It never claims or registers anything.
+//!
+//! Milestone 2 `VulnClass` variants are recognized by the contract so
+//! validators can draft findings, but their proof paths are not implemented
+//! here yet — `prove_and_sign` returns an explicit error for those classes
+//! rather than inventing a stub proof.
 //!
 //! # Contract reminder
 //! Both proof paths take `&colonia_common::scope::ScopeToken` and call
@@ -47,6 +52,15 @@ pub async fn prove_and_sign(
         VulnClass::SubdomainTakeover => {
             takeover_proof::prove_takeover(token, candidate, http).await?
         }
+        // Milestone 2 classes are on the contract so validators can draft
+        // findings, but their proof paths are not implemented yet. Refusing
+        // here is deliberate: inventing a stub proof would weaken the
+        // evidentiary bar. Exhaustiveness still forces this arm to exist —
+        // that is the VulnClass safety property, not a license to no-op.
+        other => anyhow::bail!(
+            "no proof path implemented yet for VulnClass::{other:?} \
+             (Milestone 2 contract is in place; the matching prover lands with the mechanism)"
+        ),
     };
     Ok(SignedArtifact::sign(
         candidate.finding_draft.clone(),
