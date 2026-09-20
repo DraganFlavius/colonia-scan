@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, or a read-only subdomain-takeover re-confirmation."
+description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, a read-only subdomain-takeover re-confirmation, or a Milestone 2 single-exchange proof."
 
 [dependencies]
 colonia-common = { path = "../colonia-common" }
+colonia-recon = { path = "../colonia-recon" }
+colonia-validator = { path = "../colonia-validator" }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -23,3 +25,6 @@ chrono = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
 wiremock = { workspace = true }
+colonia-verify = { path = "../colonia-verify" }
+# Self-style feature enable for FakeDnsResolve in M2 DNS proof tests.
+colonia-common = { path = "../colonia-common", features = ["test-support"] }

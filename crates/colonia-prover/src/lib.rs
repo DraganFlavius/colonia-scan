@@ -2,26 +2,29 @@
 //! into a signed `colonia_common::artifact::SignedArtifact`, and writes it
 //! to disk as a portable, independently verifiable pair of files.
 //!
-//! Proof paths currently implemented, one per Milestone 1 [`VulnClass`]:
+//! Proof paths:
 //! - [`git_walk::walk_exposed_git`] for `ExposedGit`: a minimal, bounded
 //!   walk of the exposed `.git` directory down to one blob's real content.
 //! - [`takeover_proof::prove_takeover`] for `SubdomainTakeover`: a
 //!   **read-only** live re-confirmation of the CNAME chain plus a matching
 //!   HTTP response body. It never claims or registers anything.
+//! - [`single_exchange::prove_single_exchange`] for every Milestone 2
+//!   `VulnClass`: one live confirming exchange (HTTP → `HttpReplayProof`,
+//!   DNS/TLS/TCP → `RawExchangeProof`), re-issued at proof time.
 //!
-//! Milestone 2 `VulnClass` variants are recognized by the contract so
-//! validators can draft findings, but their proof paths are not implemented
-//! here yet — `prove_and_sign` returns an explicit error for those classes
-//! rather than inventing a stub proof.
+//! Milestone 1 paths are untouched by the M2 extension.
 //!
 //! # Contract reminder
-//! Both proof paths take `&colonia_common::scope::ScopeToken` and call
+//! Every proof path takes `&colonia_common::scope::ScopeToken` and calls
 //! `colonia_common::scope::assert_in_scope` before any network request.
 //! See `crates/colonia-common/CONTRACT.md`. `EvmForkProof` is a later
 //! milestone and is deliberately not stubbed out here.
 
 pub mod git_walk;
+pub mod single_exchange;
 pub mod takeover_proof;
+
+pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 
 use anyhow::{Context, Result};
 use colonia_common::artifact::SignedArtifact;
@@ -43,30 +46,54 @@ pub async fn prove_and_sign(
     http: &reqwest::Client,
     signing_key: &SigningKey,
 ) -> Result<SignedArtifact> {
-    let proof = match candidate.finding_draft.vuln_class {
+    match candidate.finding_draft.vuln_class {
         VulnClass::ExposedGit => {
             let walk =
                 git_walk::walk_exposed_git(token, &candidate.finding_draft.target, http).await?;
-            walk.into_proof()
+            let proof = walk.into_proof();
+            Ok(SignedArtifact::sign(
+                candidate.finding_draft.clone(),
+                &proof,
+                signing_key,
+            ))
         }
         VulnClass::SubdomainTakeover => {
-            takeover_proof::prove_takeover(token, candidate, http).await?
+            let proof = takeover_proof::prove_takeover(token, candidate, http).await?;
+            Ok(SignedArtifact::sign(
+                candidate.finding_draft.clone(),
+                &proof,
+                signing_key,
+            ))
         }
-        // Milestone 2 classes are on the contract so validators can draft
-        // findings, but their proof paths are not implemented yet. Refusing
-        // here is deliberate: inventing a stub proof would weaken the
-        // evidentiary bar. Exhaustiveness still forces this arm to exist —
-        // that is the VulnClass safety property, not a license to no-op.
-        other => anyhow::bail!(
-            "no proof path implemented yet for VulnClass::{other:?} \
-             (Milestone 2 contract is in place; the matching prover lands with the mechanism)"
-        ),
-    };
-    Ok(SignedArtifact::sign(
-        candidate.finding_draft.clone(),
-        &proof,
-        signing_key,
-    ))
+        VulnClass::WeakDnsHygiene => {
+            // Production DNS path: system resolver. Tests that need canned
+            // TXT records call `prove_single_exchange_with_dns` directly.
+            let resolver = colonia_recon::HickoryResolve::from_system_config()
+                .context("building system DNS resolver for WeakDnsHygiene proof")?;
+            single_exchange::prove_single_exchange_with_dns(
+                candidate,
+                http,
+                token,
+                signing_key,
+                &resolver,
+            )
+            .await
+        }
+        VulnClass::MissingSecurityHeaders
+        | VulnClass::InsecureCookie
+        | VulnClass::CorsMisconfiguration
+        | VulnClass::ClickjackingExposure
+        | VulnClass::OpenRedirect
+        | VulnClass::ExposedSecretFile
+        | VulnClass::ExposedBackupFile
+        | VulnClass::ExposedAdminPanel
+        | VulnClass::ExposedApiDocumentation
+        | VulnClass::DirectoryListingEnabled
+        | VulnClass::WeakTlsConfiguration
+        | VulnClass::UnauthenticatedNetworkService => {
+            single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
+        }
+    }
 }
 
 /// Writes `artifact` to `dir` as two files:
