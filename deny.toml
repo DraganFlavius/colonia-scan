@@ -1,0 +1,100 @@
+# Configuration for `cargo deny check` (bans, licenses, duplicate versions,
+# and dependency-source policy). Run locally via `just check` or
+# `cargo deny check`; enforced in CI on every PR and push to `main`.
+#
+# Philosophy for a security product shipping its own tooling: an unaudited,
+# unreviewed dependency tree is exactly the kind of risk this tool exists to
+# find in *other* people's infrastructure. We hold our own tree to the same
+# standard. Anything not explicitly allowed below fails the build for
+# manual review — nothing is silently approved by omission.
+
+[graph]
+# Only check dependencies actually built for these targets. Keep this in
+# sync with what CI and contributors actually build for.
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+]
+
+[advisories]
+# `cargo audit` (a separate CI job) is our primary, fast-moving RustSec
+# vulnerability gate. cargo-deny's own advisory-db check is left enabled
+# here too, defense-in-depth, using the same database.
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# Fail closed: any license not explicitly listed below is a build failure,
+# not a warning, forcing a human to look at it and add it deliberately.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+# Several of the licenses above (BSD-2-Clause, ISC, Zlib, CC0-1.0,
+# Apache-2.0 WITH LLVM-exception) aren't used by anything in today's
+# dependency tree, but are common in crates colonia-recon/-validator/
+# -prover will pull in later (DNS, TLS, crypto). Pre-allowing them is a
+# deliberate choice, not an oversight, so don't warn every run about
+# licenses that are allowed-but-currently-unused.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# colonia's own workspace crates (`publish = false`, see [workspace.package]
+# in the root Cargo.toml) are internal-only and don't need an SPDX license
+# expression to satisfy this *third-party dependency* license-compliance
+# check. This does not exempt third-party dependencies from anything --
+# it only stops cargo-deny from demanding colonia-common, colonia-cli, etc.
+# declare a license they're not published under.
+ignore = true
+
+[[licenses.clarify]]
+# ring uses a custom, OpenSSL-derived license expression that license
+# scanners can't always parse cleanly from its LICENSE file; this is
+# ring's own documented clarification hash, not a project-specific
+# exception. Only applied if `ring` actually appears in the dependency
+# tree (e.g. transitively via a rustls crypto provider).
+name = "ring"
+expression = "MIT AND ISC AND OpenSSL"
+license-files = [
+    { path = "LICENSE", hash = 0xbd0eed23 },
+]
+
+[bans]
+# Multiple versions of the same crate bloat the binary and the audit
+# surface (two versions means two things to keep patched). Flag them for
+# manual review rather than silently allowing dependency-tree sprawl.
+# (Today this catches `syn` v2 vs v3: ed25519-dalek's transitive
+# curve25519-dalek-derive still needs syn 2, while clap/serde/thiserror/
+# tokio's derive macros have moved to syn 3 -- that's an upstream-crate
+# migration lag, not something colonia's own code controls, so it's a
+# warning to keep visible, not a hard failure.)
+multiple-versions = "warn"
+wildcards = "deny"
+# `colonia-common = { path = "../colonia-common" }` in the other five
+# workspace crates has no `version =`, which cargo-deny's wildcard check
+# would otherwise flag identically to a real, unpinned `crate = "*"`
+# dependency. `allow-wildcard-paths` scopes that allowance to path/git
+# dependencies inside *private* (publish = false) crates only -- exactly
+# our situation -- so a real wildcard on a public/published crate would
+# still be denied.
+allow-wildcard-paths = true
+deny = []
+skip = []
+
+[sources]
+# Only allow crates from the official registry. No git or path dependencies
+# from outside this workspace — an unpinned git dependency is an unaudited,
+# unversioned supply-chain hole.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
