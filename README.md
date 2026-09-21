@@ -87,7 +87,9 @@ anything on the real Internet. Milestone 1 hosts sit on **8081** (exposed
 response-hygiene **8083/8084**, known-paths **8085**, self-signed TLS
 **8543**, unauthenticated Redis **6380**, and unauthenticated Mongo
 **27018**. Milestone 3 Val A adds XSS **8086/8087**, SSTI **8088/8089**,
-and version-banner **8090/8091**. DNS hygiene has no container — tests
+and version-banner **8090/8091**. Milestone 3 Val B adds deliberately
+ambiguous triage hosts on **8092** (JSON XSS context) and **8093**
+(placeholder vs real-shaped secrets). DNS hygiene has no container — tests
 inject canned TXT via `FakeDnsResolve`.
 
 ```bash

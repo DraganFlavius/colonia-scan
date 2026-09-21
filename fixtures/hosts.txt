@@ -17,6 +17,8 @@
 #   127.0.0.1 ssti-safe.colonia.test
 #   127.0.0.1 version-banner-old.colonia.test
 #   127.0.0.1 version-banner-current.colonia.test
+#   127.0.0.1 xss-json-context.colonia.test
+#   127.0.0.1 secret-ambiguous.colonia.test
 #   EOF
 #
 # Windows (host, used by Windows-side tools and often by WSL mirrored networking):
@@ -37,6 +39,8 @@
 127.0.0.1 ssti-safe.colonia.test
 127.0.0.1 version-banner-old.colonia.test
 127.0.0.1 version-banner-current.colonia.test
+127.0.0.1 xss-json-context.colonia.test
+127.0.0.1 secret-ambiguous.colonia.test
 
 # After mapping, fixtures are reachable as:
 #   http://git-exposed.colonia.test:8081/.git/HEAD
@@ -50,6 +54,8 @@
 #   http://ssti-safe.colonia.test:8089/greet?name=Alice
 #   http://version-banner-old.colonia.test:8090/
 #   http://version-banner-current.colonia.test:8091/
+#   http://xss-json-context.colonia.test:8092/api/search?q=test
+#   http://secret-ambiguous.colonia.test:8093/env-placeholder
 # Or without hosts entries (always works):
 #   http://localhost:8081/.git/HEAD
 #   http://localhost:8082/
@@ -62,5 +68,7 @@
 #   http://localhost:8089/greet?name=Alice
 #   http://localhost:8090/
 #   http://localhost:8091/
+#   http://localhost:8092/api/search?q=test
+#   http://localhost:8093/env-placeholder
 #   redis-cli -p 6380 PING
 #   mongosh --port 27018 --eval 'db.runCommand({ping:1})'

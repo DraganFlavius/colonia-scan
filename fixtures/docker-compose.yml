@@ -184,3 +184,28 @@ services:
     ports:
       - "8091:8080"
     restart: unless-stopped
+
+  # ---- Milestone 3 Val B: deliberately AMBIGUOUS triage targets ----
+  # These are neither "clearly vulnerable" nor "clearly safe." Their
+  # purpose is to exercise human/Val-B triage, not Val A detectors.
+  # See fixtures/README.md ("Milestone 3 Val B — ambiguous fixtures").
+  xss-json-context-host:
+    build:
+      context: ./xss-json
+    container_name: colonia-xss-json-context-host
+    environment:
+      PORT: "8080"
+    ports:
+      - "8092:8080"
+    restart: unless-stopped
+
+  secret-ambiguous-host:
+    image: nginx:alpine
+    container_name: colonia-secret-ambiguous-host
+    ports:
+      - "8093:80"
+    volumes:
+      - ./secret-ambiguous/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./secret-ambiguous/env-placeholder:/usr/share/nginx/html/env-placeholder:ro
+      - ./secret-ambiguous/env-real-shaped:/usr/share/nginx/html/env-real-shaped:ro
+    restart: unless-stopped
