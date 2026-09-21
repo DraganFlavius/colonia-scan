@@ -47,7 +47,8 @@ mod tls_health;
 mod unauth_services;
 
 pub use dns_hygiene::{
-    REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, check_dns_hygiene,
+    REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, REASON_SPF_PASS_ALL,
+    check_dns_hygiene,
 };
 pub use fingerprints::DEFAULT_FINGERPRINTS;
 pub use known_paths::check_known_paths;

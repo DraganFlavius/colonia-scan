@@ -84,8 +84,8 @@ not by collapsing them into a smaller enum.
 | `ExposedAdminPanel` | Known-path exposure |
 | `ExposedApiDocumentation` | Known-path exposure |
 | `DirectoryListingEnabled` | Known-path exposure |
-| `WeakDnsHygiene` | DNS hygiene (SPF/DMARC) |
-| `WeakTlsConfiguration` | Weak TLS |
+| `WeakDnsHygiene` | DNS hygiene (missing SPF/DMARC, SPF `+all`, DMARC `p=none`) |
+| `WeakTlsConfiguration` | Weak TLS protocol / certificate properties (not cipher suites) |
 | `UnauthenticatedNetworkService` | Unauthenticated Redis/Mongo/etc. |
 
 Adding a variant is a deliberate, reviewed change to this enum — not
@@ -167,6 +167,9 @@ not invent a second candidate pipeline.
   "if `GET path` returns a body containing `body_signature` (and every
   `extra_body_signatures` marker, and optionally matching `http_status`
   and/or `body_magic`), it's `service_name` exposed there."
+  - **`vuln_class`** / **`severity`** are stated on the entry at construction
+    time. There is no runtime `service_name` → class map and no silent
+    default remap.
   - **`body_signature`** is a stable product marker (title, version-string
     *format*, login field names), never a request-varying CSRF/session
     token.

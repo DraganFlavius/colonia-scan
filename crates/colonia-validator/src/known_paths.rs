@@ -9,7 +9,7 @@
 //! candidate.
 
 use chrono::Utc;
-use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::finding::{Evidence, Finding};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::validator_contract::{Candidate, Confidence, PathFingerprint};
 use reqwest::Client;
@@ -68,13 +68,12 @@ pub async fn check_known_paths(
         }
 
         let body_for_evidence = String::from_utf8_lossy(&body);
-        let (vuln_class, severity) = classify(fp);
         out.push(Candidate {
             finding_draft: Finding {
                 id: Uuid::new_v4(),
                 target: host.to_string(),
-                vuln_class,
-                severity,
+                vuln_class: fp.vuln_class,
+                severity: fp.severity,
                 discovered_at: Utc::now(),
                 evidence: Evidence {
                     raw_request: Some(format!("GET {url}")),
@@ -98,29 +97,6 @@ pub async fn check_known_paths(
     Ok(out)
 }
 
-fn classify(fp: &PathFingerprint) -> (VulnClass, Severity) {
-    match fp.service_name {
-        "dotenv" | "dotenv-local" | "dotenv-production" => {
-            (VulnClass::ExposedSecretFile, Severity::Critical)
-        }
-        "sql-backup" | "zip-backup" => (VulnClass::ExposedBackupFile, Severity::High),
-        "Spring Boot Actuator" | "phpMyAdmin" => (VulnClass::ExposedAdminPanel, Severity::High),
-        "Swagger UI" | "OpenAPI docs" => (VulnClass::ExposedApiDocumentation, Severity::Medium),
-        "Directory listing" => (VulnClass::DirectoryListingEnabled, Severity::Medium),
-        other => {
-            // Unknown service_name in a compiled-in table is a programming
-            // error; surface as High ExposedAdminPanel rather than silently
-            // dropping the confirmed hit.
-            tracing::error!(
-                service_name = other,
-                path = fp.path,
-                "PathFingerprint service_name has no VulnClass mapping; defaulting to ExposedAdminPanel"
-            );
-            (VulnClass::ExposedAdminPanel, Severity::High)
-        }
-    }
-}
-
 fn truncate_for_evidence(body: &str) -> String {
     const MAX: usize = 4096;
     if body.len() <= MAX {
@@ -135,6 +111,7 @@ mod tests {
     use super::*;
     use crate::path_fingerprints::DEFAULT_PATH_FINGERPRINTS;
     use chrono::Duration;
+    use colonia_common::finding::VulnClass;
     use colonia_common::scope::generate_dev_keypair;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

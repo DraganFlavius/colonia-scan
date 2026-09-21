@@ -70,11 +70,17 @@ pub enum VulnClass {
     DirectoryListingEnabled,
 
     // ---- Milestone 2: DNS / TLS / network ----
-    /// SPF and/or DMARC TXT records are missing or too weak for the
-    /// scanned domain.
+    /// SPF and/or DMARC TXT records are missing, or SPF uses `+all` /
+    /// unqualified `all` (pass for any sender). Softfail (`~all`) is treated
+    /// as an intentional, acceptable policy and is **not** flagged. DMARC
+    /// `p=none` (monitor-only) is flagged as too weak.
     WeakDnsHygiene,
-    /// TLS is offered with weak protocol versions, cipher suites, or
-    /// certificate properties.
+    /// TLS is offered with a weak protocol version (TLS 1.0 / 1.1) or with
+    /// certificate properties that fail trust / expiry checks (expired,
+    /// expiring soon, self-signed, or chain validation failure). Cipher-suite
+    /// inspection is deliberately out of scope for this checker — the
+    /// rustls/reqwest stack already in use does not surface a negotiated
+    /// cipher identifier without a new dependency.
     WeakTlsConfiguration,
     /// A network service (e.g. Redis, MongoDB) accepts connections without
     /// authentication.
