@@ -51,12 +51,18 @@ use reqwest::{Client, StatusCode};
 /// [`prove_single_exchange_with_dns`] when you have one (tests: `FakeDnsResolve`;
 /// production: `colonia_recon::HickoryResolve`). This entry point refuses
 /// DNS classes so a missing resolver cannot silently skip re-confirmation.
+///
+/// **Val B defense in depth:** refuses [`Confidence::NeedsProof`] immediately
+/// — triage gating lives in [`crate::prove_and_sign`]; this path must not be
+/// a back door around it.
 pub async fn prove_single_exchange(
     candidate: &Candidate,
     http: &Client,
     token: &ScopeToken,
     signing_key: &SigningKey,
 ) -> Result<SignedArtifact> {
+    refuse_ungated_needs_proof(candidate)?;
+
     match candidate.finding_draft.vuln_class {
         VulnClass::WeakDnsHygiene => bail!(
             "WeakDnsHygiene requires a DnsResolve — call prove_single_exchange_with_dns \
@@ -69,6 +75,9 @@ pub async fn prove_single_exchange(
 /// Like [`prove_single_exchange`], but accepts a [`DnsResolve`] so
 /// `WeakDnsHygiene` can be re-confirmed without depending on live system DNS
 /// in tests.
+///
+/// Same NeedsProof refusal as [`prove_single_exchange`] (independent of
+/// [`crate::prove_and_sign`]).
 pub async fn prove_single_exchange_with_dns(
     candidate: &Candidate,
     http: &Client,
@@ -76,7 +85,20 @@ pub async fn prove_single_exchange_with_dns(
     signing_key: &SigningKey,
     dns: &dyn DnsResolve,
 ) -> Result<SignedArtifact> {
+    refuse_ungated_needs_proof(candidate)?;
     prove_single_exchange_inner(candidate, http, token, signing_key, Some(dns)).await
+}
+
+/// Independent second guard: refuse NeedsProof before any scope check, HTTP,
+/// or proof work. Not an assumption that callers went through `prove_and_sign`.
+fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
+    if candidate.confidence == Confidence::NeedsProof {
+        bail!(
+            "NeedsProof candidates must pass through prove_and_sign's TriageEngine gate \
+             before single-exchange proof; refusing direct prove_single_exchange"
+        );
+    }
+    Ok(())
 }
 
 async fn prove_single_exchange_inner(
@@ -86,16 +108,9 @@ async fn prove_single_exchange_inner(
     signing_key: &SigningKey,
     dns: Option<&dyn DnsResolve>,
 ) -> Result<SignedArtifact> {
-    // Val B: NeedsProof must enter via prove_and_sign's TriageEngine gate.
-    // Direct callers that skip triage are refused here. After the gate clears
-    // a NeedsProof candidate, prove_and_sign rewrites confidence to Confirmed
-    // for this path only (Confidence is not part of SignedArtifact).
-    if candidate.confidence == Confidence::NeedsProof {
-        bail!(
-            "NeedsProof candidates must pass through prove_and_sign's TriageEngine gate \
-             before single-exchange proof; refusing direct prove_single_exchange"
-        );
-    }
+    // Belt-and-suspenders: same NeedsProof refusal if a future caller reaches
+    // inner without the public entry-point check.
+    refuse_ungated_needs_proof(candidate)?;
 
     let target = candidate.finding_draft.target.as_str();
     // Scope the host the validator scoped. Unauth findings use `host:port` as

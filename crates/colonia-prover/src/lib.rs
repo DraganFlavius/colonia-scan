@@ -682,17 +682,27 @@ mod tests {
 
     #[tokio::test]
     async fn needs_proof_cannot_bypass_gate_via_prove_single_exchange() {
+        // Call prove_single_exchange directly — bypass prove_and_sign entirely.
+        // No TriageEngine, no mock HTTP: the public entry must refuse NeedsProof
+        // before any proof work.
         let http = reqwest::Client::new();
         let signing_key = generate_dev_keypair();
         let candidate = needs_proof_secret_candidate("example.com", "/env-placeholder", "unused");
         let token = token_for(vec!["example.com"]);
+        assert_eq!(candidate.confidence, Confidence::NeedsProof);
 
         let err = prove_single_exchange(&candidate, &http, &token, &signing_key)
             .await
             .expect_err("direct prove_single_exchange must refuse NeedsProof");
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains("TriageEngine gate"),
-            "bypass must be refused explicitly, got: {err}"
+            msg.contains("TriageEngine gate")
+                && msg.contains("refusing direct prove_single_exchange"),
+            "bypass must be refused by the independent NeedsProof guard, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX) && !msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "this is the single-exchange guard, not the prove_and_sign triage branch, got: {msg}"
         );
     }
 
