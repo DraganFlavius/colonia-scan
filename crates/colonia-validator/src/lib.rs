@@ -56,6 +56,7 @@ pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE
 pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
     check_open_redirect, check_response_hygiene, check_security_headers,
+    cors_reflected_origin_with_credentials, open_redirect_probe_url,
 };
 pub use tls_health::{
     EXPIRY_WARN_WITHIN_DAYS, ObservedTlsVersion, REASON_CERT_CHAIN_INVALID, REASON_CERT_EXPIRED,

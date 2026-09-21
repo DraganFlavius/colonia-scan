@@ -21,7 +21,8 @@ use colonia_common::validator_contract::Candidate;
 use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
     check_cookie_flags, check_dns_hygiene, check_response_hygiene, check_security_headers,
-    check_unauthenticated_service, evaluate_tls_health, observe_tls_handshake,
+    check_unauthenticated_service, cors_reflected_origin_with_credentials, evaluate_tls_health,
+    observe_tls_handshake, open_redirect_probe_url,
 };
 use ed25519_dalek::SigningKey;
 use reqwest::header::HeaderMap;
@@ -205,13 +206,7 @@ async fn prove_cors(
 
     let acao = header_value(&headers, "access-control-allow-origin");
     let acac = header_value(&headers, "access-control-allow-credentials");
-    let reflects_probe = acao
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case(CORS_PROBE_ORIGIN));
-    let credentials_true = acac
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    if !(reflects_probe && credentials_true) {
+    if !cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()) {
         bail!(
             "live CORS exchange on {host} no longer confirms reflected Origin+credentials; \
              refusing to sign"
@@ -243,14 +238,12 @@ async fn prove_open_redirect(
         .unwrap_or("url");
 
     // Single exchange: classify THIS Location, then sign the same bytes.
+    // URL must be byte-identical to check_open_redirect's probe for this param.
     let no_follow = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to build no-follow client for open-redirect proof")?;
-    let url = format!(
-        "http://{host}/redirect?{param}={}",
-        urlencoding_minimal(OPEN_REDIRECT_PROBE_URL)
-    );
+    let url = open_redirect_probe_url(host, param);
     let response = no_follow
         .get(&url)
         .send()
@@ -538,25 +531,6 @@ fn truncate_body(body: &str, max: usize) -> String {
     }
 }
 
-/// Match validator `response_hygiene::urlencoding_minimal`: keep `:` `/`
-/// readable so nginx open-redirect fixtures that echo `url=` raw produce a
-/// Location equal to [`OPEN_REDIRECT_PROBE_URL`] (not a percent-encoded form).
-fn urlencoding_minimal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +543,7 @@ mod tests {
         CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL,
         REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind, check_dns_hygiene,
         check_known_paths, check_response_hygiene, check_tls_health, check_unauthenticated_service,
+        cors_reflected_origin_with_credentials, open_redirect_probe_url,
     };
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -885,8 +860,21 @@ mod tests {
         String::from_utf8(evidence[nul + 1..].to_vec()).expect("response half UTF-8")
     }
 
-    /// Signed CORS evidence alone must contain the detection condition
-    /// (reflected probe Origin + credentials true) — no pipeline context.
+    fn header_line_value(http_text: &str, name: &str) -> Option<String> {
+        for line in http_text.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Signed CORS evidence alone must still satisfy
+    /// [`cors_reflected_origin_with_credentials`] — the same predicate
+    /// [`colonia_validator::check_cors`] uses — with no pipeline context.
     #[test]
     fn signed_cors_evidence_bytes_alone_satisfy_cors_detection() {
         let proof = HttpReplayProof {
@@ -896,31 +884,41 @@ mod tests {
                  access-control-allow-credentials: true\n"
             ),
         };
-        let response = http_replay_response_half(&proof.evidence_bytes());
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "host".into(),
+            vuln_class: VulnClass::CorsMisconfiguration,
+            severity: Severity::High,
+            discovered_at: Utc::now(),
+            evidence: Evidence {
+                raw_request: None,
+                raw_response: None,
+                extra: serde_json::json!({}),
+            },
+        };
+        let signing_key = generate_dev_keypair();
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let acao = header_line_value(&response, "access-control-allow-origin");
+        let acac = header_line_value(&response, "access-control-allow-credentials");
         assert!(
-            response.contains(CORS_PROBE_ORIGIN),
-            "signed CORS response must contain the reflected probe Origin"
-        );
-        assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("access-control-allow-credentials: true"),
-            "signed CORS response must contain ACA-Credentials: true"
+            cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()),
+            "signed response bytes alone must still match check_cors's detector; \
+             got acao={acao:?} acac={acac:?}"
         );
     }
 
     #[test]
     fn signed_open_redirect_evidence_bytes_alone_satisfy_redirect_detection() {
         let proof = HttpReplayProof {
-            request: format!(
-                "GET http://host/redirect?url={} HTTP/1.1",
-                OPEN_REDIRECT_PROBE_URL
-            ),
+            request: format!("GET {} HTTP/1.1", open_redirect_probe_url("host", "url")),
             response: format!("HTTP/1.1 302\nlocation: {OPEN_REDIRECT_PROBE_URL}\n"),
         };
         let response = http_replay_response_half(&proof.evidence_bytes());
-        assert!(
-            response.contains(OPEN_REDIRECT_PROBE_URL),
+        let location = header_line_value(&response, "location");
+        assert_eq!(
+            location.as_deref(),
+            Some(OPEN_REDIRECT_PROBE_URL),
             "signed redirect response must contain the exact probe Location"
         );
     }
@@ -969,11 +967,11 @@ mod tests {
             .expect("prove CORS");
         assert_eq!(artifact.proof_kind, "http-replay");
         let response = http_replay_response_half(&artifact.proof_evidence);
-        assert!(response.contains(CORS_PROBE_ORIGIN));
+        let acao = header_line_value(&response, "access-control-allow-origin");
+        let acac = header_line_value(&response, "access-control-allow-credentials");
         assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("access-control-allow-credentials: true")
+            cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()),
+            "fixture-signed CORS bytes alone must still match check_cors's detector"
         );
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
@@ -994,11 +992,41 @@ mod tests {
             .into_iter()
             .next()
             .expect("bad hygiene fixture must flag open redirect");
+        let param = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("parameter")
+            .and_then(|v| v.as_str())
+            .expect("open-redirect candidate stores parameter");
+        let expected_url = open_redirect_probe_url(host, param);
+        let expected_raw = format!("GET {expected_url}");
+        assert_eq!(
+            candidate.finding_draft.evidence.raw_request.as_deref(),
+            Some(expected_raw.as_str()),
+            "validator raw_request must be byte-identical to open_redirect_probe_url"
+        );
         let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
             .await
             .expect("prove open redirect");
+        let request_half = {
+            let evidence = &artifact.proof_evidence;
+            let nul = evidence
+                .iter()
+                .position(|&b| b == 0)
+                .expect("NUL separator");
+            String::from_utf8(evidence[..nul].to_vec()).expect("request UTF-8")
+        };
+        assert!(
+            request_half.contains(&expected_url),
+            "signed request must embed the same URL bytes the validator classified; \
+             request={request_half:?} expected_url={expected_url}"
+        );
         let response = http_replay_response_half(&artifact.proof_evidence);
-        assert!(response.contains(OPEN_REDIRECT_PROBE_URL));
+        assert_eq!(
+            header_line_value(&response, "location").as_deref(),
+            Some(OPEN_REDIRECT_PROBE_URL)
+        );
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
