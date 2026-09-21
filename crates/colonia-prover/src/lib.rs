@@ -17,6 +17,15 @@
 //!   `RawExchangeProof` (not `HttpReplayProof`) and records CVE IDs as
 //!   matched at detection time (see that proof path's docs).
 //!
+//! # Val B triage gate
+//! Before any class-specific prover runs, [`prove_and_sign`] inspects
+//! [`Confidence`]. `Confirmed` proceeds unchanged. `NeedsProof` requires a
+//! configured [`TriageEngine`]: `confirmed=true` continues into the normal
+//! live re-confirmation path; `confirmed=false` or a triage `Err` refuses to
+//! sign with **distinct** reasons (rejected vs unreachable). Verdict
+//! `reasoning` / `model` are tracing-only — never written into `Evidence` or
+//! [`SignedArtifact`].
+//!
 //! Milestone 1 paths are untouched by the M2/M3 extensions.
 //!
 //! # Contract reminder
@@ -31,14 +40,20 @@ pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::ScopeToken;
-use colonia_common::validator_contract::Candidate;
+use colonia_common::triage_contract::{TriageContext, TriageEngine};
+use colonia_common::validator_contract::{Candidate, Confidence};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::path::{Path, PathBuf};
+
+/// Stable error prefixes for the Val B triage gate (tests and logs match these).
+pub const TRIAGE_REJECTED_PREFIX: &str = "triage rejected:";
+pub const TRIAGE_UNREACHABLE_PREFIX: &str = "triage unreachable:";
+pub const TRIAGE_ENGINE_REQUIRED_PREFIX: &str = "triage engine required:";
 
 /// Builds and signs a [`SignedArtifact`] for `candidate`, dispatching to
 /// the proof path for its [`VulnClass`].
@@ -51,13 +66,32 @@ use std::path::{Path, PathBuf};
 /// recon's own resolver so proof TXT lookups cannot diverge from
 /// validation. Other callers (and tests that do not prove DNS) pass
 /// `None`, which falls back to a system [`colonia_recon::HickoryResolve`].
+///
+/// `triage` is required when `candidate.confidence` is
+/// [`Confidence::NeedsProof`]. `Confirmed` candidates ignore it.
 pub async fn prove_and_sign(
     token: &ScopeToken,
     candidate: &Candidate,
     http: &reqwest::Client,
     signing_key: &SigningKey,
     dns: Option<&dyn DnsResolve>,
+    triage: Option<&dyn TriageEngine>,
 ) -> Result<SignedArtifact> {
+    gate_needs_proof_via_triage(candidate, triage).await?;
+
+    // After triage clears NeedsProof, class-specific provers see Confirmed so
+    // a direct prove_single_exchange(NeedsProof) bypass cannot succeed.
+    // Confidence is not part of SignedArtifact — only finding_draft is signed.
+    let candidate = match candidate.confidence {
+        Confidence::NeedsProof => {
+            let mut cleared = candidate.clone();
+            cleared.confidence = Confidence::Confirmed;
+            cleared
+        }
+        Confidence::Confirmed => candidate.clone(),
+    };
+    let candidate = &candidate;
+
     match candidate.finding_draft.vuln_class {
         VulnClass::ExposedGit => {
             let walk =
@@ -118,6 +152,71 @@ pub async fn prove_and_sign(
             single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
         }
     }
+}
+
+/// Val B central rule: triage decides whether to *proceed*, never becomes
+/// the proof. Fail closed on reject or engine error — distinct reasons.
+async fn gate_needs_proof_via_triage(
+    candidate: &Candidate,
+    triage: Option<&dyn TriageEngine>,
+) -> Result<()> {
+    if candidate.confidence != Confidence::NeedsProof {
+        return Ok(());
+    }
+
+    let engine = triage.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{TRIAGE_ENGINE_REQUIRED_PREFIX} NeedsProof candidate cannot be signed without a TriageEngine (fail closed)"
+        )
+    })?;
+
+    let triage_value = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("triage_context")
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "NeedsProof candidate missing evidence.extra.triage_context; refusing to sign"
+            )
+        })?;
+    let ctx: TriageContext = serde_json::from_value(triage_value).context(
+        "NeedsProof evidence.extra.triage_context failed to deserialize as TriageContext",
+    )?;
+
+    let verdict = match engine.triage(&ctx).await {
+        Ok(verdict) => verdict,
+        Err(err) => {
+            tracing::warn!(
+                target = %candidate.finding_draft.target,
+                vuln_class = ?candidate.finding_draft.vuln_class,
+                error = %err,
+                "triage unreachable; refusing to sign NeedsProof candidate (fail closed)"
+            );
+            bail!(
+                "{TRIAGE_UNREACHABLE_PREFIX} TriageEngine error while gating NeedsProof candidate: {err}"
+            );
+        }
+    };
+
+    // Audit-only: reasoning/model never enter Evidence or SignedArtifact.
+    tracing::info!(
+        target = %candidate.finding_draft.target,
+        vuln_class = ?candidate.finding_draft.vuln_class,
+        confirmed = verdict.confirmed,
+        model = %verdict.model,
+        reasoning = %verdict.reasoning,
+        "triage verdict (audit only; not written into Evidence/SignedArtifact)"
+    );
+
+    if !verdict.confirmed {
+        bail!(
+            "{TRIAGE_REJECTED_PREFIX} TriageEngine returned confirmed=false for NeedsProof candidate (model={})",
+            verdict.model
+        );
+    }
+    Ok(())
 }
 
 /// Writes `artifact` to `dir` as two files:
@@ -201,7 +300,7 @@ pub fn read_and_verify_artifact_files(json_path: &Path, sig_path: &Path) -> Resu
 /// Convenience wrapper: proves `candidate`, signs it, and writes both
 /// artifact files in one call.
 ///
-/// `dns` is forwarded to [`prove_and_sign`] (needed for WeakDnsHygiene).
+/// `dns` and `triage` are forwarded to [`prove_and_sign`].
 pub async fn prove_sign_and_write(
     token: &ScopeToken,
     candidate: &Candidate,
@@ -209,8 +308,9 @@ pub async fn prove_sign_and_write(
     signing_key: &SigningKey,
     output_dir: &Path,
     dns: Option<&dyn DnsResolve>,
+    triage: Option<&dyn TriageEngine>,
 ) -> Result<(SignedArtifact, PathBuf, PathBuf)> {
-    let artifact = prove_and_sign(token, candidate, http, signing_key, dns).await?;
+    let artifact = prove_and_sign(token, candidate, http, signing_key, dns, triage).await?;
     let (json_path, sig_path) = write_artifact_files(&artifact, output_dir, signing_key)?;
     Ok((artifact, json_path, sig_path))
 }
@@ -435,10 +535,227 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let candidate = sample_takeover_candidate("some-host.example.com");
 
-        let result = prove_and_sign(&token, &candidate, &http, &signing_key, None).await;
+        let result = prove_and_sign(&token, &candidate, &http, &signing_key, None, None).await;
         assert!(
             result.is_err(),
             "prove_and_sign must reject an out-of-scope candidate"
+        );
+    }
+
+    // ---- Val B triage gate (NeedsProof) --------------------------------
+
+    fn needs_proof_secret_candidate(host: &str, path: &str, body: &str) -> Candidate {
+        use colonia_common::triage_contract::TriageContext;
+        use serde_json::json;
+
+        let triage_context = TriageContext {
+            vuln_class: VulnClass::ExposedSecretFile,
+            untrusted_snippet: "API_KEY=your-key-here".into(),
+            technical_signal: json!({
+                "fingerprint": "dotenv_assignment",
+                "path": path,
+                "ambiguity": "placeholder_value",
+            }),
+            hint: Some("placeholder for gate test".into()),
+        };
+        Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: host.to_string(),
+                vuln_class: VulnClass::ExposedSecretFile,
+                severity: Severity::Critical,
+                discovered_at: Utc::now(),
+                evidence: Evidence {
+                    raw_request: Some(format!("GET http://{host}{path}")),
+                    raw_response: Some(body.to_string()),
+                    extra: json!({
+                        "path": path,
+                        "service_name": "dotenv-ambiguous-placeholder",
+                        "http_status": 200,
+                        "triage_context": triage_context,
+                        "untrusted_snippet": "API_KEY=your-key-here",
+                    }),
+                },
+            },
+            confidence: Confidence::NeedsProof,
+        }
+    }
+
+    #[tokio::test]
+    async fn needs_proof_triage_confirmed_proceeds_to_signed_artifact() {
+        use colonia_common::triage_contract::FakeTriageEngine;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Unique strings so absence from artifact bytes is an unambiguous proof
+        // of the B1 hard rule (not a lucky miss of a common substring).
+        const TRIAGE_REASONING: &str = "UNIQUE-TRIAGE-REASONING-colonia-b1-audit-token-7f3a";
+        const TRIAGE_MODEL: &str = "UNIQUE-TRIAGE-MODEL-colonia-b1-audit-token-9c2e";
+
+        let body = include_str!("../../../fixtures/secret-ambiguous/env-placeholder");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/env-placeholder"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1..)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", body);
+        let engine = FakeTriageEngine::new(true, TRIAGE_REASONING).with_model(TRIAGE_MODEL);
+
+        let artifact = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
+            .await
+            .expect("NeedsProof + triage confirmed=true must proceed to live prove-and-sign");
+        artifact.verify().expect("signed artifact must verify");
+        assert_eq!(artifact.finding.vuln_class, VulnClass::ExposedSecretFile);
+
+        // B1 hard rule on the actual artifact bytes: verdict reasoning/model
+        // must not appear in proof_evidence or finding.evidence.
+        let proof_text = String::from_utf8_lossy(&artifact.proof_evidence);
+        assert!(
+            !proof_text.contains(TRIAGE_REASONING),
+            "triage reasoning must not appear in proof_evidence:\n{proof_text}"
+        );
+        assert!(
+            !proof_text.contains(TRIAGE_MODEL),
+            "triage model must not appear in proof_evidence:\n{proof_text}"
+        );
+        let evidence_json =
+            serde_json::to_string(&artifact.finding.evidence).expect("serialize evidence");
+        assert!(
+            !evidence_json.contains(TRIAGE_REASONING),
+            "triage reasoning must not appear in finding.evidence:\n{evidence_json}"
+        );
+        assert!(
+            !evidence_json.contains(TRIAGE_MODEL),
+            "triage model must not appear in finding.evidence:\n{evidence_json}"
+        );
+        // Live re-confirmation: proof must contain the live re-fetched body,
+        // not merely detection-time packaging.
+        assert!(
+            proof_text.contains("your-key-here") || proof_text.contains("API_KEY="),
+            "live known-path proof must embed the re-fetched dotenv body signal"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_triage_confirmed_still_requires_live_reconfirmation() {
+        use colonia_common::triage_contract::FakeTriageEngine;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Detection-time body was valid dotenv; live response is not —
+        // triage confirm must NOT exempt from live fingerprint re-check.
+        let detection_body = include_str!("../../../fixtures/secret-ambiguous/env-placeholder");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/env-placeholder"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not a dotenv anymore"))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", detection_body);
+        let engine = FakeTriageEngine::always_confirm();
+
+        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
+            .await
+            .expect_err("triage confirm must still fail when live exchange no longer matches");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no longer confirms") || msg.contains("refusing to sign"),
+            "must refuse after failed live re-confirmation, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX),
+            "live-reconfirm failure is not a triage reject, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_cannot_bypass_gate_via_prove_single_exchange() {
+        // Call prove_single_exchange directly — bypass prove_and_sign entirely.
+        // No TriageEngine, no mock HTTP: the public entry must refuse NeedsProof
+        // before any proof work.
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate("example.com", "/env-placeholder", "unused");
+        let token = token_for(vec!["example.com"]);
+        assert_eq!(candidate.confidence, Confidence::NeedsProof);
+
+        let err = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect_err("direct prove_single_exchange must refuse NeedsProof");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TriageEngine gate")
+                && msg.contains("refusing direct prove_single_exchange"),
+            "bypass must be refused by the independent NeedsProof guard, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX) && !msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "this is the single-exchange guard, not the prove_and_sign triage branch, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_triage_rejected_refuses_to_sign_with_distinct_reason() {
+        use colonia_common::triage_contract::FakeTriageEngine;
+
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate("example.com", "/env-placeholder", "unused");
+        let token = token_for(vec!["example.com"]);
+        let engine = FakeTriageEngine::always_reject();
+
+        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
+            .await
+            .expect_err("confirmed=false must refuse to sign");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(TRIAGE_REJECTED_PREFIX),
+            "reject reason must use {TRIAGE_REJECTED_PREFIX}, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "reject must not be conflated with unreachable, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_triage_error_refuses_to_sign_with_distinct_unreachable_reason() {
+        use colonia_common::triage_contract::{FakeTriageEngine, TriageError};
+
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate("example.com", "/env-placeholder", "unused");
+        let token = token_for(vec!["example.com"]);
+        let engine =
+            FakeTriageEngine::failing(TriageError::Network("simulated transport failure".into()));
+
+        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
+            .await
+            .expect_err("triage Err must refuse to sign");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "engine error must use {TRIAGE_UNREACHABLE_PREFIX}, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX),
+            "unreachable must not be conflated with rejected, got: {msg}"
+        );
+        assert!(
+            msg.contains("simulated transport failure"),
+            "underlying TriageError should remain visible, got: {msg}"
         );
     }
 

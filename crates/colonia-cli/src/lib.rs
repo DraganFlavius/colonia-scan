@@ -249,7 +249,7 @@ pub async fn run_pipeline(
     // ---- Stage 3: prove ------------------------------------------------
     tracing::info!(
         candidates_in = confirmed_candidates.len(),
-        "stage 3/3 (prove): proving and signing confirmed candidates"
+        "stage 3/3 (prove): proving and signing candidates (NeedsProof gated by TriageEngine)"
     );
     let mut written = Vec::new();
     for candidate in &confirmed_candidates {
@@ -260,6 +260,7 @@ pub async fn run_pipeline(
             signing_key,
             output_dir,
             Some(recon.dns_resolver()),
+            None, // TriageEngine: NeedsProof fails closed until a live engine is configured
         )
         .await
         {
