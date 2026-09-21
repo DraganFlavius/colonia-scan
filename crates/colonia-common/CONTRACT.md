@@ -129,6 +129,14 @@ are **out of scope** for this first mechanism and are documented on
 `colonia-validator::reflected_xss`. No attribute-context marker variant
 is required by this contract wave.
 
+**XSS confidence (Val B):** when the unescaped marker is found and
+`Content-Type` is `text/html` → `Confidence::Confirmed` (unchanged Val A).
+When the marker is found but `Content-Type` is missing or not `text/html`
+(e.g. `application/json` on `xss-json-context-host`) →
+`Confidence::NeedsProof`, with `evidence.extra.triage_context` populated as
+a `TriageContext` (snippet + `technical_signal`) for a later triage gate.
+The validator does **not** call the LLM itself.
+
 ### Milestone 3 — CVE matching uses existing Finding / Evidence
 
 **Decision: do not hardcode any CVE database's request/response shape into

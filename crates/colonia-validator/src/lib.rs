@@ -62,7 +62,9 @@ pub use fingerprints::DEFAULT_FINGERPRINTS;
 pub use injection_params::percent_encode_query_component;
 pub use known_paths::check_known_paths;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
-pub use reflected_xss::{check_reflected_xss, inert_xss_marker, unescaped_marker_reflected};
+pub use reflected_xss::{
+    check_reflected_xss, content_type_is_html, inert_xss_marker, unescaped_marker_reflected,
+};
 pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
     check_open_redirect, check_response_hygiene, check_security_headers,
