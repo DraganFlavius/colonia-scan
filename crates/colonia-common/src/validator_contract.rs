@@ -47,6 +47,8 @@ pub struct TakeoverFingerprint {
 /// alone, which appears in ordinary prose.
 pub const ZIP_LOCAL_FILE_HEADER_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 
+use crate::finding::{Severity, VulnClass};
+
 /// A known-path fingerprint: "if `GET path` returns a body containing
 /// `body_signature` (and every `extra_body_signatures` marker, and, if
 /// present, matching `http_status`), this is `service_name` exposed on
@@ -63,6 +65,9 @@ pub const ZIP_LOCAL_FILE_HEADER_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 /// All fields are `'static` because these values are compiled-in constants
 /// (the fingerprint database built on top of this type lives in
 /// `colonia-validator`), not user-supplied data.
+///
+/// `vuln_class` (and `severity`) are stated **on the entry itself** — there
+/// is no runtime `service_name` → class map and no silent default remap.
 ///
 /// `body_signature` must be a **stable** product marker — a title tag, a
 /// version-string *format*, a login-form field name. It must not be a
@@ -83,6 +88,10 @@ pub const ZIP_LOCAL_FILE_HEADER_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 pub struct PathFingerprint {
     pub path: &'static str,
     pub service_name: &'static str,
+    /// Flat [`VulnClass`] this exposure maps to — set at table construction.
+    pub vuln_class: VulnClass,
+    /// Severity for a confirmed hit of this fingerprint.
+    pub severity: Severity,
     pub http_status: Option<u16>,
     pub body_signature: &'static str,
     /// Additional stable markers that must all be present. Empty when
@@ -154,6 +163,8 @@ mod path_fingerprint_tests {
         let fp = PathFingerprint {
             path: "/backup.zip",
             service_name: "zip-backup",
+            vuln_class: VulnClass::ExposedBackupFile,
+            severity: Severity::High,
             http_status: Some(200),
             body_signature: "",
             extra_body_signatures: &[],
@@ -169,6 +180,8 @@ mod path_fingerprint_tests {
         let fp = PathFingerprint {
             path: "/backup.zip",
             service_name: "zip-backup",
+            vuln_class: VulnClass::ExposedBackupFile,
+            severity: Severity::High,
             http_status: Some(200),
             body_signature: "",
             extra_body_signatures: &[],

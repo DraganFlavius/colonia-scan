@@ -23,6 +23,7 @@
 //! A differential control-path check is not in Mechanism 2 yet; omit until
 //! one exists. See `crates/colonia-common/CONTRACT.md`.
 
+use colonia_common::finding::{Severity, VulnClass};
 use colonia_common::validator_contract::{PathFingerprint, ZIP_LOCAL_FILE_HEADER_MAGIC};
 
 /// Primary `body_signature` for the phpMyAdmin [`PathFingerprint`] entry.
@@ -47,11 +48,16 @@ const LISTING_EXTRA: &[&str] = &["<hr><pre>", "</pre><hr>"];
 /// by integration tests. Additional common naming patterns (`.env.*`, `.zip`)
 /// are seeded so the checker is ready for real hosts. Editor swap files are
 /// deliberately omitted — see module docs and `CONTRACT.md`.
+///
+/// Every entry sets [`PathFingerprint::vuln_class`] (and `severity`) explicitly
+/// at construction — there is no runtime `service_name` → class map.
 pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     // ---- secret / config files ----
     PathFingerprint {
         path: "/.env",
         service_name: "dotenv",
+        vuln_class: VulnClass::ExposedSecretFile,
+        severity: Severity::Critical,
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
@@ -60,6 +66,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/.env.local",
         service_name: "dotenv-local",
+        vuln_class: VulnClass::ExposedSecretFile,
+        severity: Severity::Critical,
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
@@ -68,6 +76,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/.env.production",
         service_name: "dotenv-production",
+        vuln_class: VulnClass::ExposedSecretFile,
+        severity: Severity::Critical,
         http_status: Some(200),
         body_signature: "API_KEY=",
         extra_body_signatures: DOTENV_EXTRA,
@@ -77,6 +87,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/backup.sql.bak",
         service_name: "sql-backup",
+        vuln_class: VulnClass::ExposedBackupFile,
+        severity: Severity::High,
         http_status: Some(200),
         body_signature: "CREATE TABLE",
         extra_body_signatures: SQL_BACKUP_EXTRA,
@@ -85,6 +97,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/backup.zip",
         service_name: "zip-backup",
+        vuln_class: VulnClass::ExposedBackupFile,
+        severity: Severity::High,
         http_status: Some(200),
         // Text markers intentionally empty: confirm via ZIP local-file magic
         // only. The printable "PK" substring is too common in ordinary prose.
@@ -98,6 +112,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/actuator/health",
         service_name: "Spring Boot Actuator",
+        vuln_class: VulnClass::ExposedAdminPanel,
+        severity: Severity::High,
         http_status: Some(200),
         body_signature: r#"{"status":"UP"}"#,
         extra_body_signatures: ACTUATOR_EXTRA,
@@ -106,6 +122,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/phpmyadmin/",
         service_name: "phpMyAdmin",
+        vuln_class: VulnClass::ExposedAdminPanel,
+        severity: Severity::High,
         http_status: Some(200),
         body_signature: PHPMYADMIN_BODY_SIGNATURE,
         extra_body_signatures: PHPMYADMIN_EXTRA_BODY_SIGNATURES,
@@ -117,6 +135,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/swagger-ui.html",
         service_name: "Swagger UI",
+        vuln_class: VulnClass::ExposedApiDocumentation,
+        severity: Severity::Medium,
         http_status: Some(200),
         body_signature: "<title>Swagger UI</title>",
         extra_body_signatures: SWAGGER_EXTRA,
@@ -127,6 +147,8 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/api-docs",
         service_name: "OpenAPI docs",
+        vuln_class: VulnClass::ExposedApiDocumentation,
+        severity: Severity::Medium,
         http_status: Some(200),
         body_signature: r#""openapi""#,
         extra_body_signatures: OPENAPI_EXTRA,
@@ -140,12 +162,17 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     PathFingerprint {
         path: "/listing/",
         service_name: "Directory listing",
+        vuln_class: VulnClass::DirectoryListingEnabled,
+        severity: Severity::Medium,
         http_status: Some(200),
         body_signature: "Index of",
         extra_body_signatures: LISTING_EXTRA,
         body_magic: None,
     },
 ];
+
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!DEFAULT_PATH_FINGERPRINTS.is_empty());
 
 #[cfg(test)]
 mod tests {
@@ -165,6 +192,27 @@ mod tests {
             .iter()
             .find(|fp| fp.path == "/backup.zip")
             .expect("zip-backup PathFingerprint must be present")
+    }
+
+    /// Belt-and-suspenders: every seeded entry carries an explicit class.
+    /// Structurally required by the type; this locks the table data itself.
+    /// Non-emptiness is enforced at compile time (`const _: () = assert!(...)`
+    /// above), not re-checked at runtime.
+    #[test]
+    fn every_default_fingerprint_has_an_explicit_vuln_class() {
+        for fp in DEFAULT_PATH_FINGERPRINTS {
+            match fp.vuln_class {
+                VulnClass::ExposedSecretFile
+                | VulnClass::ExposedBackupFile
+                | VulnClass::ExposedAdminPanel
+                | VulnClass::ExposedApiDocumentation
+                | VulnClass::DirectoryListingEnabled => {}
+                other => panic!(
+                    "fingerprint {} ({}) has non-known-path VulnClass::{other:?}",
+                    fp.path, fp.service_name
+                ),
+            }
+        }
     }
 
     fn phpmyadmin_shaped_html(csrf_token: &str, set_session: &str) -> String {
@@ -198,8 +246,7 @@ CommonParams.setAll({{token:"{csrf_token}",version:"5.2.3",auth_type:"cookie"}})
 <input type="text" name="pma_username" id="input_username" value="">
 <input type="password" name="pma_password" id="input_password" value="">
 </body>
-</html>
-"#
+</html>"#
         )
     }
 

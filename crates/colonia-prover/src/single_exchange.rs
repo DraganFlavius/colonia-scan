@@ -20,9 +20,9 @@ use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::validator_contract::Candidate;
 use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
-    check_cookie_flags, check_cors, check_dns_hygiene, check_known_paths, check_open_redirect,
-    check_response_hygiene, check_security_headers, check_unauthenticated_service,
-    evaluate_tls_health, observe_tls_handshake,
+    check_cookie_flags, check_dns_hygiene, check_response_hygiene, check_security_headers,
+    check_unauthenticated_service, cors_reflected_origin_with_credentials, evaluate_tls_health,
+    observe_tls_handshake, open_redirect_probe_url,
 };
 use ed25519_dalek::SigningKey;
 use reqwest::header::HeaderMap;
@@ -190,14 +190,10 @@ fn same_hygiene_identity(expected: &Candidate, live: &Candidate) -> bool {
 async fn prove_cors(
     candidate: &Candidate,
     http: &Client,
-    token: &ScopeToken,
+    _token: &ScopeToken,
 ) -> Result<HttpReplayProof> {
     let host = candidate.finding_draft.target.as_str();
-    let live = check_cors(host, http, token).await?;
-    if live.is_empty() {
-        bail!("live CORS re-check on {host} no longer confirms reflected Origin+credentials");
-    }
-
+    // Single exchange: classify THIS response, then sign the same bytes.
     let url = format!("http://{host}/cors");
     let response = http
         .get(&url)
@@ -207,19 +203,30 @@ async fn prove_cors(
         .with_context(|| format!("GET {url} (CORS proof) failed"))?;
     let status = response.status();
     let headers = response.headers().clone();
-    let acao = header_line(&headers, "access-control-allow-origin");
-    let acac = header_line(&headers, "access-control-allow-credentials");
+
+    let acao = header_value(&headers, "access-control-allow-origin");
+    let acac = header_value(&headers, "access-control-allow-credentials");
+    if !cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()) {
+        bail!(
+            "live CORS exchange on {host} no longer confirms reflected Origin+credentials; \
+             refusing to sign"
+        );
+    }
 
     Ok(HttpReplayProof {
         request: format!("GET {url} HTTP/1.1\nOrigin: {CORS_PROBE_ORIGIN}"),
-        response: format!("HTTP/1.1 {status}\n{acao}\n{acac}\n"),
+        response: format!(
+            "HTTP/1.1 {status}\naccess-control-allow-origin: {}\naccess-control-allow-credentials: {}\n",
+            acao.as_deref().unwrap_or(""),
+            acac.as_deref().unwrap_or(""),
+        ),
     })
 }
 
 async fn prove_open_redirect(
     candidate: &Candidate,
-    http: &Client,
-    token: &ScopeToken,
+    _http: &Client,
+    _token: &ScopeToken,
 ) -> Result<HttpReplayProof> {
     let host = candidate.finding_draft.target.as_str();
     let param = candidate
@@ -230,37 +237,40 @@ async fn prove_open_redirect(
         .and_then(|v| v.as_str())
         .unwrap_or("url");
 
-    let live = check_open_redirect(host, http, token).await?;
-    if live.is_empty() {
-        bail!("live open-redirect re-check on {host} no longer confirms Location == probe URL");
-    }
-
+    // Single exchange: classify THIS Location, then sign the same bytes.
+    // URL must be byte-identical to check_open_redirect's probe for this param.
     let no_follow = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to build no-follow client for open-redirect proof")?;
-    let url = format!(
-        "http://{host}/redirect?{param}={}",
-        urlencoding_minimal(OPEN_REDIRECT_PROBE_URL)
-    );
+    let url = open_redirect_probe_url(host, param);
     let response = no_follow
         .get(&url)
         .send()
         .await
         .with_context(|| format!("GET {url} (open-redirect proof) failed"))?;
     let status = response.status();
-    let location = header_line(response.headers(), "location");
+    let location = header_value(response.headers(), "location");
+    if location.as_deref() != Some(OPEN_REDIRECT_PROBE_URL) {
+        bail!(
+            "live open-redirect exchange on {host} no longer confirms Location == probe URL; \
+             refusing to sign (got {location:?})"
+        );
+    }
 
     Ok(HttpReplayProof {
         request: format!("GET {url} HTTP/1.1"),
-        response: format!("HTTP/1.1 {status}\n{location}\n"),
+        response: format!(
+            "HTTP/1.1 {status}\nlocation: {}\n",
+            location.as_deref().unwrap_or("")
+        ),
     })
 }
 
 async fn prove_known_path(
     candidate: &Candidate,
     http: &Client,
-    token: &ScopeToken,
+    _token: &ScopeToken,
 ) -> Result<HttpReplayProof> {
     let host = candidate.finding_draft.target.as_str();
     let path = candidate
@@ -271,41 +281,56 @@ async fn prove_known_path(
         .and_then(|v| v.as_str())
         .context("known-path candidate missing evidence.extra.path")?;
 
-    let live = check_known_paths(host, http, token, DEFAULT_PATH_FINGERPRINTS).await?;
-    let still = live.iter().any(|c| {
-        c.finding_draft.vuln_class == candidate.finding_draft.vuln_class
-            && c.finding_draft
-                .evidence
-                .extra
-                .get("path")
-                .and_then(|v| v.as_str())
-                == Some(path)
-    });
-    if !still {
+    let fp = DEFAULT_PATH_FINGERPRINTS
+        .iter()
+        .find(|fp| fp.path == path)
+        .with_context(|| format!("no DEFAULT_PATH_FINGERPRINTS entry for path {path}"))?;
+    if fp.vuln_class != candidate.finding_draft.vuln_class {
         bail!(
-            "live known-path re-check of {host}{path} no longer confirms {:?}; refusing to sign",
-            candidate.finding_draft.vuln_class
+            "candidate VulnClass::{:?} does not match fingerprint {} ({:?})",
+            candidate.finding_draft.vuln_class,
+            path,
+            fp.vuln_class
         );
     }
 
+    // Single exchange: classify THIS body, then sign the same bytes.
     let url = format!("http://{host}{path}");
     let response = http
         .get(&url)
         .send()
         .await
         .with_context(|| format!("GET {url} failed"))?;
-    let status = response.status();
+    let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = response
         .bytes()
         .await
         .with_context(|| format!("failed to read body from {url}"))?;
-    let body_text = String::from_utf8_lossy(&body);
+    let status_ok = fp.http_status.is_none_or(|expected| status == expected);
+    if !status_ok || !fp.matches_bytes(&body) {
+        bail!(
+            "live known-path exchange of {host}{path} no longer confirms {:?}; refusing to sign",
+            candidate.finding_draft.vuln_class
+        );
+    }
 
+    let body_text = String::from_utf8_lossy(&body);
     Ok(HttpReplayProof {
         request: format!("GET {url} HTTP/1.1"),
-        response: format_http_exchange(status, &headers, &truncate_body(&body_text, 4096)),
+        response: format_http_exchange(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            &headers,
+            &truncate_body(&body_text, 4096),
+        ),
     })
+}
+
+fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 async fn prove_dns_hygiene(
@@ -498,14 +523,6 @@ fn format_http_exchange(status: StatusCode, headers: &HeaderMap, body: &str) -> 
     out
 }
 
-fn header_line(headers: &HeaderMap, name: &str) -> String {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| format!("{name}: {v}"))
-        .unwrap_or_else(|| format!("{name}:"))
-}
-
 fn truncate_body(body: &str, max: usize) -> String {
     if body.len() <= max {
         body.to_string()
@@ -514,30 +531,19 @@ fn truncate_body(body: &str, max: usize) -> String {
     }
 }
 
-fn urlencoding_minimal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{Duration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity};
+    use colonia_common::proof::HttpReplayProof;
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::validator_contract::Confidence;
     use colonia_validator::{
-        DEFAULT_PATH_FINGERPRINTS, REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind,
-        check_dns_hygiene, check_known_paths, check_response_hygiene, check_tls_health,
-        check_unauthenticated_service,
+        CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL,
+        REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind, check_dns_hygiene,
+        check_known_paths, check_response_hygiene, check_tls_health, check_unauthenticated_service,
+        cors_reflected_origin_with_credentials, open_redirect_probe_url,
     };
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -844,5 +850,225 @@ mod tests {
             err.to_string().contains("DnsResolve"),
             "error should mention DnsResolve, got: {err}"
         );
+    }
+
+    fn http_replay_response_half(evidence: &[u8]) -> String {
+        let nul = evidence
+            .iter()
+            .position(|&b| b == 0)
+            .expect("http-replay evidence must contain NUL separator");
+        String::from_utf8(evidence[nul + 1..].to_vec()).expect("response half UTF-8")
+    }
+
+    fn header_line_value(http_text: &str, name: &str) -> Option<String> {
+        for line in http_text.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Signed CORS evidence alone must still satisfy
+    /// [`cors_reflected_origin_with_credentials`] — the same predicate
+    /// [`colonia_validator::check_cors`] uses — with no pipeline context.
+    #[test]
+    fn signed_cors_evidence_bytes_alone_satisfy_cors_detection() {
+        let proof = HttpReplayProof {
+            request: format!("GET http://host/cors HTTP/1.1\nOrigin: {CORS_PROBE_ORIGIN}"),
+            response: format!(
+                "HTTP/1.1 200\naccess-control-allow-origin: {CORS_PROBE_ORIGIN}\n\
+                 access-control-allow-credentials: true\n"
+            ),
+        };
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "host".into(),
+            vuln_class: VulnClass::CorsMisconfiguration,
+            severity: Severity::High,
+            discovered_at: Utc::now(),
+            evidence: Evidence {
+                raw_request: None,
+                raw_response: None,
+                extra: serde_json::json!({}),
+            },
+        };
+        let signing_key = generate_dev_keypair();
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let acao = header_line_value(&response, "access-control-allow-origin");
+        let acac = header_line_value(&response, "access-control-allow-credentials");
+        assert!(
+            cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()),
+            "signed response bytes alone must still match check_cors's detector; \
+             got acao={acao:?} acac={acac:?}"
+        );
+    }
+
+    #[test]
+    fn signed_open_redirect_evidence_bytes_alone_satisfy_redirect_detection() {
+        let proof = HttpReplayProof {
+            request: format!("GET {} HTTP/1.1", open_redirect_probe_url("host", "url")),
+            response: format!("HTTP/1.1 302\nlocation: {OPEN_REDIRECT_PROBE_URL}\n"),
+        };
+        let response = http_replay_response_half(&proof.evidence_bytes());
+        let location = header_line_value(&response, "location");
+        assert_eq!(
+            location.as_deref(),
+            Some(OPEN_REDIRECT_PROBE_URL),
+            "signed redirect response must contain the exact probe Location"
+        );
+    }
+
+    #[test]
+    fn signed_known_path_evidence_bytes_alone_satisfy_dotenv_fingerprint() {
+        let fp = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .find(|fp| fp.path == "/.env")
+            .expect("/.env fingerprint");
+        let body = "API_KEY=secret\nAPP_ENV=prod\nDATABASE_URL=postgres://x\n";
+        assert!(fp.matches_body(body), "fixture body must match fingerprint");
+        let proof = HttpReplayProof {
+            request: "GET http://host/.env HTTP/1.1".into(),
+            response: format!("HTTP/1.1 200\n\n{body}"),
+        };
+        let response = http_replay_response_half(&proof.evidence_bytes());
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            fp.matches_body(body_only),
+            "signed known-path body alone must satisfy PathFingerprint::matches_body"
+        );
+    }
+
+    #[tokio::test]
+    async fn fixture_cors_signed_bytes_satisfy_detection_without_pipeline() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8084";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidates = colonia_validator::check_cors(host, &http, &token)
+            .await
+            .expect("cors check");
+        let candidate = candidates
+            .into_iter()
+            .next()
+            .expect("bad hygiene fixture must flag CORS");
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove CORS");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let acao = header_line_value(&response, "access-control-allow-origin");
+        let acac = header_line_value(&response, "access-control-allow-credentials");
+        assert!(
+            cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()),
+            "fixture-signed CORS bytes alone must still match check_cors's detector"
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_open_redirect_signed_bytes_satisfy_detection_without_pipeline() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8084";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidates = colonia_validator::check_open_redirect(host, &http, &token)
+            .await
+            .expect("redirect check");
+        let candidate = candidates
+            .into_iter()
+            .next()
+            .expect("bad hygiene fixture must flag open redirect");
+        let param = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("parameter")
+            .and_then(|v| v.as_str())
+            .expect("open-redirect candidate stores parameter");
+        let expected_url = open_redirect_probe_url(host, param);
+        let expected_raw = format!("GET {expected_url}");
+        assert_eq!(
+            candidate.finding_draft.evidence.raw_request.as_deref(),
+            Some(expected_raw.as_str()),
+            "validator raw_request must be byte-identical to open_redirect_probe_url"
+        );
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove open redirect");
+        let request_half = {
+            let evidence = &artifact.proof_evidence;
+            let nul = evidence
+                .iter()
+                .position(|&b| b == 0)
+                .expect("NUL separator");
+            String::from_utf8(evidence[..nul].to_vec()).expect("request UTF-8")
+        };
+        assert!(
+            request_half.contains(&expected_url),
+            "signed request must embed the same URL bytes the validator classified; \
+             request={request_half:?} expected_url={expected_url}"
+        );
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        assert_eq!(
+            header_line_value(&response, "location").as_deref(),
+            Some(OPEN_REDIRECT_PROBE_URL)
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_known_path_signed_bytes_satisfy_fingerprint_without_pipeline() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8085";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidates = check_known_paths(host, &http, &token, DEFAULT_PATH_FINGERPRINTS)
+            .await
+            .expect("known-paths");
+        let candidate = candidates
+            .into_iter()
+            .find(|c| c.finding_draft.vuln_class == VulnClass::ExposedSecretFile)
+            .expect("/.env");
+        let path = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let fp = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .find(|fp| fp.path == path)
+            .unwrap();
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove known path");
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            fp.matches_body(body_only),
+            "signed evidence body alone must match the fingerprint"
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 }

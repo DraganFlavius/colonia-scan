@@ -24,10 +24,13 @@ pub const REASON_MISSING_SPF: &str = "missing_spf";
 pub const REASON_MISSING_DMARC: &str = "missing_dmarc";
 /// DMARC is published but `p=none` (monitor-only, not enforcing).
 pub const REASON_DMARC_POLICY_NONE: &str = "dmarc_policy_none";
+/// SPF is published but ends in `+all` / unqualified `all` (pass any sender).
+/// Softfail (`~all`) is intentionally **not** flagged.
+pub const REASON_SPF_PASS_ALL: &str = "spf_pass_all";
 
 /// `assert_in_scope` first, then TXT lookups for SPF on `domain` and DMARC
-/// on `_dmarc.{domain}`. Flags missing SPF, missing DMARC, and a present
-/// DMARC record whose organizational policy is `p=none`.
+/// on `_dmarc.{domain}`. Flags missing SPF, SPF `+all` / unqualified `all`
+/// (not `~all`), missing DMARC, and DMARC `p=none`.
 pub async fn check_dns_hygiene(
     domain: &str,
     resolver: &dyn DnsResolve,
@@ -39,19 +42,37 @@ pub async fn check_dns_hygiene(
     let mut out = Vec::new();
 
     let spf_txts = resolver.resolve_txt(&domain).await?;
-    if find_spf_record(&spf_txts).is_none() {
-        out.push(dns_candidate(
-            &domain,
-            Severity::Medium,
-            REASON_MISSING_SPF,
-            serde_json::json!({
-                "check": "spf",
-                "reason": REASON_MISSING_SPF,
-                "queried_name": domain,
-                "txt_records": spf_txts,
-            }),
-            None,
-        ));
+    match find_spf_record(&spf_txts) {
+        None => {
+            out.push(dns_candidate(
+                &domain,
+                Severity::Medium,
+                REASON_MISSING_SPF,
+                serde_json::json!({
+                    "check": "spf",
+                    "reason": REASON_MISSING_SPF,
+                    "queried_name": domain,
+                    "txt_records": spf_txts,
+                }),
+                None,
+            ));
+        }
+        Some(record) if spf_has_pass_all(record) => {
+            out.push(dns_candidate(
+                &domain,
+                Severity::Medium,
+                REASON_SPF_PASS_ALL,
+                serde_json::json!({
+                    "check": "spf",
+                    "reason": REASON_SPF_PASS_ALL,
+                    "queried_name": domain,
+                    "spf_record": record,
+                    "all_qualifier": "pass",
+                }),
+                Some(record),
+            ));
+        }
+        Some(_) => {}
     }
 
     let dmarc_name = format!("_dmarc.{domain}");
@@ -116,6 +137,19 @@ fn is_spf_record(txt: &str) -> bool {
         return false;
     }
     txt.len() == 6 || txt.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+}
+
+/// True when the SPF record's `all` mechanism is Pass (`+all` or unqualified
+/// `all`, which RFC 7208 defaults to `+`). Softfail (`~all`), fail (`-all`),
+/// and neutral (`?all`) are **not** treated as findings.
+fn spf_has_pass_all(record: &str) -> bool {
+    for mechanism in record.split_whitespace().skip(1) {
+        let m = mechanism.trim();
+        if m.eq_ignore_ascii_case("+all") || m.eq_ignore_ascii_case("all") {
+            return true;
+        }
+    }
+    false
 }
 
 /// DMARC version token is eight characters (`v=DMARC1`), then typically `;`.
@@ -258,6 +292,71 @@ mod tests {
                 })
                 .map(|c| c.finding_draft.vuln_class),
             Some(VulnClass::WeakDnsHygiene)
+        );
+    }
+
+    #[tokio::test]
+    async fn spf_plus_all_is_flagged_as_pass_all() {
+        let domain = "pass-all.example.com";
+        let resolver = FakeDnsResolve::new()
+            .with_txt(domain, vec!["v=spf1 include:_spf.google.com +all".into()])
+            .with_txt(
+                format!("_dmarc.{domain}"),
+                vec!["v=DMARC1; p=reject;".into()],
+            );
+        let token = token_for(vec![domain]);
+
+        let candidates = check_dns_hygiene(domain, &resolver, &token)
+            .await
+            .expect("hygiene check must succeed");
+        let reasons = reasons_of(&candidates);
+        assert!(
+            reasons.iter().any(|r| r == REASON_SPF_PASS_ALL),
+            "expected spf_pass_all for +all, got {reasons:?}"
+        );
+        assert!(!reasons.iter().any(|r| r == REASON_MISSING_SPF));
+    }
+
+    #[tokio::test]
+    async fn spf_unqualified_all_defaults_to_pass_and_is_flagged() {
+        let domain = "bare-all.example.com";
+        let resolver = FakeDnsResolve::new()
+            .with_txt(domain, vec!["v=spf1 mx all".into()])
+            .with_txt(
+                format!("_dmarc.{domain}"),
+                vec!["v=DMARC1; p=reject;".into()],
+            );
+        let token = token_for(vec![domain]);
+
+        let reasons = reasons_of(
+            &check_dns_hygiene(domain, &resolver, &token)
+                .await
+                .expect("hygiene check must succeed"),
+        );
+        assert!(
+            reasons.iter().any(|r| r == REASON_SPF_PASS_ALL),
+            "unqualified all must count as +all, got {reasons:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spf_softfail_tilde_all_is_not_flagged() {
+        let domain = "softfail.example.com";
+        let resolver = FakeDnsResolve::new()
+            .with_txt(domain, vec!["v=spf1 include:_spf.google.com ~all".into()])
+            .with_txt(
+                format!("_dmarc.{domain}"),
+                vec!["v=DMARC1; p=reject;".into()],
+            );
+        let token = token_for(vec![domain]);
+
+        let candidates = check_dns_hygiene(domain, &resolver, &token)
+            .await
+            .expect("hygiene check must succeed");
+        assert!(
+            candidates.is_empty(),
+            "~all softfail must not be a finding, got {:?}",
+            reasons_of(&candidates)
         );
     }
 

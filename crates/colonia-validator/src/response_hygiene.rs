@@ -170,6 +170,25 @@ pub fn check_cookie_flags(response: &Response) -> Vec<Candidate> {
     out
 }
 
+/// True when the pair is the dangerous CORS finding: ACAO reflects
+/// [`CORS_PROBE_ORIGIN`] (case-insensitive) **and** ACAC is `true`.
+///
+/// A lone `Access-Control-Allow-Origin: *` without credentials is **not**
+/// a match. This is the sole detection predicate used by [`check_cors`];
+/// provers/tests that claim "signed bytes alone still detect" must call
+/// this function — not a parallel string-contains approximation.
+pub fn cors_reflected_origin_with_credentials(acao: Option<&str>, acac: Option<&str>) -> bool {
+    let reflects_probe = acao.is_some_and(|v| v.eq_ignore_ascii_case(CORS_PROBE_ORIGIN));
+    let credentials_true = acac.is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+    // Wildcard without credentials: deliberately not flagged (see check_cors).
+    if acao == Some("*") && !credentials_true {
+        return false;
+    }
+
+    reflects_probe && credentials_true
+}
+
 /// Sends a GET with [`CORS_PROBE_ORIGIN`] and flags **only** the dangerous
 /// combination: `Access-Control-Allow-Origin` reflecting that exact Origin
 /// **and** `Access-Control-Allow-Credentials: true`.
@@ -198,19 +217,7 @@ pub async fn check_cors(
     let acao = header_value(headers, "access-control-allow-origin");
     let acac = header_value(headers, "access-control-allow-credentials");
 
-    let reflects_probe = acao
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case(CORS_PROBE_ORIGIN));
-    let credentials_true = acac
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-
-    // Wildcard without credentials: deliberately not flagged (see doc comment).
-    if acao.as_deref() == Some("*") && !credentials_true {
-        return Ok(Vec::new());
-    }
-
-    if !(reflects_probe && credentials_true) {
+    if !cors_reflected_origin_with_credentials(acao.as_deref(), acac.as_deref()) {
         return Ok(Vec::new());
     }
 
@@ -265,10 +272,7 @@ pub async fn check_open_redirect(
 
     let mut out = Vec::new();
     for param in OPEN_REDIRECT_PARAM_NAMES {
-        let url = format!(
-            "http://{host}/redirect?{param}={}",
-            urlencoding_minimal(OPEN_REDIRECT_PROBE_URL)
-        );
+        let url = open_redirect_probe_url(host, param);
         let response = no_follow
             .get(&url)
             .send()
@@ -472,6 +476,16 @@ fn is_session_like(name: &str) -> bool {
     SESSION_LIKE_NAME_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
+}
+
+/// Exact GET URL used by [`check_open_redirect`] for one parameter name.
+/// The prover must call this (not a parallel formatter) so the signed
+/// exchange's request URI is byte-identical to the classifier's probe URI.
+pub fn open_redirect_probe_url(host: &str, param: &str) -> String {
+    format!(
+        "http://{host}/redirect?{param}={}",
+        urlencoding_minimal(OPEN_REDIRECT_PROBE_URL)
+    )
 }
 
 /// Minimal query encoding so `:` `/` stay readable in logs while still
