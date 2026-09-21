@@ -145,7 +145,10 @@ async fn run_command(args: RunArgs) -> ExitCode {
         }
     };
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
     let recon = match colonia_recon::Recon::with_system_resolver(http.clone()) {
         Ok(recon) => recon,
         Err(err) => {

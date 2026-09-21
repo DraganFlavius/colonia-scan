@@ -22,10 +22,11 @@
 //! on the public Internet. `colonia.test` (the Milestone 1 fixture's own
 //! domain, see `fixtures/README.md`) is not, and never will be, a real
 //! domain with real CT log entries -- and the fixture itself, being local
-//! `docker compose` on non-standard ports 8081/8082 rather than a real
-//! server on port 80, cannot be reached by a bare DNS hostname anyway
-//! (nothing listens on port 80 on the host at all -- see
-//! `fixtures/docker-compose.yml`'s `ports:` mappings). `--seed-host` lets
+//! `docker compose` on non-standard ports (8081–8085 HTTP, 8543 TLS, 6380
+//! Redis, 27018 Mongo) rather than a real server on port 80/443, cannot be
+//! reached by a bare DNS hostname anyway (nothing listens on those
+//! defaults on the host -- see `fixtures/docker-compose.yml`'s `ports:`
+//! mappings). `--seed-host` lets
 //! an operator hand the pipeline a known host (or `host:port`) directly,
 //! skipping CT-log discovery for it -- useful for both a local fixture
 //! *and* a real operator who already has an inventory of hosts under a
@@ -41,10 +42,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
-use colonia_common::finding::VulnClass;
 use colonia_common::scope::{ScopeError, ScopeToken, generate_dev_keypair};
-use colonia_common::validator_contract::TakeoverFingerprint;
+use colonia_common::validator_contract::{Candidate, TakeoverFingerprint};
 use colonia_recon::{CrtShOptions, Recon};
+use colonia_validator::ServiceKind;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -122,26 +123,6 @@ fn scope_token_id(token: &ScopeToken) -> String {
     hex::encode(Sha256::digest(token.signature))
 }
 
-fn vuln_class_name(vuln_class: VulnClass) -> &'static str {
-    match vuln_class {
-        VulnClass::ExposedGit => "ExposedGit",
-        VulnClass::SubdomainTakeover => "SubdomainTakeover",
-        VulnClass::MissingSecurityHeaders => "MissingSecurityHeaders",
-        VulnClass::InsecureCookie => "InsecureCookie",
-        VulnClass::CorsMisconfiguration => "CorsMisconfiguration",
-        VulnClass::ClickjackingExposure => "ClickjackingExposure",
-        VulnClass::OpenRedirect => "OpenRedirect",
-        VulnClass::ExposedSecretFile => "ExposedSecretFile",
-        VulnClass::ExposedBackupFile => "ExposedBackupFile",
-        VulnClass::ExposedAdminPanel => "ExposedAdminPanel",
-        VulnClass::ExposedApiDocumentation => "ExposedApiDocumentation",
-        VulnClass::DirectoryListingEnabled => "DirectoryListingEnabled",
-        VulnClass::WeakDnsHygiene => "WeakDnsHygiene",
-        VulnClass::WeakTlsConfiguration => "WeakTlsConfiguration",
-        VulnClass::UnauthenticatedNetworkService => "UnauthenticatedNetworkService",
-    }
-}
-
 // ---------------------------------------------------------------------
 // The pipeline itself
 // ---------------------------------------------------------------------
@@ -159,12 +140,17 @@ pub struct ArtifactSummary {
 /// The `run-summary.json` written to `--out` at the end of every
 /// [`run_pipeline`] call: what was scanned, when, under which scope token,
 /// and what was found.
+///
+/// `findings_by_class` stays a flat per-`VulnClass` count (Prompt 2.1:
+/// the enum is the taxonomy). `findings_by_category` rolls those into
+/// mechanism families so a 15-class run is still skimmable.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
     pub target: String,
     pub timestamp: DateTime<Utc>,
     pub scope_token_id: String,
     pub findings_by_class: BTreeMap<String, usize>,
+    pub findings_by_category: BTreeMap<String, usize>,
     pub total_findings: usize,
     pub artifacts: Vec<ArtifactSummary>,
 }
@@ -232,23 +218,24 @@ pub async fn run_pipeline(
     );
     let mut confirmed_candidates = Vec::new();
     for recon_result in &recon_results {
-        if let Some(candidate) =
-            colonia_validator::check_takeover(token, recon_result, fingerprints, http).await
-        {
-            confirmed_candidates.push(candidate);
-        }
-        match colonia_validator::check_exposed_git(&recon_result.host, http, token).await {
-            Ok(Some(candidate)) => confirmed_candidates.push(candidate),
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(
-                    host = %recon_result.host,
-                    error = %err,
-                    "check_exposed_git failed for this host; skipping it"
-                );
-            }
-        }
+        collect_host_candidates(
+            recon_result,
+            token,
+            http,
+            fingerprints,
+            &mut confirmed_candidates,
+        )
+        .await;
     }
+    // DNS hygiene is apex-scoped (SPF/DMARC live on the authorized domain
+    // and `_dmarc.{domain}`), not per HTTP seed host. Uses recon's own
+    // resolver so proof later sees the same TXT answers.
+    append_check(
+        "check_dns_hygiene",
+        domain,
+        colonia_validator::check_dns_hygiene(domain, recon.dns_resolver(), token).await,
+        &mut confirmed_candidates,
+    );
     tracing::info!(
         candidates_out = confirmed_candidates.len(),
         "stage 2/3 (validate): complete"
@@ -261,8 +248,15 @@ pub async fn run_pipeline(
     );
     let mut written = Vec::new();
     for candidate in &confirmed_candidates {
-        match colonia_prover::prove_sign_and_write(token, candidate, http, signing_key, output_dir)
-            .await
+        match colonia_prover::prove_sign_and_write(
+            token,
+            candidate,
+            http,
+            signing_key,
+            output_dir,
+            Some(recon.dns_resolver()),
+        )
+        .await
         {
             Ok((artifact, json_path, sig_path)) => written.push((artifact, json_path, sig_path)),
             Err(err) => {
@@ -278,10 +272,15 @@ pub async fn run_pipeline(
 
     // ---- Write run-summary.json -------------------------------------
     let mut findings_by_class: BTreeMap<String, usize> = BTreeMap::new();
+    let mut findings_by_category: BTreeMap<String, usize> = BTreeMap::new();
     let mut artifacts = Vec::with_capacity(written.len());
     for (artifact, json_path, sig_path) in &written {
-        let class_name = vuln_class_name(artifact.finding.vuln_class);
+        let class_name = artifact.finding.vuln_class.name();
+        let category = artifact.finding.vuln_class.mechanism_family();
         *findings_by_class.entry(class_name.to_string()).or_insert(0) += 1;
+        *findings_by_category
+            .entry(category.to_string())
+            .or_insert(0) += 1;
         artifacts.push(ArtifactSummary {
             finding_id: artifact.finding.id,
             vuln_class: class_name,
@@ -296,6 +295,7 @@ pub async fn run_pipeline(
         timestamp: Utc::now(),
         scope_token_id: scope_token_id(token),
         findings_by_class,
+        findings_by_category,
         total_findings: artifacts.len(),
         artifacts,
     };
@@ -316,6 +316,191 @@ pub async fn run_pipeline(
     )?;
 
     Ok(summary)
+}
+
+// ---------------------------------------------------------------------
+// Per-host validator dispatch
+// ---------------------------------------------------------------------
+
+/// Run every mechanism that applies to `recon_result.host`. HTTP-shaped
+/// checks are skipped on TLS/data-store ports so a GET against Redis or
+/// HTTPS-only nginx cannot hang the pipeline; TLS is skipped on plain
+/// HTTP ports so a 15s handshake timeout is not paid per HTTP seed.
+async fn collect_host_candidates(
+    recon_result: &colonia_common::recon_contract::ReconResult,
+    token: &ScopeToken,
+    http: &reqwest::Client,
+    fingerprints: &[TakeoverFingerprint],
+    out: &mut Vec<Candidate>,
+) {
+    let host = recon_result.host.as_str();
+    let surface = scan_surface(host);
+
+    if surface.http {
+        if let Some(candidate) =
+            colonia_validator::check_takeover(token, recon_result, fingerprints, http).await
+        {
+            out.push(candidate);
+        }
+        append_optional(
+            "check_exposed_git",
+            host,
+            colonia_validator::check_exposed_git(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_response_hygiene",
+            host,
+            colonia_validator::check_response_hygiene(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_cors",
+            host,
+            colonia_validator::check_cors(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_open_redirect",
+            host,
+            colonia_validator::check_open_redirect(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_known_paths",
+            host,
+            colonia_validator::check_known_paths(
+                host,
+                http,
+                token,
+                colonia_validator::DEFAULT_PATH_FINGERPRINTS,
+            )
+            .await,
+            out,
+        );
+    }
+
+    if surface.tls {
+        append_check(
+            "check_tls_health",
+            host,
+            colonia_validator::check_tls_health(host, token).await,
+            out,
+        );
+    }
+
+    for (bare_host, port, kind) in surface.unauth {
+        append_optional(
+            "check_unauthenticated_service",
+            host,
+            colonia_validator::check_unauthenticated_service(&bare_host, port, kind, token).await,
+            out,
+        );
+    }
+}
+
+fn append_check(
+    check: &str,
+    host: &str,
+    result: anyhow::Result<Vec<Candidate>>,
+    out: &mut Vec<Candidate>,
+) {
+    match result {
+        Ok(candidates) => out.extend(candidates),
+        Err(err) => {
+            tracing::warn!(check, host, error = %err, "validator check failed for this host; skipping it");
+        }
+    }
+}
+
+fn append_optional(
+    check: &str,
+    host: &str,
+    result: anyhow::Result<Option<Candidate>>,
+    out: &mut Vec<Candidate>,
+) {
+    match result {
+        Ok(Some(candidate)) => out.push(candidate),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(check, host, error = %err, "validator check failed for this host; skipping it");
+        }
+    }
+}
+
+struct ScanSurface {
+    http: bool,
+    tls: bool,
+    unauth: Vec<(String, u16, ServiceKind)>,
+}
+
+/// Decide which mechanisms to point at `host` (`host` or `host:port`).
+///
+/// A production hostname with no port is probed as HTTP (implicit :80),
+/// TLS (implicit :443), and the three default unauth data-store ports.
+/// An explicit port selects a single surface so fixture seeds like
+/// `localhost:8084` / `localhost:8543` / `localhost:6380` do not cross-talk.
+fn scan_surface(host: &str) -> ScanSurface {
+    match explicit_port(host) {
+        None => ScanSurface {
+            http: true,
+            tls: true,
+            unauth: vec![
+                (host.to_string(), 6379, ServiceKind::Redis),
+                (host.to_string(), 27017, ServiceKind::MongoDb),
+                (host.to_string(), 9200, ServiceKind::Elasticsearch),
+            ],
+        },
+        Some(80) | Some(8080..=8099) => ScanSurface {
+            http: true,
+            tls: false,
+            unauth: Vec::new(),
+        },
+        Some(443) | Some(8443..=8599) => ScanSurface {
+            http: false,
+            tls: true,
+            unauth: Vec::new(),
+        },
+        Some(port @ (6379 | 6380)) => ScanSurface {
+            http: false,
+            tls: false,
+            unauth: vec![(bare_host(host).to_string(), port, ServiceKind::Redis)],
+        },
+        Some(port @ (27017 | 27018)) => ScanSurface {
+            http: false,
+            tls: false,
+            unauth: vec![(bare_host(host).to_string(), port, ServiceKind::MongoDb)],
+        },
+        Some(port @ (9200 | 9201)) => ScanSurface {
+            http: false,
+            tls: false,
+            unauth: vec![(
+                bare_host(host).to_string(),
+                port,
+                ServiceKind::Elasticsearch,
+            )],
+        },
+        Some(_) => ScanSurface {
+            http: true,
+            tls: false,
+            unauth: Vec::new(),
+        },
+    }
+}
+
+fn explicit_port(host: &str) -> Option<u16> {
+    let (name, port) = host.rsplit_once(':')?;
+    if name.is_empty() || name.contains(']') {
+        return None;
+    }
+    port.parse().ok()
+}
+
+fn bare_host(host: &str) -> &str {
+    match explicit_port(host) {
+        Some(_) => host.rsplit_once(':').map(|(n, _)| n).unwrap_or(host),
+        None => host,
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -558,5 +743,25 @@ mod tests {
 
         assert_eq!(scope_token_id(&token_a), scope_token_id(&token_a));
         assert_ne!(scope_token_id(&token_a), scope_token_id(&token_b));
+    }
+
+    #[test]
+    fn scan_surface_splits_http_tls_and_datastore_ports() {
+        let http = scan_surface("localhost:8084");
+        assert!(http.http && !http.tls && http.unauth.is_empty());
+
+        let tls = scan_surface("localhost:8543");
+        assert!(!tls.http && tls.tls && tls.unauth.is_empty());
+
+        let redis = scan_surface("localhost:6380");
+        assert!(!redis.http && !redis.tls);
+        assert_eq!(redis.unauth.len(), 1);
+        assert_eq!(redis.unauth[0].0, "localhost");
+        assert_eq!(redis.unauth[0].1, 6380);
+        assert_eq!(redis.unauth[0].2, ServiceKind::Redis);
+
+        let production = scan_surface("app.example.com");
+        assert!(production.http && production.tls);
+        assert_eq!(production.unauth.len(), 3);
     }
 }
