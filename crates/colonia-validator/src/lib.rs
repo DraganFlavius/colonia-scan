@@ -43,6 +43,7 @@
 //! because an upstream caller (in the real pipeline) probably already did.
 
 mod dns_hygiene;
+mod dotenv_secret;
 mod fingerprints;
 mod injection_params;
 mod known_paths;

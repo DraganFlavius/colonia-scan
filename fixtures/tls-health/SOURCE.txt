@@ -1,15 +1,17 @@
 # Provenance for selfsigned.crt / selfsigned.key
 #
-# Generated 2026-09-20 for the colonia tls-health live fixture:
+# Regenerated 2026-09-22 for the colonia tls-health live fixture:
 #   openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
-#     -keyout selfsigned.key -out selfsigned.crt -days 1 \
+#     -keyout selfsigned.key -out selfsigned.crt -days 3650 \
 #     -subj "/CN=localhost" \
 #     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 #
 # Intentional properties:
-#   - issuer == subject (self-signed) → platform verifier rejects
-#   - notAfter ≈ now+1 day → within the 30-day expiry warning window
+#   - issuer == subject (self-signed) -> platform verifier rejects
+#   - long-lived notAfter (~10 years) -> live fixture is NOT a wall-clock
+#     expiry test; expires-soon / expired are unit-tested on constructed
+#     TlsHandshakeObservation values instead
 #   - SAN matches localhost so the failure mode is trust, not hostname
 #
 # Regenerating: run the same openssl command (or alpine/openssl in Docker)
-# and replace both PEM files. Do not commit a long-lived "trusted" cert here.
+# and replace both PEM files. Do not commit a "trusted"/CA-signed cert here.

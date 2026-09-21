@@ -24,10 +24,13 @@
 //!
 //! # Fixtures / tests
 //! Live path: `fixtures/tls-health` nginx on **localhost:8543** (self-signed,
-//! 1-day leaf). TLS 1.0/1.1 stay synthetic via [`evaluate_tls_health`] —
-//! rustls will not negotiate them. Healthy valid-chain zero-findings are
-//! covered by constructed observations (no platform-trusted HTTPS fixture
-//! exists in the compose stack).
+//! long-lived leaf — proves handshake + self-signed detection only).
+//! Expiry-window / expired-leaf distinctions are covered by unit tests
+//! against constructed [`TlsHandshakeObservation`] values (wall-clock must
+//! not gate the live fixture). TLS 1.0/1.1 stay synthetic via
+//! [`evaluate_tls_health`] — rustls will not negotiate them. Healthy
+//! valid-chain zero-findings are likewise constructed (no platform-trusted
+//! HTTPS fixture exists in the compose stack).
 
 use std::error::Error;
 use std::time::Duration;
@@ -600,6 +603,9 @@ mod tests {
 
     #[test]
     fn cert_expiring_within_30_days_is_flagged() {
+        // Prompt 2.5 / Val B: expiry-window detection is unit-tested against
+        // a constructed observation — never against the live self-signed
+        // fixture (that leaf is long-lived so wall-clock drift cannot flake).
         let now = Utc::now();
         let observation = obs(
             ObservedTlsVersion::Tls13,
@@ -609,6 +615,23 @@ mod tests {
         );
         let reasons = reasons_of(&evaluate_tls_health("soon.example.com", &observation, now));
         assert_eq!(reasons, vec![REASON_CERT_EXPIRES_SOON.to_string()]);
+    }
+
+    #[test]
+    fn cert_not_yet_in_warn_window_is_not_flagged_expires_soon() {
+        let now = Utc::now();
+        // Far beyond EXPIRY_WARN_WITHIN_DAYS — mirrors the long-lived live fixture.
+        let observation = obs(
+            ObservedTlsVersion::Tls13,
+            now + Duration::days(3650),
+            true,
+            false,
+        );
+        let reasons = reasons_of(&evaluate_tls_health("far.example.com", &observation, now));
+        assert!(
+            reasons.is_empty(),
+            "leaf outside the 30-day warn window must not flag expires-soon, got {reasons:?}"
+        );
     }
 
     #[test]
@@ -661,10 +684,16 @@ mod tests {
             reasons.iter().any(|r| r == REASON_CERT_SELF_SIGNED),
             "live fixture must flag cert_self_signed after real tls_info/DER parse, got {reasons:?}"
         );
-        // 1-day leaf → also inside the 30-day warning window.
+        // Long-lived leaf: live fixture must NOT carry time-sensitive expiry
+        // reasons. Expires-soon / expired are unit-tested on constructed
+        // observations (see cert_expiring_within_30_days_is_flagged).
         assert!(
-            reasons.iter().any(|r| r == REASON_CERT_EXPIRES_SOON),
-            "1-day fixture leaf must also flag cert_expires_within_30_days, got {reasons:?}"
+            !reasons.iter().any(|r| r == REASON_CERT_EXPIRES_SOON),
+            "live self-signed fixture must not depend on expires-soon (wall-clock), got {reasons:?}"
+        );
+        assert!(
+            !reasons.iter().any(|r| r == REASON_CERT_EXPIRED),
+            "live self-signed fixture must not be expired, got {reasons:?}"
         );
         assert!(!reasons.iter().any(|r| r == REASON_TLS_DEPRECATED_PROTOCOL));
         assert!(
@@ -700,6 +729,12 @@ mod tests {
                 .get("negotiated_version")
                 .and_then(|v| v.as_str())
                 .is_some()
+        );
+        // issuer == subject on the live leaf (self-signed classification).
+        assert_eq!(
+            extra.get("issuer").and_then(|v| v.as_str()),
+            extra.get("subject").and_then(|v| v.as_str()),
+            "live fixture leaf must be self-signed (issuer==subject), got {extra}"
         );
     }
 }
