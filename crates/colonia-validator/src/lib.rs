@@ -10,8 +10,9 @@
 //! `colonia_common::recon_contract::DnsResolve`), [`tls_health`]
 //! (certificate expiry / trust + deprecated TLS versions via reqwest's
 //! rustls `TlsInfo`), [`unauth_services`] (read-only Redis/Mongo/ES
-//! probes — never write commands), and Milestone 3 [`check_reflected_xss`]
-//! (inert marker reflection with exact unescaped-angle-bracket confirmation).
+//! probes — never write commands), Milestone 3 [`check_reflected_xss`]
+//! (inert marker reflection with exact unescaped-angle-bracket confirmation),
+//! and [`check_ssti`] (safe-arithmetic-only template evaluation confirmation).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -62,6 +63,9 @@ pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
     check_open_redirect, check_response_hygiene, check_security_headers,
     cors_reflected_origin_with_credentials, open_redirect_probe_url,
+};
+pub use ssti::{
+    check_ssti, evaluated_at_injection_point, unevaluated_marker_echoed, wrap_arithmetic_marker,
 };
 pub use tls_health::{
     EXPIRY_WARN_WITHIN_DAYS, ObservedTlsVersion, REASON_CERT_CHAIN_INVALID, REASON_CERT_EXPIRED,
