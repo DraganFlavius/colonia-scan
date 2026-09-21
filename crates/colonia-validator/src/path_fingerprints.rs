@@ -171,6 +171,9 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     },
 ];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!DEFAULT_PATH_FINGERPRINTS.is_empty());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,12 +196,10 @@ mod tests {
 
     /// Belt-and-suspenders: every seeded entry carries an explicit class.
     /// Structurally required by the type; this locks the table data itself.
+    /// Non-emptiness is enforced at compile time (`const _: () = assert!(...)`
+    /// above), not re-checked at runtime.
     #[test]
     fn every_default_fingerprint_has_an_explicit_vuln_class() {
-        assert!(
-            !DEFAULT_PATH_FINGERPRINTS.is_empty(),
-            "DEFAULT_PATH_FINGERPRINTS must not be empty"
-        );
         for fp in DEFAULT_PATH_FINGERPRINTS {
             match fp.vuln_class {
                 VulnClass::ExposedSecretFile
