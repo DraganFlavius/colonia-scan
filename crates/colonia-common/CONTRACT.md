@@ -484,8 +484,9 @@ way later.
   `resolve_txt` included). The real `TriageEngine` for production scans
   lives behind `openai-triage`. Prover dispatch (`prove_and_sign`) gates
   `Confidence::NeedsProof` through a configured `TriageEngine` before any
-  class-specific proof path; `Confirmed` skips triage. CLI may pass `None`
-  until a live engine is configured — NeedsProof then fails closed.
+  class-specific proof path; `Confirmed` skips triage. `colonia run`
+  constructs `OpenAiTriageEngine` when `OPENAI_API_KEY` is set and passes it
+  through; without the key it passes `None` and NeedsProof fails closed.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2

@@ -234,6 +234,63 @@ impl FakeTriageEngine {
     }
 }
 
+/// Deterministic [`TriageEngine`] whose confirm/reject decisions match the
+/// **in-wave seeded eval labels** for the Val B fixture cases
+/// (`eval/triage_examples.json`: `xss-tn-json-api`, `secret-tn-placeholder`,
+/// `secret-borderline-stripe-test-key`). Used by the CLI e2e so the full
+/// pipeline can assert signed-artifact vs clean-refusal end states without
+/// spending OpenAI tokens (live precision/recall stays in `triage_eval_live`).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SeedAlignedTriageEngine;
+
+#[cfg(feature = "test-support")]
+impl SeedAlignedTriageEngine {
+    /// `true` = confirm (proceed to live prove); `false` = reject.
+    pub fn expected_confirmed(ctx: &TriageContext) -> bool {
+        match ctx.vuln_class {
+            VulnClass::ReflectedXss => {
+                // Val B's NeedsProof XSS path is the non-HTML / JSON case
+                // (xss-tn-json-api → expected false). HTML reflections are
+                // Confirmed at the validator and never reach triage.
+                false
+            }
+            VulnClass::ExposedSecretFile => {
+                // Prefer the validator's ambiguity label when present.
+                match ctx
+                    .technical_signal
+                    .get("ambiguity")
+                    .and_then(|v| v.as_str())
+                {
+                    Some("placeholder_value") => false, // secret-tn-placeholder
+                    Some("test_mode_provider_prefix") => true, // secret-borderline-stripe-test-key
+                    _ => ctx.untrusted_snippet.contains("sk_test_"),
+                }
+            }
+            // Unexpected NeedsProof class in today's Val B wave: fail closed.
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl TriageEngine for SeedAlignedTriageEngine {
+    async fn triage(&self, ctx: &TriageContext) -> Result<TriageVerdict, TriageError> {
+        let confirmed = Self::expected_confirmed(ctx);
+        Ok(TriageVerdict {
+            confirmed,
+            reasoning: if confirmed {
+                "seed-aligned fake: matches labeled-set expected=true for this context shape".into()
+            } else {
+                "seed-aligned fake: matches labeled-set expected=false for this context shape"
+                    .into()
+            },
+            model: "seed-aligned-fake".into(),
+        })
+    }
+}
+
 #[cfg(feature = "test-support")]
 #[async_trait]
 impl TriageEngine for FakeTriageEngine {
@@ -246,6 +303,47 @@ impl TriageEngine for FakeTriageEngine {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn seed_aligned_engine_matches_val_b_fixture_labels() {
+        let json_xss = TriageContext {
+            vuln_class: VulnClass::ReflectedXss,
+            untrusted_snippet: r#"{"query":"<colonia-xss-probe-a1b2>","results":[]}"#.into(),
+            technical_signal: json!({
+                "marker_reflected_raw": true,
+                "content_type": "application/json",
+                "status": 200
+            }),
+            hint: Some("JSON context".into()),
+        };
+        assert!(
+            !SeedAlignedTriageEngine::expected_confirmed(&json_xss),
+            "xss-tn-json-api must reject"
+        );
+
+        let placeholder = TriageContext {
+            vuln_class: VulnClass::ExposedSecretFile,
+            untrusted_snippet: "API_KEY=your-key-here".into(),
+            technical_signal: json!({ "ambiguity": "placeholder_value" }),
+            hint: None,
+        };
+        assert!(
+            !SeedAlignedTriageEngine::expected_confirmed(&placeholder),
+            "secret-tn-placeholder must reject"
+        );
+
+        let sk_test = TriageContext {
+            vuln_class: VulnClass::ExposedSecretFile,
+            untrusted_snippet: "API_KEY=sk_test_51COLONIAFIXTURE".into(),
+            technical_signal: json!({ "ambiguity": "test_mode_provider_prefix" }),
+            hint: None,
+        };
+        assert!(
+            SeedAlignedTriageEngine::expected_confirmed(&sk_test),
+            "secret-borderline-stripe-test-key must confirm"
+        );
+    }
 
     #[test]
     fn user_prompt_delimits_untrusted_snippet() {

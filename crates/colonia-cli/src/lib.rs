@@ -22,7 +22,7 @@
 //! on the public Internet. `colonia.test` (the Milestone 1 fixture's own
 //! domain, see `fixtures/README.md`) is not, and never will be, a real
 //! domain with real CT log entries -- and the fixture itself, being local
-//! `docker compose` on non-standard ports (8081–8091 HTTP, 8543 TLS, 6380
+//! `docker compose` on non-standard ports (8081–8093 HTTP, 8543 TLS, 6380
 //! Redis, 27018 Mongo) rather than a real server on port 80/443, cannot be
 //! reached by a bare DNS hostname anyway (nothing listens on those
 //! defaults on the host -- see `fixtures/docker-compose.yml`'s `ports:`
@@ -37,12 +37,21 @@
 //! for the concrete case both flags exist to make possible: it could not
 //! exercise the real pipeline against the real fixture at all without
 //! them.
+//!
+//! # Val B triage
+//! [`run_pipeline`] accepts an optional [`colonia_common::triage_contract::TriageEngine`].
+//! `colonia run` constructs [`colonia_common::openai_triage::OpenAiTriageEngine`]
+//! when `OPENAI_API_KEY` is set and passes it through; otherwise it passes
+//! `None` and NeedsProof candidates fail closed at the prover gate (same as
+//! any other caller that omits an engine). Confirmed candidates never call
+//! triage.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use colonia_common::scope::{ScopeError, ScopeToken, generate_dev_keypair};
+use colonia_common::triage_contract::TriageEngine;
 use colonia_common::validator_contract::{Candidate, TakeoverFingerprint};
 use colonia_recon::{CrtShOptions, Recon};
 use colonia_validator::{ServiceKind, VersionLookupCache};
@@ -170,7 +179,12 @@ pub struct RunSummary {
 /// `colonia-recon`'s, `colonia-validator`'s, or `colonia-prover`'s own
 /// public functions -- each of which independently enforces
 /// `assert_in_scope` before doing any I/O. This function calls no network
-/// API of its own.
+/// API of its own (except whatever the optional `triage` engine does when
+/// proving `NeedsProof` candidates).
+///
+/// `triage` is forwarded to [`colonia_prover::prove_sign_and_write`]. Pass
+/// `Some` for a live (or test) [`TriageEngine`]; pass `None` to fail closed
+/// on every `NeedsProof` candidate.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pipeline(
     token: &ScopeToken,
@@ -183,6 +197,7 @@ pub async fn run_pipeline(
     crtsh_options: &CrtShOptions,
     seed_hosts: &[String],
     skip_crtsh: bool,
+    triage: Option<&dyn TriageEngine>,
 ) -> anyhow::Result<RunSummary> {
     // ---- Stage 1: recon --------------------------------------------
     let mut candidates: Vec<String> = if skip_crtsh {
@@ -260,7 +275,7 @@ pub async fn run_pipeline(
             signing_key,
             output_dir,
             Some(recon.dns_resolver()),
-            None, // TriageEngine: NeedsProof fails closed until a live engine is configured
+            triage,
         )
         .await
         {

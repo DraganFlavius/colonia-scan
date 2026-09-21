@@ -6,6 +6,9 @@
 //! 2. Requires `COLONIA_TRIAGE_EVAL=1` at runtime — the fixture CI job runs
 //!    `--include-ignored` but does **not** set this variable, so this test
 //!    returns early without calling OpenAI (no accidental API spend).
+//! 3. The dedicated `triage-eval` CI job sets `COLONIA_TRIAGE_EVAL=1` and
+//!    `OPENAI_API_KEY` from a repo secret, but only when triage-related
+//!    paths change (see `.github/workflows/ci.yml`).
 //!
 //! Run explicitly (costs real tokens):
 //! ```text
