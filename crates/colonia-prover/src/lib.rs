@@ -8,11 +8,15 @@
 //! - [`takeover_proof::prove_takeover`] for `SubdomainTakeover`: a
 //!   **read-only** live re-confirmation of the CNAME chain plus a matching
 //!   HTTP response body. It never claims or registers anything.
-//! - [`single_exchange::prove_single_exchange`] for every Milestone 2
-//!   `VulnClass`: one live confirming exchange (HTTP → `HttpReplayProof`,
-//!   DNS/TLS/TCP → `RawExchangeProof`), re-issued at proof time.
+//! - [`single_exchange::prove_single_exchange`] for Milestone 2 and Milestone 3
+//!   single-exchange classes: one live confirming exchange (HTTP →
+//!   `HttpReplayProof`, DNS/TLS/TCP → `RawExchangeProof`), re-issued at
+//!   proof time. Milestone 3 XSS/SSTI follow the same "classify THIS
+//!   exchange, then sign those bytes" discipline as M2 CORS/redirect/paths.
+//!   `VulnerableSoftwareVersion` re-confirms the live banner but records
+//!   CVE IDs as matched at detection time (see that proof path's docs).
 //!
-//! Milestone 1 paths are untouched by the M2 extension.
+//! Milestone 1 paths are untouched by the M2/M3 extensions.
 //!
 //! # Contract reminder
 //! Every proof path takes `&colonia_common::scope::ScopeToken` and calls
@@ -26,7 +30,7 @@ pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::recon_contract::DnsResolve;
@@ -106,20 +110,11 @@ pub async fn prove_and_sign(
         | VulnClass::ExposedApiDocumentation
         | VulnClass::DirectoryListingEnabled
         | VulnClass::WeakTlsConfiguration
-        | VulnClass::UnauthenticatedNetworkService => {
-            single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
-        }
-        // Milestone 3 classes: contracts land before detector/proof paths.
-        // Exhaustive match keeps "forgot a proof path" a compile error when
-        // those land; until then refuse rather than silently omitting.
-        VulnClass::ReflectedXss
+        | VulnClass::UnauthenticatedNetworkService
+        | VulnClass::ReflectedXss
         | VulnClass::ServerSideTemplateInjection
         | VulnClass::VulnerableSoftwareVersion => {
-            bail!(
-                "proof path for VulnClass::{:?} is not implemented yet \
-                 (colonia-common contract only in this wave)",
-                candidate.finding_draft.vuln_class
-            )
+            single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
         }
     }
 }

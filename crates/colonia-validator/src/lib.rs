@@ -59,6 +59,7 @@ pub use dns_hygiene::{
     check_dns_hygiene,
 };
 pub use fingerprints::DEFAULT_FINGERPRINTS;
+pub use injection_params::percent_encode_query_component;
 pub use known_paths::check_known_paths;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
 pub use reflected_xss::{check_reflected_xss, inert_xss_marker, unescaped_marker_reflected};
