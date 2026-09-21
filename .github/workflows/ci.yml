@@ -199,6 +199,11 @@ jobs:
     # the same set: it's the one test that exercises the full
     # recon -> validate -> prove -> verify pipeline together, end to end,
     # against the real fixture, rather than one crate's slice of it.
+    #
+    # Do NOT set COLONIA_TRIAGE_EVAL here. The live OpenAI labeled-set
+    # eval (`colonia-common` test `triage_eval_live`) is also `#[ignore]`
+    # but early-returns unless that env var is set — keeping it unset
+    # avoids accidental API spend on every fixture CI run.
     steps:
       - uses: actions/checkout@v4
 

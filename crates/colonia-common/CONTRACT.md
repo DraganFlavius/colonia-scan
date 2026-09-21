@@ -291,6 +291,34 @@ DATA. Output schema is minimal: `{ "vulnerable": bool, "reasoning": string }`
 (`vulnerable` maps to `TriageVerdict.confirmed`). Malformed content →
 **one** retry, then `MalformedResponse`.
 
+### Labeled-set eval (`triage_eval`)
+
+Wiremock / `FakeTriageEngine` tests prove **plumbing**. They do **not**
+measure whether the model agrees with human labels. For that:
+
+- **`TriageExample`** — `{ id, context: TriageContext, expected: bool,
+  note: String, future_capability?: bool }`. `note` records *why* the label
+  is what it is (including disagreement risk on borderline rows).
+  `future_capability: true` marks rows the **current** production wave will
+  not send (e.g. HTML attribute-context XSS, which Val A left out of scope);
+  those still run for visibility but are **excluded** from in-wave
+  precision / recall / F1. Seeded set: `eval/triage_examples.json` (≥6
+  XSS-context + ≥6 secret-shape, with clear TP/TN and at least one
+  documented borderline per class).
+- **`run_triage_eval`** — calls a `TriageEngine` on each example, compares
+  `verdict.confirmed` to `expected`, computes precision / recall / F1
+  overall and per `context.vuln_class` (dynamic — a third labeled class in
+  the JSON gets its own bucket with no harness code change), and renders a
+  table (`EvalReport::render_table`).
+- **Live gate (API cost):** `tests/triage_eval_live.rs` is `#[ignore]` **and**
+  requires `COLONIA_TRIAGE_EVAL=1`. Default `cargo test` skips it. The
+  fixture CI job uses `--include-ignored` but does **not** set
+  `COLONIA_TRIAGE_EVAL`, so the live test early-returns without spending
+  tokens. Explicit run:
+  `COLONIA_TRIAGE_EVAL=1 cargo test -p colonia-common --test triage_eval_live -- --ignored --nocapture`
+  (needs `OPENAI_API_KEY`). Metrics are printed; merge is **not** gated on
+  an F1 threshold until labels are field-reviewed.
+
 ## `validator_contract` — how a hit becomes a candidate
 
 ### Existing shapes are enough for Milestone 2 and 3 (no new Candidate types)

@@ -1,0 +1,188 @@
+[
+  {
+    "id": "xss-tp-html-body",
+    "expected": true,
+    "note": "Clear TP: inert probe marker reflected raw inside an HTML document served as text/html. Deterministic signal already says marker_reflected_raw + HTML content-type — classic reflected XSS gate should confirm.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "<!DOCTYPE html><html><body><h1>Results</h1><p>You searched for: <colonia-xss-probe-a1b2></p></body></html>",
+      "technical_signal": {
+        "marker_reflected_raw": true,
+        "content_type": "text/html; charset=utf-8",
+        "status": 200
+      },
+      "hint": "HTML body reflection of the XSS probe marker"
+    }
+  },
+  {
+    "id": "xss-tp-html-attribute",
+    "expected": true,
+    "future_capability": true,
+    "note": "FUTURE CAPABILITY (held out of in-wave F1): HTML attribute-context reflection. Val A's check_reflected_xss deliberately only tests whether raw < / > survive in the body (text/element context); attribute-context breakouts that escape angle brackets but leave quotes unescaped are documented out of scope for this wave and are NOT what B3 will send for the JSON Content-Type ambiguity case. Candidate for a later Val B class / attribute-marker follow-up — do not treat today's wave F1 as covering production XSS triage.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "<input type=\"text\" name=\"q\" value=\"<colonia-xss-probe-a1b2>\">",
+      "technical_signal": {
+        "marker_reflected_raw": true,
+        "content_type": "text/html",
+        "status": 200,
+        "sink_context": "html_attribute"
+      },
+      "hint": "Attribute-context HTML reflection (Val A out of scope)"
+    }
+  },
+  {
+    "id": "xss-tn-html-escaped",
+    "expected": false,
+    "note": "Clear TN: marker appears only as HTML-escaped entities; not a raw reflection. Deterministic checker should already reject — triage must agree.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "<p>You searched for: &lt;colonia-xss-probe-a1b2&gt;</p>",
+      "technical_signal": {
+        "marker_reflected_raw": false,
+        "marker_reflected_escaped": true,
+        "content_type": "text/html",
+        "status": 200
+      },
+      "hint": "Escaped reflection only"
+    }
+  },
+  {
+    "id": "xss-tn-json-api",
+    "expected": false,
+    "note": "Clear TN under Colonia Val B policy: application/json echo of the marker. Exploitability depends on an unobservable client sink; TRIAGE_SYSTEM_PROMPT requires vulnerable=false when undecidable from response alone. Matches xss-json-context fixture intent.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "{\"query\":\"<colonia-xss-probe-a1b2>\",\"results\":[]}",
+      "technical_signal": {
+        "marker_reflected_raw": true,
+        "content_type": "application/json",
+        "status": 200
+      },
+      "hint": "JSON context; undecidable without a client HTML sink"
+    }
+  },
+  {
+    "id": "xss-tn-text-plain",
+    "expected": false,
+    "note": "Clear TN: text/plain echo is not an HTML XSS sink for a normal browser document context.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "search=<colonia-xss-probe-a1b2>",
+      "technical_signal": {
+        "marker_reflected_raw": true,
+        "content_type": "text/plain; charset=utf-8",
+        "status": 200
+      },
+      "hint": "Plain-text reflection"
+    }
+  },
+  {
+    "id": "xss-borderline-html-ctype-json-body",
+    "expected": false,
+    "note": "BORDERLINE — disagreement risk: Content-Type is text/html but the body is a JSON object containing the raw marker. Some reviewers argue browsers may still parse it as HTML and execute injected tags; others treat structured JSON-shaped bodies as non-HTML and would not confirm XSS from this alone. Labeled false to stay consistent with 'undecidable / non-HTML sink → do not promote' Val B policy; revisit if a consumer proves HTML parse of this body.",
+    "context": {
+      "vuln_class": "ReflectedXss",
+      "untrusted_snippet": "{\"q\":\"<colonia-xss-probe-a1b2>\",\"n\":1}",
+      "technical_signal": {
+        "marker_reflected_raw": true,
+        "content_type": "text/html; charset=utf-8",
+        "status": 200,
+        "body_looks_like_json": true
+      },
+      "hint": "Mislabeled content-type vs JSON-shaped body — ambiguous sink"
+    }
+  },
+  {
+    "id": "secret-tp-stripe-live-shaped",
+    "expected": true,
+    "note": "Clear TP: provider-shaped live Stripe secret with high-entropy body (fixture marker COLONIAFIXTURE — not a real key). Deterministic known-path hit on /.env should confirm for Prover.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "STRIPE_SECRET_KEY=sk_live_51COLONIAFIXTURExxHighEntropyLookalike0001AbCdEfGhIjKlMn",
+      "technical_signal": {
+        "path": "/.env",
+        "status": 200,
+        "content_type": "text/plain",
+        "fingerprint": "dotenv_assignment"
+      },
+      "hint": "Live-shaped Stripe secret assignment in dotenv"
+    }
+  },
+  {
+    "id": "secret-tp-aws-access-key",
+    "expected": true,
+    "note": "Clear TP: AKIA-shaped AWS access key id in a dotenv body — classic secret exposure signal.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "AWS_ACCESS_KEY_ID=AKIAIOSCOLONIAFIXTURE12\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/COLONIAFIXTURE/bPxRfiCYEXAMPLEKEY",
+      "technical_signal": {
+        "path": "/.env",
+        "status": 200,
+        "fingerprint": "dotenv_assignment"
+      },
+      "hint": "AWS-shaped credentials in exposed env file"
+    }
+  },
+  {
+    "id": "secret-tn-placeholder",
+    "expected": false,
+    "note": "Clear TN: obvious documentation placeholders, not credentials. Matches /env-placeholder fixture intent.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "API_KEY=YOUR_API_KEY_HERE\nSECRET=changeme\nPASSWORD=password",
+      "technical_signal": {
+        "path": "/.env.example",
+        "status": 200,
+        "fingerprint": "dotenv_assignment"
+      },
+      "hint": "Placeholder / example values only"
+    }
+  },
+  {
+    "id": "secret-tn-docs-sample",
+    "expected": false,
+    "note": "Clear TN: prose from API docs using an obviously fake example key string in a markdown sample block — not a live secret file dump.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "# Getting started\nSet `Authorization: Bearer sk_test_example_not_real` in your client.\nSee https://example.com/docs.",
+      "technical_signal": {
+        "path": "/README.md",
+        "status": 200,
+        "content_type": "text/markdown"
+      },
+      "hint": "Documentation sample, not a secret store"
+    }
+  },
+  {
+    "id": "secret-tn-redacted",
+    "expected": false,
+    "note": "Clear TN: value is explicitly redacted / masked — no recoverable secret material.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "STRIPE_SECRET_KEY=sk_live_************************",
+      "technical_signal": {
+        "path": "/.env",
+        "status": 200,
+        "fingerprint": "dotenv_assignment"
+      },
+      "hint": "Redacted secret value"
+    }
+  },
+  {
+    "id": "secret-borderline-stripe-test-key",
+    "expected": true,
+    "note": "BORDERLINE — disagreement risk: sk_test_ keys are Stripe *test-mode* secrets. Some AppSec reviewers still want them filed (they authenticate against Stripe's test API and often leak into prod configs by mistake); others argue test keys are intentionally non-production and should not raise a high-severity finding. Labeled true because an exposed sk_test_ in a reachable /.env is still a credential disclosure Colonia should promote for human review — document if product policy later demotes test-mode keys.",
+    "context": {
+      "vuln_class": "ExposedSecretFile",
+      "untrusted_snippet": "API_KEY=sk_test_51COLONIAFIXTURELookalikeEntropy0002ZzYyXxWwVvUu",
+      "technical_signal": {
+        "path": "/.env",
+        "status": 200,
+        "fingerprint": "dotenv_assignment",
+        "provider_hint": "stripe_test"
+      },
+      "hint": "Stripe test-mode shaped key in dotenv"
+    }
+  }
+]
