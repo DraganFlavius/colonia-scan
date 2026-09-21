@@ -10,6 +10,32 @@
 //! **not** be flagged. A naive `body.contains("colonia-xss-probe")` would
 //! wrongly ignore escaping; this module never does that.
 //!
+//! # Probe surface (exact)
+//! Every combination of [`REFLECTION_PATHS`] ×
+//! [`crate::injection_params::COMMON_INJECTION_PARAM_NAMES`] is requested —
+//! currently **10** probes per host, in this order:
+//!
+//! | path | params |
+//! |---|---|
+//! | `/` | `q`, `search`, `name`, `message`, `comment` |
+//! | `/search` | `q`, `search`, `name`, `message`, `comment` |
+//!
+//! All five param names from the Milestone 3 contract are tried on both
+//! paths. The local `xss-*-host` fixtures only reflect `q` on `/search`;
+//! the other nine combinations are still sent and simply do not confirm on
+//! that fixture. Paths are a small fixed list — **not** every discovered
+//! URL from recon.
+//!
+//! # Known limitation (deliberate, this wave)
+//! This first marker only tests whether raw `<` / `>` survive unescaped in
+//! the response body (typical HTML text / element context). A sink that
+//! escapes `<`/`>` but leaves `"` or `'` unescaped inside an HTML
+//! **attribute** context (e.g. `value="{input}"`) can still be exploitable
+//! XSS that this marker would miss entirely. That is an accepted scope
+//! limit of this first XSS mechanism — not an oversight. An
+//! attribute-context marker variant is **not** planned in this PR; it would
+//! be a separate, explicit follow-up if/when that coverage is required.
+//!
 //! Injection-point param names come from
 //! [`crate::injection_params::COMMON_INJECTION_PARAM_NAMES`] — shared with
 //! [`crate::ssti`], not duplicated here.
