@@ -93,6 +93,32 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
         extra_body_signatures: DOTENV_EXTRA,
         body_magic: None,
     },
+    // ---- Val B secret-ambiguous fixtures (port 8093) ----
+    // Same dotenv markers as `/.env`, but values are deliberately ambiguous:
+    // placeholders or provider-shaped fakes. The known-path checker routes
+    // those to NeedsProof (see `dotenv_secret`); confirm/reject is triage.
+    PathFingerprint {
+        path: "/env-placeholder",
+        service_name: "dotenv-ambiguous-placeholder",
+        vuln_class: VulnClass::ExposedSecretFile,
+        severity: Severity::Critical,
+        http_status: Some(200),
+        body_signature: "API_KEY=",
+        extra_body_signatures: DOTENV_EXTRA,
+        body_magic: None,
+    },
+    // Single `API_KEY=` line only (no APP_ENV / DATABASE_URL) — extras empty
+    // on purpose so this fixture path still matches its one assignment.
+    PathFingerprint {
+        path: "/env-real-shaped",
+        service_name: "dotenv-ambiguous-real-shaped",
+        vuln_class: VulnClass::ExposedSecretFile,
+        severity: Severity::Critical,
+        http_status: Some(200),
+        body_signature: "API_KEY=",
+        extra_body_signatures: &[],
+        body_magic: None,
+    },
     // ---- backups ----
     PathFingerprint {
         path: "/backup.sql.bak",

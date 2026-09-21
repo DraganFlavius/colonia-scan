@@ -9,11 +9,15 @@
 //! candidate.
 
 use chrono::Utc;
-use colonia_common::finding::{Evidence, Finding};
+use colonia_common::finding::{Evidence, Finding, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::validator_contract::{Candidate, Confidence, PathFingerprint};
 use reqwest::Client;
 use uuid::Uuid;
+
+use crate::dotenv_secret::{
+    classify_dotenv_secret_exposure, dotenv_triage_context, merge_needs_proof_extra,
+};
 
 /// `assert_in_scope` once, then GET each fingerprint's path. Flags a
 /// [`Candidate`] only when the optional expected status matches **and**
@@ -68,6 +72,42 @@ pub async fn check_known_paths(
         }
 
         let body_for_evidence = String::from_utf8_lossy(&body);
+        let base_extra = serde_json::json!({
+            "path": fp.path,
+            "service_name": fp.service_name,
+            "http_status": status,
+            "matched_body_signature": fp.body_signature,
+            "matched_extra_body_signatures": fp.extra_body_signatures,
+            "matched_body_magic": fp.body_magic.map(|m| {
+                m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+            }),
+        });
+
+        // ExposedSecretFile: fingerprint confirms exposure exists. Ambiguous
+        // assignment *values* (placeholders / provider-shaped) escalate to
+        // NeedsProof + TriageContext — they are not auto-confirmed and not
+        // auto-dismissed. Unambiguous dummy keys (Val A `/.env`) stay Confirmed.
+        let (confidence, extra) = if fp.vuln_class == VulnClass::ExposedSecretFile {
+            let (confidence, reason, captured) =
+                classify_dotenv_secret_exposure(&body_for_evidence);
+            match reason {
+                Some(reason) => {
+                    let triage = dotenv_triage_context(
+                        fp.path,
+                        &body_for_evidence,
+                        &captured,
+                        reason,
+                        None,
+                        status,
+                    );
+                    (confidence, merge_needs_proof_extra(base_extra, &triage))
+                }
+                None => (Confidence::Confirmed, base_extra),
+            }
+        } else {
+            (Confidence::Confirmed, base_extra)
+        };
+
         out.push(Candidate {
             finding_draft: Finding {
                 id: Uuid::new_v4(),
@@ -78,19 +118,10 @@ pub async fn check_known_paths(
                 evidence: Evidence {
                     raw_request: Some(format!("GET {url}")),
                     raw_response: Some(truncate_for_evidence(&body_for_evidence)),
-                    extra: serde_json::json!({
-                        "path": fp.path,
-                        "service_name": fp.service_name,
-                        "http_status": status,
-                        "matched_body_signature": fp.body_signature,
-                        "matched_extra_body_signatures": fp.extra_body_signatures,
-                        "matched_body_magic": fp.body_magic.map(|m| {
-                            m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
-                        }),
-                    }),
+                    extra,
                 },
             },
-            confidence: Confidence::Confirmed,
+            confidence,
         });
     }
 
@@ -420,7 +451,215 @@ mod tests {
             candidates[0].finding_draft.vuln_class,
             VulnClass::ExposedSecretFile
         );
+        assert_eq!(
+            candidates[0].confidence,
+            Confidence::Confirmed,
+            "Val A unambiguous dummy API_KEY must stay Confirmed"
+        );
+        assert!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("triage_context")
+                .is_none(),
+            "Confirmed dotenv must not attach triage_context"
+        );
+    }
+
+    #[tokio::test]
+    async fn dotenv_obvious_placeholder_value_is_needs_proof() {
+        use colonia_common::triage_contract::TriageContext;
+        use serde_json::json;
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/env-placeholder"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+                "../../../fixtures/secret-ambiguous/env-placeholder"
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/env-placeholder")
+            .collect();
+        assert_eq!(
+            only.len(),
+            1,
+            "Val B placeholder fingerprint must be seeded"
+        );
+
+        let candidates = check_known_paths(&host, &http, &token, &only)
+            .await
+            .expect("request should succeed");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].finding_draft.vuln_class,
+            VulnClass::ExposedSecretFile
+        );
+        assert_eq!(
+            candidates[0].confidence,
+            Confidence::NeedsProof,
+            "obvious placeholders must escalate to NeedsProof, not Confirmed/dismiss"
+        );
+
+        let extra = &candidates[0].finding_draft.evidence.extra;
+        let ctx: TriageContext = serde_json::from_value(
+            extra
+                .get("triage_context")
+                .cloned()
+                .expect("triage_context"),
+        )
+        .expect("triage_context deserializes");
+        assert!(
+            ctx.untrusted_snippet.contains("your-key-here")
+                || ctx.untrusted_snippet.contains("CHANGE_ME_IN_PROD"),
+            "snippet must carry the captured placeholder value, got {:?}",
+            ctx.untrusted_snippet
+        );
+        assert_eq!(
+            ctx.technical_signal.get("ambiguity"),
+            Some(&json!("placeholder_value"))
+        );
+        assert_eq!(ctx.vuln_class, VulnClass::ExposedSecretFile);
+    }
+
+    #[tokio::test]
+    async fn dotenv_provider_shaped_value_is_needs_proof_not_auto_confirmed() {
+        use colonia_common::triage_contract::TriageContext;
+        use serde_json::json;
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/env-real-shaped"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(include_str!(
+                "../../../fixtures/secret-ambiguous/env-real-shaped"
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/env-real-shaped")
+            .collect();
+        assert_eq!(
+            only.len(),
+            1,
+            "Val B real-shaped fingerprint must be seeded"
+        );
+
+        let candidates = check_known_paths(&host, &http, &token, &only)
+            .await
+            .expect("request should succeed");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].finding_draft.vuln_class,
+            VulnClass::ExposedSecretFile
+        );
+        assert_eq!(
+            candidates[0].confidence,
+            Confidence::NeedsProof,
+            "provider-shaped fake must be NeedsProof at this layer — triage decides confirm/reject"
+        );
+
+        let extra = &candidates[0].finding_draft.evidence.extra;
+        let ctx: TriageContext = serde_json::from_value(
+            extra
+                .get("triage_context")
+                .cloned()
+                .expect("triage_context"),
+        )
+        .expect("triage_context deserializes");
+        assert!(
+            ctx.untrusted_snippet.contains("sk_test_51COLONIAFIXTURE"),
+            "snippet must carry the captured provider-shaped value, got {:?}",
+            ctx.untrusted_snippet
+        );
+        assert_eq!(
+            ctx.technical_signal.get("ambiguity"),
+            Some(&json!("provider_shaped_value"))
+        );
+    }
+
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
+    #[tokio::test]
+    async fn fixture_secret_ambiguous_host_both_paths_are_needs_proof() {
+        use colonia_common::triage_contract::TriageContext;
+
+        let host = "localhost:8093";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let fps: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/env-placeholder" || fp.path == "/env-real-shaped")
+            .collect();
+        assert_eq!(fps.len(), 2);
+
+        let candidates = check_known_paths(host, &http, &token, &fps)
+            .await
+            .expect("secret-ambiguous-host probe must succeed");
+        assert_eq!(
+            candidates.len(),
+            2,
+            "both Val B secret-ambiguous endpoints must flag, got {:?}",
+            paths_of(&candidates)
+        );
+        for c in &candidates {
+            assert_eq!(c.finding_draft.vuln_class, VulnClass::ExposedSecretFile);
+            assert_eq!(
+                c.confidence,
+                Confidence::NeedsProof,
+                "path {:?} must be NeedsProof",
+                c.finding_draft.evidence.extra.get("path")
+            );
+            let _: TriageContext = serde_json::from_value(
+                c.finding_draft
+                    .evidence
+                    .extra
+                    .get("triage_context")
+                    .cloned()
+                    .expect("triage_context"),
+            )
+            .expect("triage_context deserializes");
+        }
+    }
+
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
+    #[tokio::test]
+    async fn fixture_known_paths_dotenv_stays_confirmed() {
+        let host = "localhost:8085";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let only_env: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/.env")
+            .collect();
+
+        let candidates = check_known_paths(host, &http, &token, &only_env)
+            .await
+            .expect("known-paths /.env fixture must succeed");
+        assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].confidence, Confidence::Confirmed);
+        assert!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("triage_context")
+                .is_none()
+        );
     }
 
     #[tokio::test]
