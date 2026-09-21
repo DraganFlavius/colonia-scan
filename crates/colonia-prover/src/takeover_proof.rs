@@ -16,7 +16,7 @@
 use anyhow::{Context, Result, bail};
 use colonia_common::proof::HttpReplayProof;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
-use colonia_common::validator_contract::Candidate;
+use colonia_common::validator_contract::{Candidate, Confidence};
 
 /// Re-confirms a `SubdomainTakeover` candidate live and builds a proof
 /// from that fresh check.
@@ -39,11 +39,17 @@ use colonia_common::validator_contract::Candidate;
 /// -- the shape `colonia_validator::check_takeover` produces. A
 /// hand-built `Candidate` missing either field is rejected with a clear
 /// error rather than silently proceeding without CNAME evidence.
+///
+/// **Val B defense in depth:** refuses [`Confidence::NeedsProof`] immediately
+/// — triage gating lives in [`crate::prove_and_sign`]; this path must not be
+/// a back door around it (same reason as
+/// [`crate::single_exchange::prove_single_exchange`]).
 pub async fn prove_takeover(
     token: &ScopeToken,
     candidate: &Candidate,
     http: &reqwest::Client,
 ) -> Result<HttpReplayProof> {
+    refuse_ungated_needs_proof(candidate)?;
     let host = candidate.finding_draft.target.as_str();
     assert_in_scope(token, host)?;
 
@@ -108,6 +114,19 @@ pub async fn prove_takeover(
         request,
         response: response_repr,
     })
+}
+
+/// Independent second guard: refuse NeedsProof before any scope check, HTTP,
+/// or proof work. Not an assumption that callers went through `prove_and_sign`,
+/// and not an assumption that SubdomainTakeover never produces NeedsProof.
+fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
+    if candidate.confidence == Confidence::NeedsProof {
+        bail!(
+            "NeedsProof candidates must pass through prove_and_sign's TriageEngine gate \
+             before takeover proof; refusing direct prove_takeover"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

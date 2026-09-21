@@ -26,7 +26,11 @@
 //! `reasoning` / `model` are tracing-only — never written into `Evidence` or
 //! [`SignedArtifact`].
 //!
-//! Milestone 1 paths are untouched by the M2/M3 extensions.
+//! Each class-specific entry (`walk_exposed_git`, `prove_takeover`,
+//! `prove_single_exchange` / `_with_dns`) also refuses ungated `NeedsProof`
+//! on its own — defense in depth if someone calls those functions directly.
+//!
+//! Milestone 1 paths are otherwise untouched by the M2/M3 extensions.
 //!
 //! # Contract reminder
 //! Every proof path takes `&colonia_common::scope::ScopeToken` and calls
@@ -80,7 +84,8 @@ pub async fn prove_and_sign(
     gate_needs_proof_via_triage(candidate, triage).await?;
 
     // After triage clears NeedsProof, class-specific provers see Confirmed so
-    // a direct prove_single_exchange(NeedsProof) bypass cannot succeed.
+    // a direct call with NeedsProof on walk_exposed_git / prove_takeover /
+    // prove_single_exchange cannot succeed as a back door.
     // Confidence is not part of SignedArtifact — only finding_draft is signed.
     let candidate = match candidate.confidence {
         Confidence::NeedsProof => {
@@ -94,8 +99,7 @@ pub async fn prove_and_sign(
 
     match candidate.finding_draft.vuln_class {
         VulnClass::ExposedGit => {
-            let walk =
-                git_walk::walk_exposed_git(token, &candidate.finding_draft.target, http).await?;
+            let walk = git_walk::walk_exposed_git(token, candidate, http).await?;
             let proof = walk.into_proof();
             Ok(SignedArtifact::sign(
                 candidate.finding_draft.clone(),
@@ -707,6 +711,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn needs_proof_cannot_bypass_gate_via_walk_exposed_git() {
+        let http = reqwest::Client::new();
+        let token = token_for(vec!["example.com"]);
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: "example.com".to_string(),
+                vuln_class: VulnClass::ExposedGit,
+                severity: Severity::Critical,
+                discovered_at: Utc::now(),
+                evidence: Evidence::default(),
+            },
+            confidence: Confidence::NeedsProof,
+        };
+
+        let err = match git_walk::walk_exposed_git(&token, &candidate, &http).await {
+            Ok(_) => panic!("direct walk_exposed_git must refuse NeedsProof"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TriageEngine gate") && msg.contains("refusing direct walk_exposed_git"),
+            "bypass must be refused by the independent NeedsProof guard, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX) && !msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "this is the git-walk guard, not the prove_and_sign triage branch, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_cannot_bypass_gate_via_prove_takeover() {
+        let http = reqwest::Client::new();
+        let token = token_for(vec!["example.com"]);
+        let mut candidate = sample_takeover_candidate("example.com");
+        candidate.confidence = Confidence::NeedsProof;
+
+        let err = takeover_proof::prove_takeover(&token, &candidate, &http)
+            .await
+            .expect_err("direct prove_takeover must refuse NeedsProof");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TriageEngine gate") && msg.contains("refusing direct prove_takeover"),
+            "bypass must be refused by the independent NeedsProof guard, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX) && !msg.contains(TRIAGE_UNREACHABLE_PREFIX),
+            "this is the takeover guard, not the prove_and_sign triage branch, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
     async fn needs_proof_triage_rejected_refuses_to_sign_with_distinct_reason() {
         use colonia_common::triage_contract::FakeTriageEngine;
 
@@ -776,8 +832,19 @@ mod tests {
     async fn git_walk_recovers_the_real_fixtures_exact_dummy_content() {
         let token = token_for(vec!["localhost:8081"]);
         let http = reqwest::Client::new();
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: "localhost:8081".to_string(),
+                vuln_class: VulnClass::ExposedGit,
+                severity: Severity::Critical,
+                discovered_at: Utc::now(),
+                evidence: Evidence::default(),
+            },
+            confidence: Confidence::Confirmed,
+        };
 
-        let walk = git_walk::walk_exposed_git(&token, "localhost:8081", &http)
+        let walk = git_walk::walk_exposed_git(&token, &candidate, &http)
             .await
             .expect("walking the real fixture's exposed .git must succeed");
         assert_eq!(walk.blob_name, "secret-config.txt");

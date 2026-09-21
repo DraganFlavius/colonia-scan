@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use colonia_common::proof::HttpReplayProof;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::validator_contract::{Candidate, Confidence};
 use flate2::read::ZlibDecoder;
 use std::io::Read;
 
@@ -90,15 +91,22 @@ pub enum HeadRef {
     Detached(String),
 }
 
-/// Walks a live, exposed `.git` directory at `host` down to one blob's raw
-/// content, and returns everything needed to build a proof. Calls
+/// Walks a live, exposed `.git` directory at the candidate's target down to
+/// one blob's raw content, and returns everything needed to build a proof.
+///
+/// **Val B defense in depth:** refuses [`Confidence::NeedsProof`] immediately
+/// — triage gating lives in [`crate::prove_and_sign`]; this path must not be
+/// a back door around it (same reason as
+/// [`crate::single_exchange::prove_single_exchange`]). Calls
 /// [`assert_in_scope`] before any network request -- there is no code path
 /// here that can reach the network first.
 pub async fn walk_exposed_git(
     token: &ScopeToken,
-    host: &str,
+    candidate: &Candidate,
     http: &reqwest::Client,
 ) -> Result<GitExposureWalk> {
+    refuse_ungated_needs_proof(candidate)?;
+    let host = candidate.finding_draft.target.as_str();
     assert_in_scope(token, host)?;
 
     let mut exchanges = Vec::new();
@@ -167,6 +175,19 @@ pub async fn walk_exposed_git(
         blob_sha,
         blob_content,
     })
+}
+
+/// Independent second guard: refuse NeedsProof before any scope check, HTTP,
+/// or proof work. Not an assumption that callers went through `prove_and_sign`,
+/// and not an assumption that ExposedGit never produces NeedsProof.
+fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
+    if candidate.confidence == Confidence::NeedsProof {
+        bail!(
+            "NeedsProof candidates must pass through prove_and_sign's TriageEngine gate \
+             before git walk proof; refusing direct walk_exposed_git"
+        );
+    }
+    Ok(())
 }
 
 /// One `GET {host}/{path}` request. Records the exchange (request and
