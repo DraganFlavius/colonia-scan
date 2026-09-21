@@ -26,7 +26,7 @@ use colonia_common::finding::{Finding, VulnClass};
 use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
-use colonia_common::validator_contract::Candidate;
+use colonia_common::validator_contract::{Candidate, Confidence};
 use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
     check_cookie_flags, check_dns_hygiene, check_response_hygiene, check_security_headers,
@@ -86,6 +86,17 @@ async fn prove_single_exchange_inner(
     signing_key: &SigningKey,
     dns: Option<&dyn DnsResolve>,
 ) -> Result<SignedArtifact> {
+    // Val B: NeedsProof must enter via prove_and_sign's TriageEngine gate.
+    // Direct callers that skip triage are refused here. After the gate clears
+    // a NeedsProof candidate, prove_and_sign rewrites confidence to Confirmed
+    // for this path only (Confidence is not part of SignedArtifact).
+    if candidate.confidence == Confidence::NeedsProof {
+        bail!(
+            "NeedsProof candidates must pass through prove_and_sign's TriageEngine gate \
+             before single-exchange proof; refusing direct prove_single_exchange"
+        );
+    }
+
     let target = candidate.finding_draft.target.as_str();
     // Scope the host the validator scoped. Unauth findings use `host:port` as
     // target but scoped the bare host — strip a trailing `:port` for that

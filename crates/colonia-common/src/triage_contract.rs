@@ -220,6 +220,14 @@ impl FakeTriageEngine {
         Self::new(false, "fake engine always rejects")
     }
 
+    /// Override the canned verdict's `model` field (for artifact-absence tests).
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        if let Ok(ref mut verdict) = self.result {
+            verdict.model = model.into();
+        }
+        self
+    }
+
     /// Always returns `Err` — for fail-closed "triage unreachable" tests.
     pub fn failing(error: TriageError) -> Self {
         Self { result: Err(error) }

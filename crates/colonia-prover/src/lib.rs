@@ -79,6 +79,19 @@ pub async fn prove_and_sign(
 ) -> Result<SignedArtifact> {
     gate_needs_proof_via_triage(candidate, triage).await?;
 
+    // After triage clears NeedsProof, class-specific provers see Confirmed so
+    // a direct prove_single_exchange(NeedsProof) bypass cannot succeed.
+    // Confidence is not part of SignedArtifact — only finding_draft is signed.
+    let candidate = match candidate.confidence {
+        Confidence::NeedsProof => {
+            let mut cleared = candidate.clone();
+            cleared.confidence = Confidence::Confirmed;
+            cleared
+        }
+        Confidence::Confirmed => candidate.clone(),
+    };
+    let candidate = &candidate;
+
     match candidate.finding_draft.vuln_class {
         VulnClass::ExposedGit => {
             let walk =
@@ -574,11 +587,17 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        // Unique strings so absence from artifact bytes is an unambiguous proof
+        // of the B1 hard rule (not a lucky miss of a common substring).
+        const TRIAGE_REASONING: &str = "UNIQUE-TRIAGE-REASONING-colonia-b1-audit-token-7f3a";
+        const TRIAGE_MODEL: &str = "UNIQUE-TRIAGE-MODEL-colonia-b1-audit-token-9c2e";
+
         let body = include_str!("../../../fixtures/secret-ambiguous/env-placeholder");
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/env-placeholder"))
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1..)
             .mount(&mock_server)
             .await;
 
@@ -587,22 +606,93 @@ mod tests {
         let http = reqwest::Client::new();
         let signing_key = generate_dev_keypair();
         let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", body);
-        let engine = FakeTriageEngine::always_confirm();
+        let engine = FakeTriageEngine::new(true, TRIAGE_REASONING).with_model(TRIAGE_MODEL);
 
         let artifact = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
             .await
             .expect("NeedsProof + triage confirmed=true must proceed to live prove-and-sign");
         artifact.verify().expect("signed artifact must verify");
         assert_eq!(artifact.finding.vuln_class, VulnClass::ExposedSecretFile);
-        // Triage reasoning/model must never land in Evidence / SignedArtifact JSON.
-        let json = artifact.to_json().expect("serialize");
+
+        // B1 hard rule on the actual artifact bytes: verdict reasoning/model
+        // must not appear in proof_evidence or finding.evidence.
+        let proof_text = String::from_utf8_lossy(&artifact.proof_evidence);
         assert!(
-            !json.contains("fake engine always confirms"),
-            "triage reasoning must not appear in SignedArtifact:\n{json}"
+            !proof_text.contains(TRIAGE_REASONING),
+            "triage reasoning must not appear in proof_evidence:\n{proof_text}"
         );
         assert!(
-            !json.contains("fake-triage"),
-            "triage model id must not appear in SignedArtifact:\n{json}"
+            !proof_text.contains(TRIAGE_MODEL),
+            "triage model must not appear in proof_evidence:\n{proof_text}"
+        );
+        let evidence_json =
+            serde_json::to_string(&artifact.finding.evidence).expect("serialize evidence");
+        assert!(
+            !evidence_json.contains(TRIAGE_REASONING),
+            "triage reasoning must not appear in finding.evidence:\n{evidence_json}"
+        );
+        assert!(
+            !evidence_json.contains(TRIAGE_MODEL),
+            "triage model must not appear in finding.evidence:\n{evidence_json}"
+        );
+        // Live re-confirmation: proof must contain the live re-fetched body,
+        // not merely detection-time packaging.
+        assert!(
+            proof_text.contains("your-key-here") || proof_text.contains("API_KEY="),
+            "live known-path proof must embed the re-fetched dotenv body signal"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_triage_confirmed_still_requires_live_reconfirmation() {
+        use colonia_common::triage_contract::FakeTriageEngine;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Detection-time body was valid dotenv; live response is not —
+        // triage confirm must NOT exempt from live fingerprint re-check.
+        let detection_body = include_str!("../../../fixtures/secret-ambiguous/env-placeholder");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/env-placeholder"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not a dotenv anymore"))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", detection_body);
+        let engine = FakeTriageEngine::always_confirm();
+
+        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
+            .await
+            .expect_err("triage confirm must still fail when live exchange no longer matches");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no longer confirms") || msg.contains("refusing to sign"),
+            "must refuse after failed live re-confirmation, got: {msg}"
+        );
+        assert!(
+            !msg.contains(TRIAGE_REJECTED_PREFIX),
+            "live-reconfirm failure is not a triage reject, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_proof_cannot_bypass_gate_via_prove_single_exchange() {
+        let http = reqwest::Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidate = needs_proof_secret_candidate("example.com", "/env-placeholder", "unused");
+        let token = token_for(vec!["example.com"]);
+
+        let err = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect_err("direct prove_single_exchange must refuse NeedsProof");
+        assert!(
+            err.to_string().contains("TriageEngine gate"),
+            "bypass must be refused explicitly, got: {err}"
         );
     }
 
