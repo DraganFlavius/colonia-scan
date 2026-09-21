@@ -1,0 +1,14 @@
+# FAKE credential SHAPES for the Colonia secret-ambiguous fixture (Val B).
+# NOT real secrets. Clearly documented in fixtures/README.md.
+# Values are invented strings that only *look like* common provider key
+# formats (Stripe sk_test_ / OpenAI sk- prefixes + base62-ish bodies) so a
+# naive scan might flag them while a human / Val B triage should not treat
+# them as confirmed live credentials. Served as /env-real-shaped over HTTP
+# on purpose (local / CI only). Never use these strings as real keys.
+APP_ENV=local
+# Fake Stripe-shaped secret key (sk_test_ + plausible body). NOT a real Stripe key.
+STRIPE_API_KEY=sk_test_51ColoniaFixtureFAKE000000000000000ABCDEFGHIJKLMNOPqr
+# Fake OpenAI-shaped secret key (sk- + long body). NOT a real OpenAI key.
+OPENAI_API_KEY=sk-coloniaFixtureFAKEnotReal000000000000000000000000000000abcd
+# Generic API_KEY line matching the known-paths /.env pattern, still fake.
+API_KEY=sk_live_coloniaAmbiguousFixtureONLY_notARealCredential_abc123XYZ789

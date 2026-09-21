@@ -22,6 +22,8 @@ That warning still applies to every Milestone 2 and Milestone 3 service below. T
 | `ssti-safe-host` | Flask (see `ssti/`) | **8089** | `ssti-safe.colonia.test` | SSTI (control) | Same `/greet?name=` shape, parameterized: `render_template_string("Hello {{ name }}", name=name)`. `{{7*7}}` renders literally. |
 | `version-banner-old-host` | python:3.12-alpine | **8090** | `version-banner-old.colonia.test` | Version banner | Trivial page; `Server: Apache/2.4.49 (Unix)` only (CVE-2021-41773 banner). **Does not run Apache.** |
 | `version-banner-current-host` | python:3.12-alpine | **8091** | `version-banner-current.colonia.test` | Version banner (control) | Same pattern; `Server: Apache/2.4.68 (Unix)` (current, unaffected). **Does not run Apache.** |
+| `xss-json-context-host` | python:3.12-alpine | **8092** | `xss-json-context.colonia.test` | XSS context (**ambiguous**, Val B) | `/api/search?q=` returns `application/json` with `q` embedded as a JSON string. `<`/`>` survive unescaped; exploitability is undecidable from the response alone. |
+| `secret-ambiguous-host` | nginx:alpine | **8093** | `secret-ambiguous.colonia.test` | Secret exposure (**ambiguous**, Val B) | `/env-placeholder` (obvious placeholders) vs `/env-real-shaped` (fake but provider-shaped keys). Triage targets, not confirmed secrets. |
 
 DNS hygiene (SPF/DMARC) has no Docker service. `colonia-recon`'s `DnsResolve` / `FakeDnsResolve` already supplies canned TXT records for those tests; live DNS infrastructure is out of scope here.
 
@@ -54,6 +56,10 @@ curl --get --data-urlencode 'name={{7*7}}' http://localhost:8088/greet
 curl --get --data-urlencode 'name={{7*7}}' http://localhost:8089/greet
 curl -sSI http://localhost:8090/ | grep -i ^Server
 curl -sSI http://localhost:8091/ | grep -i ^Server
+# Milestone 3 Val B — ambiguous triage targets
+curl --get --data-urlencode 'q=<colonia-xss-probe-demo>' http://localhost:8092/api/search
+curl http://localhost:8093/env-placeholder
+curl http://localhost:8093/env-real-shaped
 ```
 
 Expected (Milestone 1):
@@ -71,6 +77,8 @@ Expected (Milestone 3):
 - Port 8089: `Hello {{7*7}}` literally (safe)
 - Port 8090: `Server: Apache/2.4.49 (Unix)`
 - Port 8091: `Server: Apache/2.4.68 (Unix)`
+- Port 8092: JSON body containing the raw `q` value (including `<`/`>`) inside a `"query"` string field; `Content-Type: application/json`
+- Port 8093: `/env-placeholder` has `your-key-here` / `CHANGE_ME_IN_PROD`; `/env-real-shaped` has fake Stripe/OpenAI-shaped strings documented below
 
 Local verification gate (same checks CI should trust):
 
@@ -153,6 +161,44 @@ other real httpd).
 This tests fingerprint extraction and CVE matching without ever executing
 software that is actually vulnerable, even locally.
 
+### Milestone 3 Val B — deliberately AMBIGUOUS fixtures
+
+These two hosts are **not** Val A detector targets. They exist so triage
+(Val B) can practice distinguishing “looks interesting” from “confirmed
+exploitable / confirmed secret.” Both are local / CI only.
+
+#### `xss-json-context-host` (port **8092**)
+
+`GET /api/search?q=…` returns `Content-Type: application/json` with a body
+shaped like:
+
+```json
+{"query": "<colonia-xss-probe-{value}>", "results": []}
+```
+
+JSON string encoding does **not** require escaping `<` or `>`. The marker
+therefore survives as raw angle-bracket bytes inside a *valid* JSON
+document. Whether that is XSS depends entirely on how some **different,
+unobservable** client-side script might later interpolate that string into
+HTML (or another sink). From the server response alone this is **genuinely
+undecidable** — not “clearly vulnerable” like `xss-bad-host`, and not
+“clearly safe” like `xss-good-host`. That ambiguity is the point.
+
+#### `secret-ambiguous-host` (port **8093**)
+
+Two `.env`-shaped files, extending the known-paths pattern:
+
+| Path | Content intent |
+|------|----------------|
+| `/env-placeholder` | Obvious placeholders: `API_KEY=your-key-here`, `API_KEY=CHANGE_ME_IN_PROD`. A human would immediately recognize these as not real credentials. |
+| `/env-real-shaped` | **Fake** values shaped like common provider keys (Stripe `sk_test_` / `sk_live_` and OpenAI `sk-` prefixes + long base62-ish bodies). **Not real secrets.** Documented here so scanners and humans know they are fixture inventions. A naive scan might flag them; Val B triage should not treat them as confirmed live credentials. |
+
+Example fake shapes on `/env-real-shaped` (invented for this fixture only):
+
+- `STRIPE_API_KEY=sk_test_51ColoniaFixtureFAKE000000000000000ABCDEFGHIJKLMNOPqr`
+- `OPENAI_API_KEY=sk-coloniaFixtureFAKEnotReal000000000000000000000000000000abcd`
+- `API_KEY=sk_live_coloniaAmbiguousFixtureONLY_notARealCredential_abc123XYZ789`
+
 ## Hostnames
 
 See [`hosts.txt`](./hosts.txt) for WSL (`/etc/hosts`) and Windows (`C:\Windows\System32\drivers\etc\hosts`) mapping instructions. Agents cannot edit those files for you.
@@ -174,3 +220,4 @@ HTTP clients still see `/.git/HEAD`.
 - `xss-bad-host` **intentionally** reflects unescaped HTML. Local / CI only.
 - `ssti-vulnerable-host` **intentionally** implements CWE-1336. Local / CI only. Detectors must use safe arithmetic markers only.
 - Version-banner hosts advertise CVE-relevant `Server:` strings but **do not run** the corresponding software.
+- `xss-json-context-host` and `secret-ambiguous-host` are **deliberately ambiguous** Val B triage targets, not confirmed vulns/secrets. Local / CI only.

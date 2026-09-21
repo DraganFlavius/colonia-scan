@@ -92,6 +92,10 @@ assert_git_attr "fixtures/ssti/__eol_canary.py" text set
 assert_git_attr "fixtures/ssti/__eol_canary.py" eol lf
 assert_git_attr "fixtures/version-banner/__eol_canary.py" text set
 assert_git_attr "fixtures/version-banner/__eol_canary.py" eol lf
+assert_git_attr "fixtures/xss-json/__eol_canary.py" text set
+assert_git_attr "fixtures/xss-json/__eol_canary.py" eol lf
+assert_git_attr "fixtures/secret-ambiguous/env-placeholder" text set
+assert_git_attr "fixtures/secret-ambiguous/env-placeholder" eol lf
 # phpMyAdmin capture stays binary even though it lives under known-paths/**
 assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
 echo "[ok] .gitattributes directory globs apply to new files"
@@ -122,6 +126,9 @@ wait_for_http "http://localhost:8088/greet?name=ready" 90
 wait_for_http "http://localhost:8089/greet?name=ready" 90
 wait_for_http "http://localhost:8090/" 60
 wait_for_http "http://localhost:8091/" 60
+wait_for_http "http://localhost:8092/api/search?q=ready" 60
+wait_for_http "http://localhost:8093/env-placeholder" 30
+wait_for_http "http://localhost:8093/env-real-shaped" 30
 echo "[ok] fixture HTTP + HTTPS(self-signed) + Redis + Mongo + M3 readiness"
 
 # 3) Exposed .git HEAD
@@ -481,7 +488,66 @@ if ! grep -qi '^Server: Apache/2\.4\.68 (Unix)$' <<<"${cur_hdrs}"; then
 fi
 echo "[ok] version-banner-current-host Server: Apache/2.4.68 (Unix)"
 
-# 17) Scope sanity: compose file must not reference public scan targets
+# 18) xss-json-context-host — ambiguous JSON reflection (Val B)
+# GET only (no do_HEAD on the Python fixture) — fetch headers via -D.
+json_probe='<colonia-xss-probe-verify>'
+json_hdrs="$(curl -sS -D - -o "${tmp}" --get --data-urlencode "q=${json_probe}" "http://localhost:8092/api/search" | tr -d '\r')"
+if ! grep -qi '^Content-Type: application/json' <<<"${json_hdrs}"; then
+  echo "xss-json-context-host missing Content-Type: application/json:" >&2
+  echo "${json_hdrs}" >&2
+  exit 1
+fi
+json_body="$(cat "${tmp}")"
+if ! grep -Fq "${json_probe}" <<<"${json_body}"; then
+  echo "xss-json-context-host did not embed raw q (incl. <>) inside JSON:" >&2
+  echo "${json_body}" >&2
+  exit 1
+fi
+if ! grep -Fq '"query"' <<<"${json_body}"; then
+  echo "xss-json-context-host missing \"query\" field:" >&2
+  echo "${json_body}" >&2
+  exit 1
+fi
+if ! grep -Fq '"results"' <<<"${json_body}"; then
+  echo "xss-json-context-host missing \"results\" field:" >&2
+  echo "${json_body}" >&2
+  exit 1
+fi
+echo "[ok] xss-json-context-host JSON embeds raw q (ambiguous Val B case)"
+
+# 19) secret-ambiguous-host — placeholder vs real-shaped (Val B)
+placeholder="$(curl -sS --fail "http://localhost:8093/env-placeholder")"
+if ! grep -Fq 'API_KEY=your-key-here' <<<"${placeholder}"; then
+  echo "/env-placeholder missing API_KEY=your-key-here:" >&2
+  echo "${placeholder}" >&2
+  exit 1
+fi
+if ! grep -Fq 'API_KEY=CHANGE_ME_IN_PROD' <<<"${placeholder}"; then
+  echo "/env-placeholder missing API_KEY=CHANGE_ME_IN_PROD:" >&2
+  echo "${placeholder}" >&2
+  exit 1
+fi
+echo "[ok] /env-placeholder obvious placeholders"
+
+real_shaped="$(curl -sS --fail "http://localhost:8093/env-real-shaped")"
+if ! grep -Fq 'sk_test_51ColoniaFixtureFAKE' <<<"${real_shaped}"; then
+  echo "/env-real-shaped missing fake Stripe-shaped key:" >&2
+  echo "${real_shaped}" >&2
+  exit 1
+fi
+if ! grep -Fq 'sk-coloniaFixtureFAKEnotReal' <<<"${real_shaped}"; then
+  echo "/env-real-shaped missing fake OpenAI-shaped key:" >&2
+  echo "${real_shaped}" >&2
+  exit 1
+fi
+if ! grep -Fq 'sk_live_coloniaAmbiguousFixtureONLY' <<<"${real_shaped}"; then
+  echo "/env-real-shaped missing fake API_KEY line:" >&2
+  echo "${real_shaped}" >&2
+  exit 1
+fi
+echo "[ok] /env-real-shaped fake provider-shaped keys (documented fixtures only)"
+
+# 20) Scope sanity: compose file must not reference public scan targets
 compose="${FIXTURE_ROOT}/docker-compose.yml"
 for f in hackthebox tryhackme bugcrowd hackerone; do
   if grep -qi "${f}" "${compose}"; then

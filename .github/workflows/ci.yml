@@ -240,6 +240,8 @@ jobs:
           echo "127.0.0.1 ssti-safe.colonia.test" | sudo tee -a /etc/hosts
           echo "127.0.0.1 version-banner-old.colonia.test" | sudo tee -a /etc/hosts
           echo "127.0.0.1 version-banner-current.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 xss-json-context.colonia.test" | sudo tee -a /etc/hosts
+          echo "127.0.0.1 secret-ambiguous.colonia.test" | sudo tee -a /etc/hosts
 
       # Brings the fixture stack up and asserts it's genuinely healthy --
       # compose config validity, real HTTP readiness via polling (not a

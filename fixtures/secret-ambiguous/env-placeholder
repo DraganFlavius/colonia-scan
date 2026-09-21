@@ -1,0 +1,7 @@
+# Obvious placeholder credentials for the Colonia secret-ambiguous fixture.
+# A human would immediately recognize these as NOT real secrets.
+# Served as /env-placeholder over HTTP on purpose (local / CI only).
+APP_ENV=local
+API_KEY=your-key-here
+API_KEY=CHANGE_ME_IN_PROD
+DATABASE_URL=postgres://user:password@localhost:5432/app
