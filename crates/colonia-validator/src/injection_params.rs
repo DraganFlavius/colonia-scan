@@ -9,3 +9,6 @@
 /// Common reflection / template-injection query parameter names.
 pub(crate) const COMMON_INJECTION_PARAM_NAMES: &[&str] =
     &["q", "search", "name", "message", "comment"];
+
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!COMMON_INJECTION_PARAM_NAMES.is_empty());

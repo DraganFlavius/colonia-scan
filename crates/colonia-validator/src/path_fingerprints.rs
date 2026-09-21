@@ -42,6 +42,16 @@ const SWAGGER_EXTRA: &[&str] = &[r#"id="swagger-ui""#, "swagger-ui-bundle.js"];
 const OPENAPI_EXTRA: &[&str] = &[r#""paths""#];
 const LISTING_EXTRA: &[&str] = &["<hr><pre>", "</pre><hr>"];
 
+/// Emptied by accident → compile failure (except `ACTUATOR_EXTRA`, which is
+/// intentionally empty — a single body_signature is enough for that entry).
+const _: () = assert!(!PHPMYADMIN_EXTRA_BODY_SIGNATURES.is_empty());
+const _: () = assert!(!DOTENV_EXTRA.is_empty());
+const _: () = assert!(!SQL_BACKUP_EXTRA.is_empty());
+const _: () = assert!(ACTUATOR_EXTRA.is_empty());
+const _: () = assert!(!SWAGGER_EXTRA.is_empty());
+const _: () = assert!(!OPENAPI_EXTRA.is_empty());
+const _: () = assert!(!LISTING_EXTRA.is_empty());
+
 /// The default known-path fingerprint table.
 ///
 /// Paths that the Milestone 2 `known-paths-host` fixture serves are exercised

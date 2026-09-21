@@ -53,6 +53,9 @@ use crate::injection_params::COMMON_INJECTION_PARAM_NAMES;
 /// Kept small and explicit — not a crawler.
 const REFLECTION_PATHS: &[&str] = &["/", "/search"];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!REFLECTION_PATHS.is_empty());
+
 /// Shared injection-point names for this mechanism (same list as SSTI).
 #[inline]
 pub(crate) fn injection_param_names() -> &'static [&'static str] {

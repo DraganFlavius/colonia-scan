@@ -47,6 +47,9 @@ pub struct TakeoverFingerprint {
 /// alone, which appears in ordinary prose.
 pub const ZIP_LOCAL_FILE_HEADER_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!ZIP_LOCAL_FILE_HEADER_MAGIC.is_empty());
+
 use crate::finding::{Severity, VulnClass};
 
 /// A known-path fingerprint: "if `GET path` returns a body containing
