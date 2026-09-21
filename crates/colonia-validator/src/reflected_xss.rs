@@ -390,12 +390,32 @@ mod tests {
 
     #[test]
     fn content_type_is_html_ignores_parameters_and_rejects_absent() {
-        let mut html = HeaderMap::new();
-        html.insert(
+        // Bare media type.
+        let mut bare = HeaderMap::new();
+        bare.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        assert!(
+            content_type_is_html(&bare),
+            "bare text/html must be Confirmed-path HTML"
+        );
+
+        // Extremely common real-world form: parameters after `;`.
+        let mut with_charset = HeaderMap::new();
+        with_charset.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
-        assert!(content_type_is_html(&html));
+        assert!(
+            content_type_is_html(&with_charset),
+            "text/html; charset=utf-8 must NOT fall through to NeedsProof"
+        );
+
+        // Case-insensitive media type.
+        let mut mixed = HeaderMap::new();
+        mixed.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("Text/HTML; charset=UTF-8"),
+        );
+        assert!(content_type_is_html(&mixed));
 
         let mut json = HeaderMap::new();
         json.insert(
@@ -405,6 +425,66 @@ mod tests {
         assert!(!content_type_is_html(&json));
 
         assert!(!content_type_is_html(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn needs_proof_extra_triage_context_round_trips_without_rename() {
+        // Same shape `check_reflected_xss` writes into evidence.extra for
+        // NeedsProof — Prover must be able to deserialize `triage_context`
+        // as TriageContext with zero field renaming.
+        let marker = "<colonia-xss-probe-deadbeefcafe>";
+        let snippet = format!(r#"{{"query":"{marker}","results":[]}}"#);
+        let technical_signal = json!({
+            "marker_reflected_raw": true,
+            "content_type": "application/json; charset=utf-8",
+            "content_type_is_html": false,
+            "path": "/api/search",
+            "parameter": "q",
+            "status": 200,
+        });
+        let hint = "JSON / non-HTML context; undecidable without a client HTML sink".to_string();
+        let triage_context = TriageContext {
+            vuln_class: VulnClass::ReflectedXss,
+            untrusted_snippet: snippet.clone(),
+            technical_signal: technical_signal.clone(),
+            hint: Some(hint.clone()),
+        };
+        let extra = json!({
+            "path": "/api/search",
+            "parameter": "q",
+            "marker": marker,
+            "content_type": "application/json; charset=utf-8",
+            "reason": "exact unescaped inert marker reflected, but Content-Type is not text/html (or absent) — NeedsProof for Val B triage",
+            "triage_context": triage_context,
+            "untrusted_snippet": snippet,
+            "technical_signal": technical_signal,
+            "hint": hint,
+        });
+
+        // Concrete serialized structure Prover will see (keys + nesting).
+        let serialized = serde_json::to_string_pretty(&extra).expect("serialize");
+        assert!(
+            serialized.contains("\"triage_context\""),
+            "extra must nest triage_context:\n{serialized}"
+        );
+        assert!(serialized.contains("\"untrusted_snippet\""));
+        assert!(serialized.contains("\"technical_signal\""));
+        assert!(serialized.contains("\"vuln_class\": \"ReflectedXss\""));
+        assert!(serialized.contains("\"marker_reflected_raw\": true"));
+
+        let round_trip: TriageContext = serde_json::from_value(
+            extra
+                .get("triage_context")
+                .cloned()
+                .expect("triage_context key"),
+        )
+        .expect("triage_context must deserialize as TriageContext with no reshape");
+        assert_eq!(round_trip.vuln_class, VulnClass::ReflectedXss);
+        assert!(round_trip.untrusted_snippet.contains(marker));
+        assert_eq!(
+            round_trip.technical_signal.get("content_type_is_html"),
+            Some(&json!(false))
+        );
     }
 
     #[tokio::test]
