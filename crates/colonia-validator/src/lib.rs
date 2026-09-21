@@ -9,8 +9,9 @@
 //! [`check_exposed_git`]), [`dns_hygiene`] (SPF/DMARC via
 //! `colonia_common::recon_contract::DnsResolve`), [`tls_health`]
 //! (certificate expiry / trust + deprecated TLS versions via reqwest's
-//! rustls `TlsInfo`), and [`unauth_services`] (read-only Redis/Mongo/ES
-//! probes — never write commands).
+//! rustls `TlsInfo`), [`unauth_services`] (read-only Redis/Mongo/ES
+//! probes — never write commands), and Milestone 3 [`check_reflected_xss`]
+//! (inert marker reflection with exact unescaped-angle-bracket confirmation).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -56,6 +57,7 @@ pub use dns_hygiene::{
 pub use fingerprints::DEFAULT_FINGERPRINTS;
 pub use known_paths::check_known_paths;
 pub use path_fingerprints::{DEFAULT_PATH_FINGERPRINTS, PHPMYADMIN_BODY_SIGNATURE};
+pub use reflected_xss::{check_reflected_xss, inert_xss_marker, unescaped_marker_reflected};
 pub use response_hygiene::{
     CORS_PROBE_ORIGIN, OPEN_REDIRECT_PROBE_URL, check_cookie_flags, check_cors,
     check_open_redirect, check_response_hygiene, check_security_headers,

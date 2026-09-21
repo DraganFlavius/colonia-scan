@@ -120,6 +120,15 @@ hand-maintained copy of `q` / `search` / `name` / `message` / `comment` in
 each file would drift. That list is defined **once** in
 `colonia-validator`'s `injection_params::COMMON_INJECTION_PARAM_NAMES` and
 imported by both modules. Markers stay separate; param names do not.
+
+**XSS marker scope (first wave — deliberate):** the inert
+`<colonia-xss-probe-{id}>` marker only confirms that raw `<` / `>` survive
+unescaped in the response body. Attribute-context breakouts that escape
+those characters but leave `"` / `'` unescaped (e.g. `value="{input}"`)
+are **out of scope** for this first mechanism and are documented on
+`colonia-validator::reflected_xss`. No attribute-context marker variant
+is required by this contract wave.
+
 ### Milestone 3 — CVE matching uses existing Finding / Evidence
 
 **Decision: do not hardcode any CVE database's request/response shape into
