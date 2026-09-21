@@ -282,14 +282,44 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         );
     }
 
+    // Prompt 3.6.1 switched VulnerableSoftwareVersion from http-replay to
+    // raw-exchange (banner is headers-only; --replay would DRIFT). The
+    // CLI path must still PASS the default (non-`--replay`) verify for
+    // that class specifically — not only via the all-artifacts loop.
+    let version_artifact = summary
+        .artifacts
+        .iter()
+        .find(|a| a.vuln_class == "VulnerableSoftwareVersion")
+        .expect("pipeline must have written a VulnerableSoftwareVersion artifact");
+    let version_signed = verify_one_artifact(
+        &version_artifact.artifact_json_path,
+        &version_artifact.artifact_sig_path,
+        prover_pub_path.as_path(),
+    );
+    assert_eq!(
+        version_signed.proof_kind, "raw-exchange",
+        "VulnerableSoftwareVersion must be RawExchangeProof-shaped after 3.6.1; \
+         got proof_kind={:?} at {:?}",
+        version_signed.proof_kind, version_artifact.artifact_json_path
+    );
+    assert_eq!(
+        version_signed.finding.vuln_class.name(),
+        "VulnerableSoftwareVersion"
+    );
+
     std::fs::remove_dir_all(&work_dir).ok();
 }
 
 /// Mirrors exactly what `colonia-verify`'s own CLI does by default (no
 /// `--replay`): recompute the evidence hash, verify the internal
 /// signature, verify the detached `.sig` file, verify the caller-supplied
-/// `--pubkey` matches the artifact's own `signer_pubkey`. Asserts PASS.
-fn verify_one_artifact(json_path: &Path, sig_path: &Path, pubkey_path: &Path) {
+/// `--pubkey` matches the artifact's own `signer_pubkey`. Asserts PASS
+/// and returns the verified artifact (so callers can inspect `proof_kind`).
+fn verify_one_artifact(
+    json_path: &Path,
+    sig_path: &Path,
+    pubkey_path: &Path,
+) -> colonia_common::artifact::SignedArtifact {
     let artifact = colonia_verify::verify_artifact(json_path, sig_path, pubkey_path)
         .unwrap_or_else(|err| {
             panic!("colonia-verify must PASS for {json_path:?}, got FAIL: {err}")
@@ -298,4 +328,5 @@ fn verify_one_artifact(json_path: &Path, sig_path: &Path, pubkey_path: &Path) {
         artifact.verify().is_ok(),
         "a colonia-verify PASS must imply SignedArtifact::verify() also succeeds"
     );
+    artifact
 }
