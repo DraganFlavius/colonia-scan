@@ -530,22 +530,24 @@ fi
 echo "[ok] /env-placeholder obvious placeholders"
 
 real_shaped="$(curl -sS --fail "http://localhost:8093/env-real-shaped")"
-if ! grep -Fq 'sk_test_51ColoniaFixtureFAKE' <<<"${real_shaped}"; then
-  echo "/env-real-shaped missing fake Stripe-shaped key:" >&2
+if ! grep -Fq 'API_KEY=sk_test_51COLONIAFIXTURE' <<<"${real_shaped}"; then
+  echo "/env-real-shaped missing single fake Stripe-shaped API_KEY:" >&2
   echo "${real_shaped}" >&2
   exit 1
 fi
-if ! grep -Fq 'sk-coloniaFixtureFAKEnotReal' <<<"${real_shaped}"; then
-  echo "/env-real-shaped missing fake OpenAI-shaped key:" >&2
+if ! grep -Fq 'COLONIAFIXTURE' <<<"${real_shaped}"; then
+  echo "/env-real-shaped missing COLONIAFIXTURE marker:" >&2
   echo "${real_shaped}" >&2
   exit 1
 fi
-if ! grep -Fq 'sk_live_coloniaAmbiguousFixtureONLY' <<<"${real_shaped}"; then
-  echo "/env-real-shaped missing fake API_KEY line:" >&2
+# Exactly one API_KEY= assignment (comments may mention the name; count value lines).
+key_lines="$(grep -c '^API_KEY=' <<<"${real_shaped}" || true)"
+if [[ "${key_lines}" != "1" ]]; then
+  echo "/env-real-shaped must contain exactly one API_KEY= line, got ${key_lines}:" >&2
   echo "${real_shaped}" >&2
   exit 1
 fi
-echo "[ok] /env-real-shaped fake provider-shaped keys (documented fixtures only)"
+echo "[ok] /env-real-shaped single fake Stripe-shaped API_KEY (documented fixture only)"
 
 # 20) Scope sanity: compose file must not reference public scan targets
 compose="${FIXTURE_ROOT}/docker-compose.yml"

@@ -23,7 +23,7 @@ That warning still applies to every Milestone 2 and Milestone 3 service below. T
 | `version-banner-old-host` | python:3.12-alpine | **8090** | `version-banner-old.colonia.test` | Version banner | Trivial page; `Server: Apache/2.4.49 (Unix)` only (CVE-2021-41773 banner). **Does not run Apache.** |
 | `version-banner-current-host` | python:3.12-alpine | **8091** | `version-banner-current.colonia.test` | Version banner (control) | Same pattern; `Server: Apache/2.4.68 (Unix)` (current, unaffected). **Does not run Apache.** |
 | `xss-json-context-host` | python:3.12-alpine | **8092** | `xss-json-context.colonia.test` | XSS context (**ambiguous**, Val B) | `/api/search?q=` returns `application/json` with `q` embedded as a JSON string. `<`/`>` survive unescaped; exploitability is undecidable from the response alone. |
-| `secret-ambiguous-host` | nginx:alpine | **8093** | `secret-ambiguous.colonia.test` | Secret exposure (**ambiguous**, Val B) | `/env-placeholder` (obvious placeholders) vs `/env-real-shaped` (fake but provider-shaped keys). Triage targets, not confirmed secrets. |
+| `secret-ambiguous-host` | nginx:alpine | **8093** | `secret-ambiguous.colonia.test` | Secret exposure (**ambiguous**, Val B) | `/env-placeholder` (obvious placeholders) vs `/env-real-shaped` (one fake Stripe-shaped `API_KEY`). Triage targets, not confirmed secrets. |
 
 DNS hygiene (SPF/DMARC) has no Docker service. `colonia-recon`'s `DnsResolve` / `FakeDnsResolve` already supplies canned TXT records for those tests; live DNS infrastructure is out of scope here.
 
@@ -78,7 +78,7 @@ Expected (Milestone 3):
 - Port 8090: `Server: Apache/2.4.49 (Unix)`
 - Port 8091: `Server: Apache/2.4.68 (Unix)`
 - Port 8092: JSON body containing the raw `q` value (including `<`/`>`) inside a `"query"` string field; `Content-Type: application/json`
-- Port 8093: `/env-placeholder` has `your-key-here` / `CHANGE_ME_IN_PROD`; `/env-real-shaped` has fake Stripe/OpenAI-shaped strings documented below
+- Port 8093: `/env-placeholder` has `your-key-here` / `CHANGE_ME_IN_PROD`; `/env-real-shaped` has a single fake Stripe-shaped `API_KEY` (see below)
 
 Local verification gate (same checks CI should trust):
 
@@ -191,13 +191,13 @@ Two `.env`-shaped files, extending the known-paths pattern:
 | Path | Content intent |
 |------|----------------|
 | `/env-placeholder` | Obvious placeholders: `API_KEY=your-key-here`, `API_KEY=CHANGE_ME_IN_PROD`. A human would immediately recognize these as not real credentials. |
-| `/env-real-shaped` | **Fake** values shaped like common provider keys (Stripe `sk_test_` / `sk_live_` and OpenAI `sk-` prefixes + long base62-ish bodies). **Not real secrets.** Documented here so scanners and humans know they are fixture inventions. A naive scan might flag them; Val B triage should not treat them as confirmed live credentials. |
+| `/env-real-shaped` | **One** fake Stripe-shaped `API_KEY` (`sk_test_…` + random-looking body with an embedded `COLONIAFIXTURE` marker). **Not a real secret.** A naive scan might flag it; Val B triage should not treat it as a confirmed live credential. Single value on purpose so triage has one unambiguous candidate per ambiguous case. |
 
-Example fake shapes on `/env-real-shaped` (invented for this fixture only):
+Exact line served on `/env-real-shaped` (invented for this fixture only):
 
-- `STRIPE_API_KEY=sk_test_51ColoniaFixtureFAKE000000000000000ABCDEFGHIJKLMNOPqr`
-- `OPENAI_API_KEY=sk-coloniaFixtureFAKEnotReal000000000000000000000000000000abcd`
-- `API_KEY=sk_live_coloniaAmbiguousFixtureONLY_notARealCredential_abc123XYZ789`
+```
+API_KEY=sk_test_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8
+```
 
 ## Hostnames
 
