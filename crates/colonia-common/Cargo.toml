@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Shared types for the Colonia pipeline: scope tokens, findings, proof/artifact types, and the recon/validator trait contracts every other crate is built against."
+description = "Shared types for the Colonia pipeline: scope tokens, findings, proof/artifact types, recon/validator trait contracts, and Val B triage contracts (optional OpenAI client behind feature openai-triage)."
 
 [dependencies]
 serde = { workspace = true }
@@ -17,8 +17,8 @@ sha2 = { workspace = true }
 # `rand_core` is layered on top of the workspace-pinned ed25519-dalek only to
 # enable `SigningKey::generate` for the dev/test keygen helper below.
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
-# Makes `recon_contract::DnsResolve` dyn-safe (`Box<dyn DnsResolve>`) despite
-# its methods being `async fn`. See that module's doc comment for why.
+# Makes `recon_contract::DnsResolve` / `triage_contract::TriageEngine` dyn-safe
+# (`Box<dyn …>`) despite async methods. See those modules' doc comments.
 async-trait = { workspace = true }
 # Not a workspace dependency: used *only* by `scope::generate_dev_keypair`
 # (test/Milestone-1-dev helper). ed25519-dalek's `rand_core` feature needs an
@@ -26,18 +26,24 @@ async-trait = { workspace = true }
 # documented, cryptographically-appropriate way to get one, without pulling
 # in raw OS-entropy plumbing just for a throwaway dev keypair.
 rand = "0.10"
+# Optional: only the live OpenAI triage client (`openai_triage`) needs these.
+reqwest = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-# Self dev-dependency trick: this turns the `test-support` feature on for
-# every test binary built from *this* crate (unit tests, doctests) without
-# turning it on for anyone who depends on `colonia-common` normally. See the
-# `test-support` feature below.
-colonia-common = { path = ".", features = ["test-support"] }
+wiremock = { workspace = true }
+# Self dev-dependency trick: this turns the `test-support` + `openai-triage`
+# features on for every test binary built from *this* crate without turning
+# them on for normal dependents. See features below.
+colonia-common = { path = ".", features = ["test-support", "openai-triage"] }
 
 [features]
 default = []
-# Exposes `recon_contract::FakeDnsResolve`, a canned `DnsResolve`
-# implementation, so downstream crates (and their tests) don't each
-# reimplement a slightly-different fake resolver.
+# Exposes `recon_contract::FakeDnsResolve` and `triage_contract::FakeTriageEngine`
+# so downstream crates (and their tests) don't each reimplement slightly
+# different fakes.
 test-support = []
+# Live OpenAI Chat Completions Structured Outputs client (`openai_triage`).
+# Pulls `reqwest` + `tracing`. Enable from validator/cli when wiring Val B.
+openai-triage = ["dep:reqwest", "dep:tracing"]

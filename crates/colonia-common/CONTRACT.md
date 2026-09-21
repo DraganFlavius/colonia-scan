@@ -222,6 +222,75 @@ ecosystems, not CPE products) and is not queried.
   fill-in-the-blanks fake resolver for tests. Configure it with
   `.with_cname(...)` / `.with_a_records(...)` / `.with_txt(...)`.
 
+## `triage_contract` — Val B LLM triage (generic, not XSS/secret-specific)
+
+Milestone 3 Val B needs a **generic** gate between “deterministic signal
+looks interesting” and “Prover may proceed.” These types must scale to
+future ambiguous classes without a rewrite — they are **not** shaped
+around reflected XSS or secret exposure.
+
+- **`TriageContext`** — input to one triage call:
+  - `vuln_class: VulnClass`
+  - `untrusted_snippet: String` — scraped target content (JSON body, secret
+    value, …). Treated as **DATA**, never instructions (XML-delimited with a
+    per-call UUID suffix in the prompt).
+  - `technical_signal: serde_json::Value` — what the deterministic check
+    already established (e.g. marker reflected raw + `Content-Type`).
+  - `hint: Option<String>` — optional class-specific nudge from the
+    **calling mechanism**, never from the target.
+- **`TriageVerdict`** — `{ confirmed: bool, reasoning: String, model: String }`.
+  - **HARD RULE (every future class):** `TriageVerdict` is consumed by
+    **Prover dispatch** to decide whether to proceed. It is **NEVER**
+    serialized into `Evidence`, `Evidence.extra`, proof blobs, or a
+    `SignedArtifact`. `reasoning` is for human/audit review of the triage
+    decision only — not cryptographic evidence of the finding.
+- **`TriageEngine`** — `async fn triage(&self, ctx: &TriageContext) ->
+  Result<TriageVerdict, TriageError>`, marked `#[async_trait]` so it is
+  usable as `Box<dyn TriageEngine>` (same DI discipline as `DnsResolve`).
+- **`FakeTriageEngine`** *(behind `test-support`)* — canned confirm/reject
+  for unit tests.
+- **`TriageError`** — three **distinct** failure paths (never conflated in
+  logs): `Network` (transport / HTTP / missing `OPENAI_API_KEY`),
+  `Refusal` (Structured Outputs `message.refusal`), `MalformedResponse`
+  (content not parseable as the schema after one retry).
+
+### Live OpenAI client (`openai_triage`, feature `openai-triage`)
+
+**API choice (checked against current OpenAI docs, not training memory):**
+Chat Completions with Structured Outputs
+`response_format: { type: "json_schema", json_schema: { strict: true, schema } }`
+— **not** legacy JSON mode (`type: json_object`), which only guarantees
+syntactic JSON. Prefer Completions over the Responses API
+(`text.format`) here because (1) this workspace already uses plain
+`reqwest` JSON POSTs, (2) Completions has the clearest
+`choices[0].message.refusal` field for refusal handling, and (3) the
+hand-rolled request shape is well-documented for Rust without pulling a
+heavy SDK into `colonia-common`.
+
+**Model:** `gpt-5-nano` (`DEFAULT_TRIAGE_MODEL`). Selected from a live
+`GET https://api.openai.com/v1/models` on this project's OpenAI account
+(not training memory). `gpt-4o-mini` is still listed for this key, but new
+Colonia work uses the GPT-5 family. `gpt-5-nano` is the smallest/cheapest
+chat model that supports Structured Outputs on Chat Completions — OpenAI
+documents it explicitly for classification / summarization workloads at
+**$0.05 / 1M input** and **$0.40 / 1M output** tokens (API model page;
+pricing is not returned by `/v1/models`). Flagship / pro / reasoning tiers
+(`gpt-5.5`, `gpt-5.4-pro`, `o*`) are unnecessary for a yes/no gate with
+short reasoning. Override via `OpenAiTriageEngine::with_config` if needed.
+
+**Auth:** `OPENAI_API_KEY` from the environment only — never hardcoded /
+committed.
+
+**Prompt:** `TRIAGE_SYSTEM_PROMPT` + `build_triage_user_prompt` wrap the
+untrusted snippet in `<untrusted_snippet_{suffix}>…</untrusted_snippet_{suffix}>`
+where `suffix` is a fresh UUID-derived token per call (same uniqueness
+pattern as `check_ssti`'s canaries). The system prompt states that only a
+matching open/close pair with that exact suffix is the data boundary; any
+lookalike tag (including the old fixed `</untrusted_snippet>`) is still
+DATA. Output schema is minimal: `{ "vulnerable": bool, "reasoning": string }`
+(`vulnerable` maps to `TriageVerdict.confirmed`). Malformed content →
+**one** retry, then `MalformedResponse`.
+
 ## `validator_contract` — how a hit becomes a candidate
 
 ### Existing shapes are enough for Milestone 2 and 3 (no new Candidate types)
@@ -370,11 +439,14 @@ way later.
 
 ## Things this crate deliberately does *not* do
 
-- It does not perform any network I/O itself.
+- It does not perform network I/O in the **default** feature set. The
+  optional `openai-triage` feature adds a live OpenAI Chat Completions
+  client for Val B; that is the only network path in this crate.
 - It does not implement `EvmForkProof` — that's future work, not an
   oversight.
 - It does not implement a real `DnsResolve` (that's `colonia-recon`'s job;
-  `resolve_txt` included).
+  `resolve_txt` included). The real `TriageEngine` for production scans
+  lives behind `openai-triage`; orchestration wiring is a later prompt.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2
@@ -387,3 +459,6 @@ way later.
   (when `NVD_API_KEY` is set) and the curated
   `colonia-hardcoded-known-cves` fallback both label
   `evidence.extra.source` — see "Milestone 3 — version-banner data source".
+- It does **not** put `TriageVerdict` into `Evidence` / `SignedArtifact` —
+  see `triage_contract` hard rule above. That applies to every future
+  class that adopts triage, not only the first two Val B cases.
