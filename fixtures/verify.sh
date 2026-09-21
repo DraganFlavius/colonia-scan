@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local verification gate for Colonia Milestone 1 + 2 fixtures.
+# Local verification gate for Colonia Milestone 1 + 2 + 3 fixtures.
 # Does not scan any third-party or public internet targets.
 set -euo pipefail
 
@@ -86,6 +86,12 @@ assert_git_attr "fixtures/known-paths/__eol_canary.html" text set
 assert_git_attr "fixtures/known-paths/__eol_canary.html" eol lf
 assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" text set
 assert_git_attr "fixtures/known-paths/listing/__eol_canary.txt" eol lf
+assert_git_attr "fixtures/xss/__eol_canary.py" text set
+assert_git_attr "fixtures/xss/__eol_canary.py" eol lf
+assert_git_attr "fixtures/ssti/__eol_canary.py" text set
+assert_git_attr "fixtures/ssti/__eol_canary.py" eol lf
+assert_git_attr "fixtures/version-banner/__eol_canary.py" text set
+assert_git_attr "fixtures/version-banner/__eol_canary.py" eol lf
 # phpMyAdmin capture stays binary even though it lives under known-paths/**
 assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
 echo "[ok] .gitattributes directory globs apply to new files"
@@ -109,7 +115,14 @@ wait_for_https_insecure "https://localhost:8543/" 15
 wait_for_cmd 30 "${COMPOSE[@]}" exec -T unauth-redis-host redis-cli PING
 # Mongo's first boot (WiredTiger + image pull) is slower than nginx.
 wait_for_cmd 90 "${COMPOSE[@]}" exec -T unauth-mongo-host mongosh --quiet --eval 'db.runCommand({ping:1}).ok'
-echo "[ok] fixture HTTP + HTTPS(self-signed) + Redis + Mongo readiness"
+# Milestone 3 — first boot may include image builds for Python/Flask.
+wait_for_http "http://localhost:8086/search?q=ready" 60
+wait_for_http "http://localhost:8087/search?q=ready" 60
+wait_for_http "http://localhost:8088/greet?name=ready" 90
+wait_for_http "http://localhost:8089/greet?name=ready" 90
+wait_for_http "http://localhost:8090/" 60
+wait_for_http "http://localhost:8091/" 60
+echo "[ok] fixture HTTP + HTTPS(self-signed) + Redis + Mongo + M3 readiness"
 
 # 3) Exposed .git HEAD
 head="$(curl -sS --fail "http://localhost:8081/.git/HEAD")"
@@ -394,7 +407,81 @@ if [[ "${mongo_users}" != "0" ]]; then
 fi
 echo "[ok] unauth mongo ping + zero authenticated users"
 
-# 12) Scope sanity: compose file must not reference public scan targets
+# 12) XSS good host: HTML-escapes q
+xss_probe='<script>alert(1)</script>'
+xss_good="$(curl -sS --fail --get --data-urlencode "q=${xss_probe}" "http://localhost:8086/search")"
+if grep -Fq "${xss_probe}" <<<"${xss_good}"; then
+  echo "xss-good-host echoed raw <script> (must HTML-escape):" >&2
+  echo "${xss_good}" >&2
+  exit 1
+fi
+if ! grep -Fq '&lt;script&gt;alert(1)&lt;/script&gt;' <<<"${xss_good}"; then
+  echo "xss-good-host missing escaped script marker:" >&2
+  echo "${xss_good}" >&2
+  exit 1
+fi
+echo "[ok] xss-good-host HTML-escapes q"
+
+# 13) XSS bad host: raw echo of q into HTML body
+xss_bad="$(curl -sS --fail --get --data-urlencode "q=${xss_probe}" "http://localhost:8087/search")"
+if ! grep -Fq "${xss_probe}" <<<"${xss_bad}"; then
+  echo "xss-bad-host did not echo raw q:" >&2
+  echo "${xss_bad}" >&2
+  exit 1
+fi
+if grep -Fq '&lt;script&gt;' <<<"${xss_bad}"; then
+  echo "xss-bad-host unexpectedly HTML-escaped q:" >&2
+  echo "${xss_bad}" >&2
+  exit 1
+fi
+echo "[ok] xss-bad-host echoes q unescaped"
+
+# 14) SSTI vulnerable: {{7*7}} must evaluate to 49 (CWE-1336 lab only)
+ssti_vuln="$(curl -sS --fail --get --data-urlencode 'name={{7*7}}' "http://localhost:8088/greet")"
+if ! grep -Fq 'Hello 49' <<<"${ssti_vuln}"; then
+  echo "ssti-vulnerable-host did not evaluate {{7*7}} to 49:" >&2
+  echo "${ssti_vuln}" >&2
+  exit 1
+fi
+if grep -Fq '{{7*7}}' <<<"${ssti_vuln}"; then
+  echo "ssti-vulnerable-host left {{7*7}} literal (expected evaluation):" >&2
+  echo "${ssti_vuln}" >&2
+  exit 1
+fi
+echo "[ok] ssti-vulnerable-host evaluates {{7*7}} → 49"
+
+# 15) SSTI safe: {{7*7}} must render literally, never as 49
+ssti_safe="$(curl -sS --fail --get --data-urlencode 'name={{7*7}}' "http://localhost:8089/greet")"
+if ! grep -Fq 'Hello {{7*7}}' <<<"${ssti_safe}"; then
+  echo "ssti-safe-host did not render {{7*7}} literally:" >&2
+  echo "${ssti_safe}" >&2
+  exit 1
+fi
+if grep -Fq 'Hello 49' <<<"${ssti_safe}"; then
+  echo "ssti-safe-host evaluated {{7*7}} (must not):" >&2
+  echo "${ssti_safe}" >&2
+  exit 1
+fi
+echo "[ok] ssti-safe-host renders {{7*7}} literally"
+
+# 16) Version banners — Server: header only (not real Apache)
+old_hdrs="$(headers "http://localhost:8090/")"
+if ! grep -qi '^Server: Apache/2\.4\.49 (Unix)$' <<<"${old_hdrs}"; then
+  echo "version-banner-old-host missing Server: Apache/2.4.49 (Unix):" >&2
+  echo "${old_hdrs}" >&2
+  exit 1
+fi
+echo "[ok] version-banner-old-host Server: Apache/2.4.49 (Unix) (CVE-2021-41773 banner)"
+
+cur_hdrs="$(headers "http://localhost:8091/")"
+if ! grep -qi '^Server: Apache/2\.4\.68 (Unix)$' <<<"${cur_hdrs}"; then
+  echo "version-banner-current-host missing Server: Apache/2.4.68 (Unix):" >&2
+  echo "${cur_hdrs}" >&2
+  exit 1
+fi
+echo "[ok] version-banner-current-host Server: Apache/2.4.68 (Unix)"
+
+# 17) Scope sanity: compose file must not reference public scan targets
 compose="${FIXTURE_ROOT}/docker-compose.yml"
 for f in hackthebox tryhackme bugcrowd hackerone; do
   if grep -qi "${f}" "${compose}"; then

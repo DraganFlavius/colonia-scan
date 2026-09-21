@@ -1,0 +1,22 @@
+# Version-banner fixture provenance
+#
+# These hosts do NOT run Apache HTTP Server. They only set a custom
+# `Server:` response header so Colonia can test banner extraction and
+# CVE matching without ever executing vulnerable software, even locally.
+#
+# Old banner (port 8090):
+#   Server: Apache/2.4.49 (Unix)
+#   Real CVE: CVE-2021-41773 (path traversal / RCE in Apache HTTP Server
+#   2.4.49). NVD: https://nvd.nist.gov/vuln/detail/CVE-2021-41773
+#   Apache advisory: https://httpd.apache.org/security/vulnerabilities_24.html
+#   Observed real Server header shape from public write-ups of that CVE:
+#   `Server: Apache/2.4.49 (Unix)`.
+#
+# Current banner (port 8091):
+#   Server: Apache/2.4.68 (Unix)
+#   Apache httpd 2.4.68 was released 2026-06-08 (2.4.x STATUS). It is
+#   unaffected by CVE-2021-41773 (that issue was fixed in 2.4.51; incomplete
+#   fix in 2.4.50 tracked as CVE-2021-42013). The fixture uses a real,
+#   current stable version string — not an invented one.
+#
+# Captured for the Colonia fixture set on 2026-09-21.

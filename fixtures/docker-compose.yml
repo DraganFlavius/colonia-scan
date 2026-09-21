@@ -1,4 +1,4 @@
-# Colonia Milestone 1 + 2 — local-only deliberately vulnerable fixtures.
+# Colonia Milestone 1 + 2 + 3 — local-only deliberately vulnerable fixtures.
 # Do not publish these ports beyond the developer machine / CI runner network.
 services:
   vulnerable-git-host:
@@ -105,4 +105,82 @@ services:
     command: ["mongod", "--bind_ip_all"]
     ports:
       - "27018:27017"
+    restart: unless-stopped
+
+  # ---- Milestone 3: XSS reflection (escaped vs raw) ----
+  # Minimal Python servers — nginx cannot HTML-escape $arg_q without
+  # extra modules. Same trivial page shell; only escaping differs.
+  xss-good-host:
+    build:
+      context: ./xss
+    container_name: colonia-xss-good-host
+    environment:
+      MODE: good
+      PORT: "8080"
+    ports:
+      - "8086:8080"
+    restart: unless-stopped
+
+  xss-bad-host:
+    build:
+      context: ./xss
+    container_name: colonia-xss-bad-host
+    environment:
+      MODE: bad
+      PORT: "8080"
+    ports:
+      - "8087:8080"
+    restart: unless-stopped
+
+  # ---- Milestone 3: SSTI (CWE-1336) — first fixture with app logic ----
+  # INTENTIONAL textbook Jinja2 SSTI on 8088. Safe parameterized twin on
+  # 8089. See fixtures/ssti/Dockerfile comments: Colonia must only send
+  # safe arithmetic markers (e.g. {{7*7}}), never real exploit payloads.
+  ssti-vulnerable-host:
+    build:
+      context: ./ssti
+    container_name: colonia-ssti-vulnerable-host
+    environment:
+      MODE: vulnerable
+      PORT: "8080"
+    ports:
+      - "8088:8080"
+    restart: unless-stopped
+
+  ssti-safe-host:
+    build:
+      context: ./ssti
+    container_name: colonia-ssti-safe-host
+    environment:
+      MODE: safe
+      PORT: "8080"
+    ports:
+      - "8089:8080"
+    restart: unless-stopped
+
+  # ---- Milestone 3: version banners (Server: header only) ----
+  # Does NOT run Apache. Advertises a real CVE'd banner vs a current one
+  # so fingerprint/CVE matching can be tested without vulnerable software.
+  # Old: Apache/2.4.49 (Unix) — CVE-2021-41773. Current: Apache/2.4.68.
+  # See fixtures/version-banner/SOURCE.txt.
+  version-banner-old-host:
+    build:
+      context: ./version-banner
+    container_name: colonia-version-banner-old-host
+    environment:
+      SERVER_BANNER: "Apache/2.4.49 (Unix)"
+      PORT: "8080"
+    ports:
+      - "8090:8080"
+    restart: unless-stopped
+
+  version-banner-current-host:
+    build:
+      context: ./version-banner
+    container_name: colonia-version-banner-current-host
+    environment:
+      SERVER_BANNER: "Apache/2.4.68 (Unix)"
+      PORT: "8080"
+    ports:
+      - "8091:8080"
     restart: unless-stopped
