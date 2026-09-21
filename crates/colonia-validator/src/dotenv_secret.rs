@@ -1,13 +1,23 @@
-//! Classification helpers for dotenv-shaped `ExposedSecretFile` hits (Val B).
+//! Classification helpers for dotenv-shaped [`VulnClass::ExposedSecretFile`]
+//! hits inside [`crate::check_known_paths`] only.
 //!
-//! The known-path layer still only confirms that an exposure *exists*
-//! (status and body markers). For secret *values*, it does **not** decide
-//! "real vs fake" fully — that is triage's job. It only routes:
+//! # Confidence boundary (Val B)
+//! After a dotenv fingerprint matches, this module inspects captured
+//! assignment *values* (e.g. following `API_KEY=`). It is **not** a full
+//! "is this a real secret?" oracle — it only routes:
 //!
-//! - obvious placeholders → [`Confidence::NeedsProof`]
-//! - provider-shaped strings (e.g. `sk_test_…`) → [`NeedsProof`] ("needs a
-//!   closer look")
-//! - otherwise → [`Confidence::Confirmed`] (Val A's unambiguous dummy `.env`)
+//! | Value shape | Confidence | Why |
+//! |---|---|---|
+//! | Obvious placeholder needles (see [`DOTENV_PLACEHOLDER_NEEDLES`]) | [`Confidence::NeedsProof`] | Ambiguous / documentation junk — triage decides reject vs keep |
+//! | Explicitly lower-stakes / test-mode provider prefixes (see [`DOTENV_TEST_MODE_PREFIXES`]) | [`NeedsProof`] | Looks credential-shaped but is test-mode — worth a closer look, not auto-confirmed |
+//! | Live / production-shaped provider prefixes (see [`DOTENV_LIVE_PROVIDER_PREFIXES`]) with **no** placeholder needle | [`Confidence::Confirmed`] | High-confidence exposure of a live-looking credential — not "ambiguous" |
+//! | Everything else (e.g. Val A `dummy-not-real-12345`) | [`Confirmed`] | Unambiguous non-placeholder dummy; no triage escalation |
+//!
+//! **Backwards on purpose vs an earlier draft that sent every provider
+//! prefix (including `sk_live_`) to NeedsProof.** Live-shaped values with
+//! no placeholder signal are *not* ambiguous — they are the high-confidence
+//! case. NeedsProof is reserved for genuine ambiguity (placeholders and
+//! test-mode prefixes).
 
 use colonia_common::finding::VulnClass;
 use colonia_common::triage_contract::TriageContext;
@@ -15,17 +25,11 @@ use colonia_common::validator_contract::Confidence;
 use serde_json::{Value, json};
 
 /// Case-insensitive substrings that mark an assignment value as an obvious
-/// documentation / template placeholder — not a recoverable live secret.
+/// documentation / template placeholder.
 ///
-/// Curated short list (deliberately NOT a full "is this a secret?" oracle):
-/// - `your-` / `your_` — `your-key-here`, `your_api_key`
-/// - `changeme` / `change_me` — `CHANGE_ME_IN_PROD`, `changeme`
-/// - `xxx` — classic mask filler
-/// - `example` / `sample` — docs samples
-/// - `placeholder` / `insert_` / `replace_me` / `todo`
-///
+/// Curated short list (deliberately NOT a full "is this a secret?" oracle).
 /// Intentionally **omitted**: `dummy`, `not-real` — Val A's unambiguous
-/// fixture uses `dummy-not-real-12345` and must stay `Confirmed`.
+/// fixture uses `dummy-not-real-12345` and must stay [`Confidence::Confirmed`].
 pub const DOTENV_PLACEHOLDER_NEEDLES: &[&str] = &[
     "your-",
     "your_",
@@ -40,14 +44,21 @@ pub const DOTENV_PLACEHOLDER_NEEDLES: &[&str] = &[
     "todo",
 ];
 
-/// Prefixes that look like provider credentials. Matching one means "ambiguous
-/// enough for triage," not "confirmed live secret."
-pub const DOTENV_PROVIDER_SHAPED_PREFIXES: &[&str] = &[
-    "sk_test_",
+/// Provider prefixes that are explicitly **test-mode / lower-stakes**.
+/// Matching one (and no placeholder needle) → [`Confidence::NeedsProof`].
+///
+/// These look credential-shaped but are not production live keys; triage
+/// should take a closer look rather than auto-confirming.
+pub const DOTENV_TEST_MODE_PREFIXES: &[&str] = &["sk_test_", "pk_test_", "rk_test_"];
+
+/// Provider prefixes that look like **live / production** credentials.
+/// Matching one with **no** placeholder needle → [`Confidence::Confirmed`]
+/// (high confidence). These are documented so the boundary is explicit;
+/// they are **not** consulted by the NeedsProof path.
+pub const DOTENV_LIVE_PROVIDER_PREFIXES: &[&str] = &[
     "sk_live_",
     "rk_live_",
     "pk_live_",
-    "pk_test_",
     "AKIA",
     "ASIA",
     "ghp_",
@@ -59,7 +70,7 @@ pub const DOTENV_PROVIDER_SHAPED_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
-/// Assignment keys whose values we inspect for placeholder / provider shape.
+/// Assignment keys whose values we inspect for placeholder / test-mode shape.
 const SECRET_ASSIGNMENT_KEYS: &[&str] = &[
     "API_KEY",
     "SECRET",
@@ -118,6 +129,12 @@ fn is_secret_assignment_key(key: &str) -> bool {
         || upper.ends_with("_PASSWORD")
 }
 
+fn value_has_prefix(value: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+    })
+}
+
 /// `true` when `value` matches a curated placeholder needle.
 pub fn value_looks_like_placeholder(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
@@ -126,23 +143,28 @@ pub fn value_looks_like_placeholder(value: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// `true` when `value` starts with a curated provider-shaped prefix.
-pub fn value_looks_provider_shaped(value: &str) -> bool {
-    DOTENV_PROVIDER_SHAPED_PREFIXES.iter().any(|prefix| {
-        value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
-    })
+/// `true` when `value` starts with a curated **test-mode** provider prefix.
+pub fn value_looks_test_mode(value: &str) -> bool {
+    value_has_prefix(value, DOTENV_TEST_MODE_PREFIXES)
+}
+
+/// `true` when `value` starts with a curated **live / production** provider prefix.
+pub fn value_looks_live_provider(value: &str) -> bool {
+    value_has_prefix(value, DOTENV_LIVE_PROVIDER_PREFIXES)
 }
 
 /// Why an `ExposedSecretFile` dotenv hit was routed to NeedsProof (if so).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DotenvAmbiguityReason {
     PlaceholderValue,
-    ProviderShapedValue,
+    /// Test-mode / lower-stakes provider prefix (e.g. `sk_test_`), not live.
+    TestModeProviderPrefix,
 }
 
 /// Classify confidence for an `ExposedSecretFile` body after fingerprints matched.
 ///
-/// Does **not** auto-dismiss placeholders — it escalates them to triage.
+/// See the module-level confidence boundary table. Placeholder wins over
+/// provider shape when both could apply.
 pub fn classify_dotenv_secret_exposure(
     body: &str,
 ) -> (
@@ -161,15 +183,18 @@ pub fn classify_dotenv_secret_exposure(
             captured,
         );
     }
-    if captured
-        .iter()
-        .any(|a| value_looks_provider_shaped(&a.value))
-    {
+    if captured.iter().any(|a| value_looks_test_mode(&a.value)) {
         return (
             Confidence::NeedsProof,
-            Some(DotenvAmbiguityReason::ProviderShapedValue),
+            Some(DotenvAmbiguityReason::TestModeProviderPrefix),
             captured,
         );
+    }
+    // Live / production-shaped prefixes (and everything else, including Val A
+    // dummy) → Confirmed. Explicit live check documents the boundary: these
+    // are high-confidence exposures, not ambiguous triage fodder.
+    if captured.iter().any(|a| value_looks_live_provider(&a.value)) {
+        return (Confidence::Confirmed, None, captured);
     }
     (Confidence::Confirmed, None, captured)
 }
@@ -194,14 +219,14 @@ pub fn dotenv_triage_context(
     };
     let reason_label = match reason {
         DotenvAmbiguityReason::PlaceholderValue => "placeholder_value",
-        DotenvAmbiguityReason::ProviderShapedValue => "provider_shaped_value",
+        DotenvAmbiguityReason::TestModeProviderPrefix => "test_mode_provider_prefix",
     };
     let hint = match reason {
         DotenvAmbiguityReason::PlaceholderValue => {
             "Captured assignment looks like a documentation placeholder; triage should reject unless a live credential is also present"
         }
-        DotenvAmbiguityReason::ProviderShapedValue => {
-            "Captured assignment is provider-shaped; triage must decide confirm vs reject — validator does not auto-confirm"
+        DotenvAmbiguityReason::TestModeProviderPrefix => {
+            "Captured assignment uses a test-mode provider prefix; triage should decide confirm vs reject — validator does not auto-confirm test keys"
         }
     };
     let technical_signal = json!({
@@ -249,15 +274,24 @@ mod tests {
     }
 
     #[test]
-    fn provider_shaped_matches_stripe_test_prefix() {
-        assert!(value_looks_provider_shaped(
+    fn test_mode_vs_live_prefix_split() {
+        assert!(value_looks_test_mode(
             "sk_test_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8"
         ));
-        assert!(!value_looks_provider_shaped("dummy-not-real-12345"));
+        assert!(!value_looks_live_provider(
+            "sk_test_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8"
+        ));
+        assert!(value_looks_live_provider(
+            "sk_live_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8"
+        ));
+        assert!(!value_looks_test_mode(
+            "sk_live_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8"
+        ));
+        assert!(!value_looks_test_mode("dummy-not-real-12345"));
     }
 
     #[test]
-    fn classify_val_a_dummy_confirmed_placeholder_and_stripe_need_proof() {
+    fn classify_placeholder_and_test_mode_need_proof_live_and_val_a_confirmed() {
         let (c, r, _) = classify_dotenv_secret_exposure(
             "APP_ENV=local\nAPI_KEY=dummy-not-real-12345\nDATABASE_URL=postgres://x\n",
         );
@@ -275,6 +309,66 @@ mod tests {
             "API_KEY=sk_test_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8\n",
         );
         assert_eq!(c, Confidence::NeedsProof);
-        assert_eq!(r, Some(DotenvAmbiguityReason::ProviderShapedValue));
+        assert_eq!(r, Some(DotenvAmbiguityReason::TestModeProviderPrefix));
+
+        let (c, r, _) = classify_dotenv_secret_exposure(
+            "API_KEY=sk_live_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8\n",
+        );
+        assert_eq!(
+            c,
+            Confidence::Confirmed,
+            "live-shaped non-placeholder must be Confirmed, not NeedsProof"
+        );
+        assert!(r.is_none());
+    }
+
+    #[test]
+    fn needs_proof_extra_triage_context_round_trips_without_rename() {
+        // Same shape `check_known_paths` writes into evidence.extra for
+        // NeedsProof — Prover must deserialize `triage_context` as
+        // TriageContext with zero field renaming (Prompt B3.1 / B0.1).
+        let captured = [CapturedAssignment {
+            key: "API_KEY".into(),
+            value: "your-key-here".into(),
+        }];
+        let triage = dotenv_triage_context(
+            "/env-placeholder",
+            "API_KEY=your-key-here\n",
+            &captured,
+            DotenvAmbiguityReason::PlaceholderValue,
+            None,
+            200,
+        );
+        let base = json!({
+            "path": "/env-placeholder",
+            "service_name": "dotenv-ambiguous-placeholder",
+            "http_status": 200,
+        });
+        let extra = merge_needs_proof_extra(base, &triage);
+
+        let serialized = serde_json::to_string_pretty(&extra).expect("serialize");
+        assert!(
+            serialized.contains("\"triage_context\""),
+            "extra must nest triage_context:\n{serialized}"
+        );
+        assert!(serialized.contains("\"untrusted_snippet\""));
+        assert!(serialized.contains("\"technical_signal\""));
+        assert!(serialized.contains("\"vuln_class\": \"ExposedSecretFile\""));
+        assert!(serialized.contains("\"ambiguity\": \"placeholder_value\""));
+
+        let round_trip: TriageContext = serde_json::from_value(
+            extra
+                .get("triage_context")
+                .cloned()
+                .expect("triage_context key"),
+        )
+        .expect("triage_context must deserialize as TriageContext with no reshape");
+        assert_eq!(round_trip.vuln_class, VulnClass::ExposedSecretFile);
+        assert!(round_trip.untrusted_snippet.contains("your-key-here"));
+        assert_eq!(
+            round_trip.technical_signal.get("ambiguity"),
+            Some(&json!("placeholder_value"))
+        );
+        assert_eq!(round_trip.hint, triage.hint);
     }
 }

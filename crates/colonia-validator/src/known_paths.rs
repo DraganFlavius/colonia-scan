@@ -83,10 +83,10 @@ pub async fn check_known_paths(
             }),
         });
 
-        // ExposedSecretFile: fingerprint confirms exposure exists. Ambiguous
-        // assignment *values* (placeholders / provider-shaped) escalate to
-        // NeedsProof + TriageContext — they are not auto-confirmed and not
-        // auto-dismissed. Unambiguous dummy keys (Val A `/.env`) stay Confirmed.
+        // ExposedSecretFile only: fingerprint confirms exposure exists.
+        // Placeholders and test-mode prefixes → NeedsProof + TriageContext.
+        // Live-shaped (no placeholder) and Val A dummy → Confirmed.
+        // Other known-path classes never enter value classification.
         let (confidence, extra) = if fp.vuln_class == VulnClass::ExposedSecretFile {
             let (confidence, reason, captured) =
                 classify_dotenv_secret_exposure(&body_for_evidence);
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(
             candidates[0].confidence,
             Confidence::NeedsProof,
-            "provider-shaped fake must be NeedsProof at this layer — triage decides confirm/reject"
+            "sk_test_ (test-mode) must be NeedsProof — live sk_live_ would be Confirmed"
         );
 
         let extra = &candidates[0].finding_draft.evidence.extra;
@@ -582,12 +582,52 @@ mod tests {
         .expect("triage_context deserializes");
         assert!(
             ctx.untrusted_snippet.contains("sk_test_51COLONIAFIXTURE"),
-            "snippet must carry the captured provider-shaped value, got {:?}",
+            "snippet must carry the captured test-mode value, got {:?}",
             ctx.untrusted_snippet
         );
         assert_eq!(
             ctx.technical_signal.get("ambiguity"),
-            Some(&json!("provider_shaped_value"))
+            Some(&json!("test_mode_provider_prefix"))
+        );
+    }
+
+    #[tokio::test]
+    async fn dotenv_live_shaped_value_is_confirmed_not_needs_proof() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.env"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "APP_ENV=local\nAPI_KEY=sk_live_51COLONIAFIXTUREm9Kx7Wp2Qn4Rv8Ty6Hb3Jc5Lf1Gd0Sa9UeZq4Ni8\nDATABASE_URL=postgres://x\n",
+            ))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = Client::new();
+        let only_env: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/.env")
+            .collect();
+
+        let candidates = check_known_paths(&host, &http, &token, &only_env)
+            .await
+            .expect("request should succeed");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].confidence,
+            Confidence::Confirmed,
+            "live-shaped non-placeholder must be Confirmed with high confidence"
+        );
+        assert!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("triage_context")
+                .is_none(),
+            "Confirmed live-shaped dotenv must not attach triage_context"
         );
     }
 
@@ -616,14 +656,24 @@ mod tests {
             paths_of(&candidates)
         );
         for c in &candidates {
+            let path = c
+                .finding_draft
+                .evidence
+                .extra
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            eprintln!(
+                "live secret-ambiguous {path}: confidence={:?} class={:?}",
+                c.confidence, c.finding_draft.vuln_class
+            );
             assert_eq!(c.finding_draft.vuln_class, VulnClass::ExposedSecretFile);
             assert_eq!(
                 c.confidence,
                 Confidence::NeedsProof,
-                "path {:?} must be NeedsProof",
-                c.finding_draft.evidence.extra.get("path")
+                "path {path} must be NeedsProof"
             );
-            let _: TriageContext = serde_json::from_value(
+            let ctx: TriageContext = serde_json::from_value(
                 c.finding_draft
                     .evidence
                     .extra
@@ -631,7 +681,26 @@ mod tests {
                     .cloned()
                     .expect("triage_context"),
             )
-            .expect("triage_context deserializes");
+            .expect("triage_context deserializes with no reshape");
+            assert_eq!(ctx.vuln_class, VulnClass::ExposedSecretFile);
+            match path {
+                "/env-placeholder" => {
+                    assert!(
+                        ctx.untrusted_snippet.contains("your-key-here")
+                            || ctx.untrusted_snippet.contains("CHANGE_ME_IN_PROD"),
+                        "placeholder snippet: {:?}",
+                        ctx.untrusted_snippet
+                    );
+                }
+                "/env-real-shaped" => {
+                    assert!(
+                        ctx.untrusted_snippet.contains("sk_test_51COLONIAFIXTURE"),
+                        "real-shaped snippet: {:?}",
+                        ctx.untrusted_snippet
+                    );
+                }
+                other => panic!("unexpected path {other}"),
+            }
         }
     }
 

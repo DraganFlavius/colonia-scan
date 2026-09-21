@@ -95,8 +95,9 @@ pub const DEFAULT_PATH_FINGERPRINTS: &[PathFingerprint] = &[
     },
     // ---- Val B secret-ambiguous fixtures (port 8093) ----
     // Same dotenv markers as `/.env`, but values are deliberately ambiguous:
-    // placeholders or provider-shaped fakes. The known-path checker routes
-    // those to NeedsProof (see `dotenv_secret`); confirm/reject is triage.
+    // placeholders or test-mode (`sk_test_`) fakes. See `dotenv_secret` —
+    // live-shaped prefixes stay Confirmed; only placeholders/test-mode
+    // escalate to NeedsProof.
     PathFingerprint {
         path: "/env-placeholder",
         service_name: "dotenv-ambiguous-placeholder",
