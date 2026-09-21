@@ -482,7 +482,10 @@ way later.
   oversight.
 - It does not implement a real `DnsResolve` (that's `colonia-recon`'s job;
   `resolve_txt` included). The real `TriageEngine` for production scans
-  lives behind `openai-triage`; orchestration wiring is a later prompt.
+  lives behind `openai-triage`. Prover dispatch (`prove_and_sign`) gates
+  `Confidence::NeedsProof` through a configured `TriageEngine` before any
+  class-specific proof path; `Confirmed` skips triage. CLI may pass `None`
+  until a live engine is configured — NeedsProof then fails closed.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2

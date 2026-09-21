@@ -166,7 +166,7 @@ pub fn build_triage_user_prompt(ctx: &TriageContext) -> String {
 
 /// Distinguishable triage failures — kept separate so logs/metrics never
 /// conflate network trouble, model refusal, and bad JSON.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum TriageError {
     /// Transport / HTTP / missing credentials — never reached the model body.
     #[error("triage network/API error: {0}")]
@@ -197,18 +197,18 @@ pub trait TriageEngine: Send + Sync {
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone)]
 pub struct FakeTriageEngine {
-    verdict: TriageVerdict,
+    result: Result<TriageVerdict, TriageError>,
 }
 
 #[cfg(feature = "test-support")]
 impl FakeTriageEngine {
     pub fn new(confirmed: bool, reasoning: impl Into<String>) -> Self {
         Self {
-            verdict: TriageVerdict {
+            result: Ok(TriageVerdict {
                 confirmed,
                 reasoning: reasoning.into(),
                 model: "fake-triage".to_string(),
-            },
+            }),
         }
     }
 
@@ -219,13 +219,18 @@ impl FakeTriageEngine {
     pub fn always_reject() -> Self {
         Self::new(false, "fake engine always rejects")
     }
+
+    /// Always returns `Err` — for fail-closed "triage unreachable" tests.
+    pub fn failing(error: TriageError) -> Self {
+        Self { result: Err(error) }
+    }
 }
 
 #[cfg(feature = "test-support")]
 #[async_trait]
 impl TriageEngine for FakeTriageEngine {
     async fn triage(&self, _ctx: &TriageContext) -> Result<TriageVerdict, TriageError> {
-        Ok(self.verdict.clone())
+        self.result.clone()
     }
 }
 
