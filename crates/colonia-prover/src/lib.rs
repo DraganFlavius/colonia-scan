@@ -26,7 +26,7 @@ pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::recon_contract::DnsResolve;
@@ -108,6 +108,18 @@ pub async fn prove_and_sign(
         | VulnClass::WeakTlsConfiguration
         | VulnClass::UnauthenticatedNetworkService => {
             single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
+        }
+        // Milestone 3 classes: contracts land before detector/proof paths.
+        // Exhaustive match keeps "forgot a proof path" a compile error when
+        // those land; until then refuse rather than silently omitting.
+        VulnClass::ReflectedXss
+        | VulnClass::ServerSideTemplateInjection
+        | VulnClass::VulnerableSoftwareVersion => {
+            bail!(
+                "proof path for VulnClass::{:?} is not implemented yet \
+                 (colonia-common contract only in this wave)",
+                candidate.finding_draft.vuln_class
+            )
         }
     }
 }

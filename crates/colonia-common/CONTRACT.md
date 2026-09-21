@@ -45,8 +45,8 @@ Colonia is allowed to touch the network without going through it.
 ### `VulnClass` — architectural decision (read before adding a variant)
 
 **Decision: keep `VulnClass` a flat, exhaustive Rust enum.** Do not migrate
-to an open `{ category, check_id: &'static str }` shape for Milestone 2 or
-the foreseeable Milestone 3 growth.
+to an open `{ category, check_id: &'static str }` shape for Milestone 2,
+Milestone 3, or the foreseeable further growth.
 
 **Why (a) wins over (b):**
 
@@ -64,9 +64,10 @@ renders names by variant. The friction of updating those matches when a
 class is added is intentional. An open `check_id` would let Mechanism N
 ship a finding whose proof path was never written.
 
-Milestone 2 alone adds many variants; that is expected and accepted. Group
-them with comments in the source (hygiene / known-path / DNS-TLS-network),
-not by collapsing them into a smaller enum.
+Milestone 2 and Milestone 3 add many variants; that is expected and
+accepted. Group them with comments in the source (hygiene / known-path /
+DNS-TLS-network / XSS-SSTI-version), not by collapsing them into a smaller
+enum.
 
 **Current variants:**
 
@@ -87,9 +88,54 @@ not by collapsing them into a smaller enum.
 | `WeakDnsHygiene` | DNS hygiene (missing SPF/DMARC, SPF `+all`, DMARC `p=none`) |
 | `WeakTlsConfiguration` | Weak TLS protocol / certificate properties (not cipher suites) |
 | `UnauthenticatedNetworkService` | Unauthenticated Redis/Mongo/etc. |
+| `ReflectedXss` | Milestone 3 reflected XSS |
+| `ServerSideTemplateInjection` | Milestone 3 SSTI (CWE-1336-class) |
+| `VulnerableSoftwareVersion` | Milestone 3 version-banner / CVE match |
 
 Adding a variant is a deliberate, reviewed change to this enum — not
 something a caller can improvise with a string.
+
+### Milestone 3 — no shared "marker probe" type in colonia-common
+
+**Decision: do not add a shared marker-probe / injection-point type here.**
+
+Reflected XSS and SSTI both inject a probe string and look for a response
+signal, but their injection-point lists, marker shapes, and success
+criteria differ enough that a shared abstraction would be forced and
+leaky:
+
+| Concern | XSS | SSTI |
+|---|---|---|
+| Probe | HTML-hostile marker (e.g. tag/attr chars) | Safe arithmetic template marker only (e.g. `{{7*7}}`) |
+| Success | Unescaped reflection in HTML body | Evaluated result (e.g. `49`), never literal |
+| Constraint | Escaping vs raw echo | Template *source* interpolation vs parameterized render |
+| Safety | Lab sink only | Colonia must never send exploit-like payloads |
+
+That is the same reason `OPEN_REDIRECT_PARAM_NAMES` stayed internal to
+`colonia-validator`'s `response_hygiene` module in Milestone 2 rather than
+being promoted into this crate. Keep XSS and SSTI probe tables
+validator-internal until (if ever) a clean shared shape emerges from real
+duplication — not from speculative symmetry.
+
+### Milestone 3 — CVE matching uses existing Finding / Evidence
+
+**Decision: do not hardcode any CVE database's request/response shape into
+colonia-common.**
+
+`Finding` + `Evidence` from Milestone 1 are already generic enough for a
+version-banner / CVE match:
+
+- `vuln_class = VulnerableSoftwareVersion`
+- `evidence.raw_request` / `raw_response` — the exchange that showed the
+  banner (optional but useful)
+- `evidence.extra` — JSON bag for matched CVE ID(s), source database
+  identity (NVD, vendor advisory, …), and the raw `Server:` (or other)
+  banner string
+
+No dedicated `CveMatch` / NVD-shaped types belong here. If a later
+consumer genuinely needs a load-bearing typed field every crate must
+depend on, promote that one field out of `extra` — do not invent a
+parallel finding pipeline or vendor-specific wire types in this crate.
 
 ### Other finding types
 
@@ -103,8 +149,10 @@ something a caller can improvise with a string.
   `raw_request` / `raw_response` pair, plus an open-ended `extra` JSON blob
   for anything vuln-class-specific that doesn't deserve its own field yet
   (matched fingerprint markers, missing header names, reflected Origin,
-  SPF/DMARC TXT bodies, etc.).
-
+  SPF/DMARC TXT bodies, CVE IDs + banner + source database, etc.).
+- **`VulnClass::name()`** / **`VulnClass::mechanism_family()`** — stable
+  summary strings; both matches stay exhaustive so a new variant cannot
+  ship without a display name and family bucket.
 ## `recon_contract` — how DNS facts get in
 
 - **`ReconResult`** — what recon learned about one host: its `cname_chain`
@@ -129,19 +177,19 @@ something a caller can improvise with a string.
 
 ## `validator_contract` — how a hit becomes a candidate
 
-### Existing shapes are enough for Milestone 2 (no new Candidate types)
+### Existing shapes are enough for Milestone 2 and 3 (no new Candidate types)
 
 **Do not add parallel `Candidate` / `Finding` / `Confidence` types for the
 new mechanisms.** The Milestone 1 shapes are already generic enough:
 
-- `Finding.vuln_class` identifies *which* issue (now including all M2
-  classes above).
+- `Finding.vuln_class` identifies *which* issue (now including all M2 and
+  M3 classes above).
 - `Finding.evidence.raw_request` / `raw_response` carry HTTP (or other)
   transcripts when useful.
 - `Finding.evidence.extra` carries mechanism-specific structured detail
   (matched `PathFingerprint` markers, missing header lists, CORS Origin,
-  TXT bodies, Redis/Mongo probe results, …) without a new top-level type
-  per mechanism.
+  TXT bodies, Redis/Mongo probe results, CVE IDs + source DB + raw banner,
+  …) without a new top-level type per mechanism.
 - `Candidate { finding_draft, confidence }` and `Confidence::{Confirmed,
   NeedsProof}` already cover both "validator matched a fingerprint
   precisely" and "plausible but needs live proof."
@@ -283,4 +331,8 @@ way later.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2
-  — the existing shapes already carry every new `VulnClass`.
+  or 3 — the existing shapes already carry every new `VulnClass`.
+- It does not define a shared XSS/SSTI marker-probe type — those stay
+  validator-internal until real duplication appears.
+- It does not hardcode any CVE database HTTP/API shape — version-banner
+  matches use `VulnerableSoftwareVersion` + `evidence.extra`.
