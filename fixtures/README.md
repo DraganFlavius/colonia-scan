@@ -1,8 +1,8 @@
-# Colonia local fixtures (Milestone 1 and 2)
+# Colonia local fixtures (Milestone 1, 2, and 3)
 
 This fixture is the canonical test target for Milestone 1. Do not point the pipeline at any domain you do not own or have explicit written authorization to test.
 
-That warning still applies to every Milestone 2 service below. These containers exist so Colonia can be tested against deterministic, local targets. They must never be used as internet scan targets or deployed outside a local/CI lab network.
+That warning still applies to every Milestone 2 and Milestone 3 service below. These containers exist so Colonia can be tested against deterministic, local targets. They must never be used as internet scan targets or deployed outside a local/CI lab network.
 
 ## What this provides
 
@@ -16,10 +16,16 @@ That warning still applies to every Milestone 2 service below. These containers 
 | `tls-health-selfsigned-host` | nginx:alpine | **8543** (HTTPS) | `localhost` | TLS health | Self-signed, 1-day leaf over TLS 1.2/1.3 — live path for `check_tls_health` |
 | `unauth-redis-host` | redis:alpine | **6380** | `redis.colonia.test` | Unauthenticated Redis | `redis-server --protected-mode no` and no password. **Intentionally insecure, local-only.** Host port 6380 avoids clashing with a developer Redis on 6379. |
 | `unauth-mongo-host` | mongo:7 | **27018** | `mongo.colonia.test` | Unauthenticated MongoDB | `mongod --bind_ip_all` with no `--auth` and no `MONGO_INITDB_ROOT_*`. **Intentionally insecure, local-only.** Host port 27018 avoids clashing with a developer mongod on 27017. |
+| `xss-good-host` | python:3.12-alpine | **8086** | `xss-good.colonia.test` | XSS (control) | `/search?q=` HTML-escapes `q` before echoing it (`<` → `&lt;`, etc.) |
+| `xss-bad-host` | python:3.12-alpine | **8087** | `xss-bad.colonia.test` | Reflected XSS | Same page shell; `q` echoed **unescaped** into the HTML body |
+| `ssti-vulnerable-host` | Flask (see `ssti/`) | **8088** | `ssti-vulnerable.colonia.test` | SSTI (CWE-1336) | `/greet?name=` via `render_template_string(f"Hello {name}")` — intentional textbook Jinja2 SSTI. **First fixture with real application logic.** Local-only. Colonia must only send safe arithmetic markers (e.g. `{{7*7}}`), never exploit payloads. |
+| `ssti-safe-host` | Flask (see `ssti/`) | **8089** | `ssti-safe.colonia.test` | SSTI (control) | Same `/greet?name=` shape, parameterized: `render_template_string("Hello {{ name }}", name=name)`. `{{7*7}}` renders literally. |
+| `version-banner-old-host` | python:3.12-alpine | **8090** | `version-banner-old.colonia.test` | Version banner | Trivial page; `Server: Apache/2.4.49 (Unix)` only (CVE-2021-41773 banner). **Does not run Apache.** |
+| `version-banner-current-host` | python:3.12-alpine | **8091** | `version-banner-current.colonia.test` | Version banner (control) | Same pattern; `Server: Apache/2.4.68 (Unix)` (current, unaffected). **Does not run Apache.** |
 
 DNS hygiene (SPF/DMARC) has no Docker service. `colonia-recon`'s `DnsResolve` / `FakeDnsResolve` already supplies canned TXT records for those tests; live DNS infrastructure is out of scope here.
 
-Both Milestone 1 targets, and every Milestone 2 target, bind via Docker port publishing on the developer machine / CI runner. They must never be used as internet scan targets or deployed outside a local/CI lab network.
+Every Milestone 1, 2, and 3 target binds via Docker port publishing on the developer machine / CI runner. They must never be used as internet scan targets or deployed outside a local/CI lab network.
 
 ## Quick start
 
@@ -41,6 +47,13 @@ curl http://localhost:8085/swagger-ui.html
 curl http://localhost:8085/api-docs
 curl http://localhost:8085/listing/
 curl -vk https://localhost:8543/
+# Milestone 3
+curl --get --data-urlencode 'q=<script>alert(1)</script>' http://localhost:8086/search
+curl --get --data-urlencode 'q=<script>alert(1)</script>' http://localhost:8087/search
+curl --get --data-urlencode 'name={{7*7}}' http://localhost:8088/greet
+curl --get --data-urlencode 'name={{7*7}}' http://localhost:8089/greet
+curl -sSI http://localhost:8090/ | grep -i ^Server
+curl -sSI http://localhost:8091/ | grep -i ^Server
 ```
 
 Expected (Milestone 1):
@@ -49,6 +62,15 @@ Expected (Milestone 1):
 - Port 8082: HTTP 404 with the GitHub Pages missing-site HTML fingerprint
 
 Expected (Milestone 2): see `bash fixtures/verify.sh`. The TLS fixture on **8543** is self-signed — `curl -vk` is expected; a verifying client must reject it.
+
+Expected (Milestone 3):
+
+- Port 8086: escaped `&lt;script&gt;…` in the body (good)
+- Port 8087: raw `<script>…` in the body (bad)
+- Port 8088: `Hello 49` (SSTI evaluates `{{7*7}}`)
+- Port 8089: `Hello {{7*7}}` literally (safe)
+- Port 8090: `Server: Apache/2.4.49 (Unix)`
+- Port 8091: `Server: Apache/2.4.68 (Unix)`
 
 Local verification gate (same checks CI should trust):
 
@@ -87,6 +109,50 @@ deterministic:
 | `/.env`, `/backup.sql.bak` | Dummy files invented for this fixture | Not product fingerprints; dummy values only (`dummy-not-real-…`) |
 | `/listing/` | nginx `autoindex on`, same pattern as Milestone 1 `exposed-git/nginx.conf` | Directory listing is the finding. **nginx-only** markup; not Apache FancyIndexing. |
 
+### Milestone 3 — SSTI (CWE-1336) — first fixture with application logic
+
+`ssti-vulnerable-host` is the **first Colonia fixture that runs real application
+logic**, not just misconfigured static serving. It implements the textbook
+Jinja2 SSTI pattern:
+
+```python
+render_template_string(f"Hello {name}")  # name is template SOURCE — CWE-1336
+```
+
+Documented prominently in `fixtures/ssti/Dockerfile` and here:
+
+- **Deliberate, well-known vulnerability** (CWE-1336 Improper Neutralization of
+  Special Elements Used in a Template Engine).
+- **Local / CI only.** Never publish port 8088.
+- **Colonia’s own detection logic must ONLY ever send safe arithmetic markers**
+  against this host (e.g. `{{7*7}}` expecting `49`) — **never** anything
+  resembling an actual exploitation payload (`config`, `os`, `popen`,
+  `__class__`, `__mro__`, etc.).
+
+The twin `ssti-safe-host` uses the correct parameterization:
+
+```python
+render_template_string("Hello {{ name }}", name=name)
+```
+
+Injecting `{{7*7}}` as `name` there must render as the literal string
+`Hello {{7*7}}`, never evaluate to `49`.
+
+### Milestone 3 — version banners (no real old software)
+
+`version-banner-old-host` / `version-banner-current-host` follow the same spirit
+as the Milestone 1 dangling-CNAME fixture: a minimal server that only sets a
+custom `Server:` response header. They do **not** run Apache HTTP Server (or any
+other real httpd).
+
+| Port | Advertised `Server:` | Provenance |
+|------|----------------------|------------|
+| 8090 | `Apache/2.4.49 (Unix)` | Real CVE-2021-41773–affected version string. See `version-banner/SOURCE.txt` and [NVD CVE-2021-41773](https://nvd.nist.gov/vuln/detail/CVE-2021-41773). |
+| 8091 | `Apache/2.4.68 (Unix)` | Real current 2.4.x release string (unaffected by that CVE). |
+
+This tests fingerprint extraction and CVE matching without ever executing
+software that is actually vulnerable, even locally.
+
 ## Hostnames
 
 See [`hosts.txt`](./hosts.txt) for WSL (`/etc/hosts`) and Windows (`C:\Windows\System32\drivers\etc\hosts`) mapping instructions. Agents cannot edit those files for you.
@@ -105,3 +171,6 @@ HTTP clients still see `/.git/HEAD`.
 - The nginx config under `exposed-git/nginx.conf` **intentionally** serves `.git`. That misconfiguration is the point of the fixture and is scoped to this compose stack.
 - `unauth-redis-host` and `unauth-mongo-host` are **intentionally unauthenticated**. That is the finding. They listen on non-default host ports (6380, 27018) so they do not collide with a developer’s own Redis/Mongo, and they must not be published beyond localhost / the CI runner network.
 - `response-hygiene-bad-host` **intentionally** open-redirects and reflects CORS origins. Do not point it at the public internet.
+- `xss-bad-host` **intentionally** reflects unescaped HTML. Local / CI only.
+- `ssti-vulnerable-host` **intentionally** implements CWE-1336. Local / CI only. Detectors must use safe arithmetic markers only.
+- Version-banner hosts advertise CVE-relevant `Server:` strings but **do not run** the corresponding software.

@@ -1,4 +1,4 @@
-# Colonia Milestone 1 + 2 — local hostname mappings
+# Colonia Milestone 1 + 2 + 3 — local hostname mappings
 # =============================================================================
 # Cursor / agents cannot edit system hosts files. Add these entries yourself.
 #
@@ -11,6 +11,12 @@
 #   127.0.0.1 known-paths.colonia.test
 #   127.0.0.1 redis.colonia.test
 #   127.0.0.1 mongo.colonia.test
+#   127.0.0.1 xss-good.colonia.test
+#   127.0.0.1 xss-bad.colonia.test
+#   127.0.0.1 ssti-vulnerable.colonia.test
+#   127.0.0.1 ssti-safe.colonia.test
+#   127.0.0.1 version-banner-old.colonia.test
+#   127.0.0.1 version-banner-current.colonia.test
 #   EOF
 #
 # Windows (host, used by Windows-side tools and often by WSL mirrored networking):
@@ -25,6 +31,12 @@
 127.0.0.1 known-paths.colonia.test
 127.0.0.1 redis.colonia.test
 127.0.0.1 mongo.colonia.test
+127.0.0.1 xss-good.colonia.test
+127.0.0.1 xss-bad.colonia.test
+127.0.0.1 ssti-vulnerable.colonia.test
+127.0.0.1 ssti-safe.colonia.test
+127.0.0.1 version-banner-old.colonia.test
+127.0.0.1 version-banner-current.colonia.test
 
 # After mapping, fixtures are reachable as:
 #   http://git-exposed.colonia.test:8081/.git/HEAD
@@ -32,11 +44,23 @@
 #   http://hygiene-good.colonia.test:8083/
 #   http://hygiene-bad.colonia.test:8084/
 #   http://known-paths.colonia.test:8085/.env
+#   http://xss-good.colonia.test:8086/search?q=test
+#   http://xss-bad.colonia.test:8087/search?q=test
+#   http://ssti-vulnerable.colonia.test:8088/greet?name=Alice
+#   http://ssti-safe.colonia.test:8089/greet?name=Alice
+#   http://version-banner-old.colonia.test:8090/
+#   http://version-banner-current.colonia.test:8091/
 # Or without hosts entries (always works):
 #   http://localhost:8081/.git/HEAD
 #   http://localhost:8082/
 #   http://localhost:8083/
 #   http://localhost:8084/
 #   http://localhost:8085/.env
+#   http://localhost:8086/search?q=test
+#   http://localhost:8087/search?q=test
+#   http://localhost:8088/greet?name=Alice
+#   http://localhost:8089/greet?name=Alice
+#   http://localhost:8090/
+#   http://localhost:8091/
 #   redis-cli -p 6380 PING
 #   mongosh --port 27018 --eval 'db.runCommand({ping:1})'

@@ -67,4 +67,9 @@ tls-health/** text eol=lf
 # PEM material for the self-signed TLS fixture — keep byte-stable.
 tls-health/selfsigned.crt -text -eol
 tls-health/selfsigned.key -text -eol
+# Milestone 3 app fixtures (Python / Flask). Directory globs so the next
+# file under each tree inherits text eol=lf without a per-file edit.
+xss/** text eol=lf
+ssti/** text eol=lf
+version-banner/** text eol=lf
 
