@@ -22,7 +22,7 @@
 //! on the public Internet. `colonia.test` (the Milestone 1 fixture's own
 //! domain, see `fixtures/README.md`) is not, and never will be, a real
 //! domain with real CT log entries -- and the fixture itself, being local
-//! `docker compose` on non-standard ports (8081–8085 HTTP, 8543 TLS, 6380
+//! `docker compose` on non-standard ports (8081–8091 HTTP, 8543 TLS, 6380
 //! Redis, 27018 Mongo) rather than a real server on port 80/443, cannot be
 //! reached by a bare DNS hostname anyway (nothing listens on those
 //! defaults on the host -- see `fixtures/docker-compose.yml`'s `ports:`
@@ -45,7 +45,7 @@ use chrono::{DateTime, Duration, Utc};
 use colonia_common::scope::{ScopeError, ScopeToken, generate_dev_keypair};
 use colonia_common::validator_contract::{Candidate, TakeoverFingerprint};
 use colonia_recon::{CrtShOptions, Recon};
-use colonia_validator::ServiceKind;
+use colonia_validator::{ServiceKind, VersionLookupCache};
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -143,7 +143,7 @@ pub struct ArtifactSummary {
 ///
 /// `findings_by_class` stays a flat per-`VulnClass` count (Prompt 2.1:
 /// the enum is the taxonomy). `findings_by_category` rolls those into
-/// mechanism families so a 15-class run is still skimmable.
+/// mechanism families so a 20-class run is still skimmable.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
     pub target: String,
@@ -216,6 +216,10 @@ pub async fn run_pipeline(
         recon_results_in = recon_results.len(),
         "stage 2/3 (validate): confirming candidates"
     );
+    // One cache for the whole `colonia run` so repeating Server: banners
+    // across hosts do not re-walk the curated CVE table (and so a future
+    // live backend can share the same seam).
+    let version_cache = VersionLookupCache::new();
     let mut confirmed_candidates = Vec::new();
     for recon_result in &recon_results {
         collect_host_candidates(
@@ -223,6 +227,7 @@ pub async fn run_pipeline(
             token,
             http,
             fingerprints,
+            &version_cache,
             &mut confirmed_candidates,
         )
         .await;
@@ -326,11 +331,18 @@ pub async fn run_pipeline(
 /// checks are skipped on TLS/data-store ports so a GET against Redis or
 /// HTTPS-only nginx cannot hang the pipeline; TLS is skipped on plain
 /// HTTP ports so a 15s handshake timeout is not paid per HTTP seed.
+///
+/// Milestone 3 XSS, SSTI, and version-banner fingerprinting are all
+/// **per-host** (same band as M2 HTTP checks): each host can reflect /
+/// evaluate / advertise independently. Version fingerprinting is not
+/// apex-scoped — unlike DNS hygiene — because `Server:` banners differ
+/// per host (and even per port), not per authorized domain.
 async fn collect_host_candidates(
     recon_result: &colonia_common::recon_contract::ReconResult,
     token: &ScopeToken,
     http: &reqwest::Client,
     fingerprints: &[TakeoverFingerprint],
+    version_cache: &VersionLookupCache,
     out: &mut Vec<Candidate>,
 ) {
     let host = recon_result.host.as_str();
@@ -376,6 +388,24 @@ async fn collect_host_candidates(
                 colonia_validator::DEFAULT_PATH_FINGERPRINTS,
             )
             .await,
+            out,
+        );
+        append_check(
+            "check_reflected_xss",
+            host,
+            colonia_validator::check_reflected_xss(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_ssti",
+            host,
+            colonia_validator::check_ssti(host, http, token).await,
+            out,
+        );
+        append_check(
+            "check_version_fingerprint",
+            host,
+            colonia_validator::check_version_fingerprint(host, http, token, version_cache).await,
             out,
         );
     }

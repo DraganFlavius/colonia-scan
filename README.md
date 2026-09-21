@@ -37,9 +37,28 @@ never claims or registers anything it finds; it only observes and proves.
   Elasticsearch that accept a **read-only** probe (`PING` / `hello` /
   `GET /`) without authentication. Nothing in this path writes.
 
-`VulnClass` stays a flat, exhaustive enum (one variant per class).
-`run-summary.json` still counts per class and also rolls those counts
-into the mechanism families above.
+### Milestone 3 (Val A)
+
+- **Reflected XSS** — an inert `<colonia-xss-probe-{uuid}>` marker is
+  echoed into an HTML response with raw `<` / `>` intact (exact
+  unescaped reflection). Attribute-context breakouts are out of scope
+  for this wave.
+- **Server-side template injection** — safe arithmetic markers only
+  (`{{7*7}}`, `${7*7}`, `#{7*7}`, `<%= 7*7 %>`); flagged only when the
+  expression evaluates at the injection point (canary sandwich). No
+  object-access / RCE payloads are ever sent.
+- **Vulnerable software version** — `Server:` banner extraction matched
+  against the curated `colonia-hardcoded-known-cves` table (not a live
+  NVD/OSV query). Proof re-confirms the live banner as `raw-exchange`;
+  CVE IDs are labeled matched-at-detection.
+
+`VulnClass` stays a flat, exhaustive enum (one variant per class —
+twenty classes across M1–M3 Val A). `run-summary.json` still counts per
+class and also rolls those counts into the mechanism families above
+(`exposed-git`, `subdomain-takeover`, `response-hygiene`,
+`known-path-exposure`, `dns-hygiene`, `tls-health`,
+`unauthenticated-network-service`, `reflected-xss`,
+`server-side-template-injection`, `vulnerable-software-version`).
 
 ## How it fits together
 
@@ -47,8 +66,8 @@ into the mechanism families above.
 |---|---|
 | [`colonia-common`](crates/colonia-common) | Every type shared across the pipeline: `ScopeToken`/`assert_in_scope` (the one authorization primitive everything else is built on), `Finding`, `Candidate`, `SignedArtifact`, and the `DnsResolve` trait. See its `CONTRACT.md` for the full contract. |
 | [`colonia-recon`](crates/colonia-recon) | Turns an authorized domain into scope-checked DNS facts: certificate-transparency enumeration, then CNAME-chain, A-record, and TXT resolution. |
-| [`colonia-validator`](crates/colonia-validator) | Turns recon output into confirmed `Candidate`s: takeover fingerprint, exposed `.git`, plus the five Milestone 2 checks above. |
-| [`colonia-prover`](crates/colonia-prover) | Turns a confirmed `Candidate` into a signed `SignedArtifact`: bounded git-object walk, read-only takeover re-confirmation, or a single-exchange M2 proof (`HttpReplayProof` / `RawExchangeProof`). |
+| [`colonia-validator`](crates/colonia-validator) | Turns recon output into confirmed `Candidate`s: takeover fingerprint, exposed `.git`, the five Milestone 2 checks, plus Milestone 3 reflected XSS, SSTI, and version-banner fingerprinting. |
+| [`colonia-prover`](crates/colonia-prover) | Turns a confirmed `Candidate` into a signed `SignedArtifact`: bounded git-object walk, read-only takeover re-confirmation, or a single-exchange M2/M3 proof (`HttpReplayProof` / `RawExchangeProof`). |
 | [`colonia-verify`](crates/colonia-verify) | An independent, minimal-dependency re-verifier for a `SignedArtifact` — built so a third party (a client's own security team) can audit the signing scheme without trusting this project's own say-so. |
 | [`colonia-cli`](crates/colonia-cli) | The `colonia` binary: ties the above into one `colonia run`, plus `colonia keygen`/`colonia issue-scope` local dev tooling. |
 
@@ -64,8 +83,9 @@ anything on the real Internet. Milestone 1 hosts sit on **8081** (exposed
 `.git`) and **8082** (dangling GitHub Pages 404). Milestone 2 adds
 response-hygiene **8083/8084**, known-paths **8085**, self-signed TLS
 **8543**, unauthenticated Redis **6380**, and unauthenticated Mongo
-**27018**. DNS hygiene has no container — tests inject canned TXT via
-`FakeDnsResolve`.
+**27018**. Milestone 3 Val A adds XSS **8086/8087**, SSTI **8088/8089**,
+and version-banner **8090/8091**. DNS hygiene has no container — tests
+inject canned TXT via `FakeDnsResolve`.
 
 ```bash
 # 1. Build everything once.
@@ -99,7 +119,8 @@ the fixture-based, full pipeline walkthrough, run the same way in CI:
 # Runs `colonia keygen` + `colonia issue-scope` for real, then calls the
 # exact same `run_pipeline` function `colonia run` calls, against the
 # real running fixture over real HTTP/TLS/TCP, then a real colonia-verify
-# PASS check on every artifact produced (M1 + each M2 mechanism).
+# PASS check on every artifact produced (M1 + each M2 mechanism + each
+# M3 Val A class: reflected XSS, SSTI, vulnerable software version).
 COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --nocapture
 ```
 

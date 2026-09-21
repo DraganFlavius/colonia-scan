@@ -6,7 +6,7 @@
 //!
 //! # Why recon's DNS resolution is faked here, but nothing else is
 //! The fixture (`fixtures/docker-compose.yml`) publishes services on
-//! non-standard host ports (8081–8085, 8543, 6380, 27018), not 80/443 —
+//! non-standard host ports (8081–8091, 8543, 6380, 27018), not 80/443 —
 //! nothing listens on those defaults on the host. Bare DNS hostnames
 //! (`git-exposed.colonia.test`, …) therefore cannot reach the containers:
 //! validators/provers build `http://{host}/...` with an implicit port 80
@@ -26,7 +26,7 @@
 //!    the same `DnsResolve` recon/validate/prove share.
 //!
 //! Every other stage runs for real: live HTTP/TLS/TCP against the running
-//! fixture, bounded git walk, single-exchange M2 proofs, Ed25519 signing,
+//! fixture, bounded git walk, single-exchange M2/M3 proofs, Ed25519 signing,
 //! artifacts on disk, and independent `colonia_verify::verify_artifact`.
 
 use std::path::Path;
@@ -69,14 +69,16 @@ fn run_colonia_cli(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
-/// Full extended fixture stack: M1 git + takeover, plus one representative
-/// proven artifact for each Milestone 2 mechanism. Known-path is asserted
-/// as a single class (`ExposedSecretFile` for `/.env`) rather than every
-/// seeded fingerprint — running the full table still happens in
-/// `check_known_paths`; listing each class here would only duplicate that
-/// crate's own fixture tests and inflate this pipeline walk.
+/// Full extended fixture stack: M1 git + takeover, one representative
+/// proven artifact for each Milestone 2 mechanism, plus each Milestone 3
+/// Val A class (reflected XSS, SSTI, vulnerable software version).
+/// Known-path is asserted as a single class (`ExposedSecretFile` for
+/// `/.env`) rather than every seeded fingerprint — running the full table
+/// still happens in `check_known_paths`; listing each class here would
+/// only duplicate that crate's own fixture tests and inflate this
+/// pipeline walk.
 #[tokio::test]
-async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify() {
+async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
     if !fixture_e2e_tests_enabled() {
         return;
     }
@@ -121,6 +123,12 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
         "--extra-domain",
         "localhost:8085",
         "--extra-domain",
+        "localhost:8087",
+        "--extra-domain",
+        "localhost:8088",
+        "--extra-domain",
+        "localhost:8090",
+        "--extra-domain",
         "localhost:8543",
         "--extra-domain",
         "localhost:6380",
@@ -148,6 +156,11 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
         "localhost:8082",
         "localhost:8084",
         "localhost:8085",
+        // Milestone 3 Val A (vulnerable / old controls only — good/safe hosts
+        // are covered by per-crate fixture tests).
+        "localhost:8087", // xss-bad
+        "localhost:8088", // ssti-vulnerable
+        "localhost:8090", // version-banner-old (Apache/2.4.49)
         "localhost:8543",
         "localhost:6380",
         "localhost:27018",
@@ -173,8 +186,8 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
     let by_cat = &summary.findings_by_category;
 
     assert!(
-        summary.total_findings >= 7,
-        "expected at least one artifact per M1 class plus each M2 mechanism, got {summary:#?}"
+        summary.total_findings >= 10,
+        "expected at least M1 + each M2 mechanism + each M3 Val A class, got {summary:#?}"
     );
 
     // Milestone 1
@@ -216,6 +229,28 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
         "unauth service missing: {by_class:#?}"
     );
 
+    // Milestone 3 Val A
+    assert!(
+        by_class.get("ReflectedXss").copied().unwrap_or(0) >= 1,
+        "reflected XSS missing: {by_class:#?}"
+    );
+    assert!(
+        by_class
+            .get("ServerSideTemplateInjection")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "SSTI missing: {by_class:#?}"
+    );
+    assert!(
+        by_class
+            .get("VulnerableSoftwareVersion")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "version-banner / curated CVE match missing: {by_class:#?}"
+    );
+
     for family in [
         "exposed-git",
         "subdomain-takeover",
@@ -224,6 +259,9 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
         "dns-hygiene",
         "tls-health",
         "unauthenticated-network-service",
+        "reflected-xss",
+        "server-side-template-injection",
+        "vulnerable-software-version",
     ] {
         assert!(
             by_cat.get(family).copied().unwrap_or(0) >= 1,
@@ -244,14 +282,44 @@ async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify(
         );
     }
 
+    // Prompt 3.6.1 switched VulnerableSoftwareVersion from http-replay to
+    // raw-exchange (banner is headers-only; --replay would DRIFT). The
+    // CLI path must still PASS the default (non-`--replay`) verify for
+    // that class specifically — not only via the all-artifacts loop.
+    let version_artifact = summary
+        .artifacts
+        .iter()
+        .find(|a| a.vuln_class == "VulnerableSoftwareVersion")
+        .expect("pipeline must have written a VulnerableSoftwareVersion artifact");
+    let version_signed = verify_one_artifact(
+        &version_artifact.artifact_json_path,
+        &version_artifact.artifact_sig_path,
+        prover_pub_path.as_path(),
+    );
+    assert_eq!(
+        version_signed.proof_kind, "raw-exchange",
+        "VulnerableSoftwareVersion must be RawExchangeProof-shaped after 3.6.1; \
+         got proof_kind={:?} at {:?}",
+        version_signed.proof_kind, version_artifact.artifact_json_path
+    );
+    assert_eq!(
+        version_signed.finding.vuln_class.name(),
+        "VulnerableSoftwareVersion"
+    );
+
     std::fs::remove_dir_all(&work_dir).ok();
 }
 
 /// Mirrors exactly what `colonia-verify`'s own CLI does by default (no
 /// `--replay`): recompute the evidence hash, verify the internal
 /// signature, verify the detached `.sig` file, verify the caller-supplied
-/// `--pubkey` matches the artifact's own `signer_pubkey`. Asserts PASS.
-fn verify_one_artifact(json_path: &Path, sig_path: &Path, pubkey_path: &Path) {
+/// `--pubkey` matches the artifact's own `signer_pubkey`. Asserts PASS
+/// and returns the verified artifact (so callers can inspect `proof_kind`).
+fn verify_one_artifact(
+    json_path: &Path,
+    sig_path: &Path,
+    pubkey_path: &Path,
+) -> colonia_common::artifact::SignedArtifact {
     let artifact = colonia_verify::verify_artifact(json_path, sig_path, pubkey_path)
         .unwrap_or_else(|err| {
             panic!("colonia-verify must PASS for {json_path:?}, got FAIL: {err}")
@@ -260,4 +328,5 @@ fn verify_one_artifact(json_path: &Path, sig_path: &Path, pubkey_path: &Path) {
         artifact.verify().is_ok(),
         "a colonia-verify PASS must imply SignedArtifact::verify() also succeeds"
     );
+    artifact
 }
