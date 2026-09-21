@@ -95,12 +95,12 @@ pub enum VulnClass {
     /// *source* before render (textbook SSTI, e.g. CWE-1336). Probe markers
     /// (safe arithmetic only) stay validator-internal, separate from XSS.
     ServerSideTemplateInjection,
-    /// A response advertises a software version string that matches a row in
-    /// Colonia's curated hardcoded table (`colonia-hardcoded-known-cves` in
-    /// `colonia-validator`) — not a live query of an external CVE/advisory
-    /// API. Matched CVE IDs, the table's source label, and the raw banner
-    /// travel in `evidence.extra` — no vendor-specific request/response types
-    /// here.
+    /// A response advertises a software version string that matches either a
+    /// live NVD CVE API 2.0 CPE query (`source = "nvd-api"`, when
+    /// `NVD_API_KEY` is set) or a curated hardcoded row
+    /// (`source = "colonia-hardcoded-known-cves"`). Matched CVE IDs, the
+    /// source label, and the raw banner travel in `evidence.extra` — no
+    /// vendor-specific request/response types here.
     VulnerableSoftwareVersion,
 }
 

@@ -149,43 +149,39 @@ consumer genuinely needs a load-bearing typed field every crate must
 depend on, promote that one field out of `extra` — do not invent a
 parallel finding pipeline or vendor-specific wire types in this crate.
 
-### Milestone 3 — version-banner data source (deliberate choice)
+### Milestone 3 — version-banner data source
 
-**Decision (checked against current docs, 2026-09-21): neither live OSV nor
-live NVD is the right first-wave source for `Server:` infrastructure
-banners. `colonia-validator::version_fingerprint` extracts the banner and
-matches it against a small, explicitly labeled hardcoded table of real,
-well-known CVEs (`source = "colonia-hardcoded-known-cves"`).**
+**Decision: prefer live NVD CVE API 2.0 when `NVD_API_KEY` is set; always
+fall back to the curated `colonia-hardcoded-known-cves` table. Never fail
+the check solely because NVD is unavailable.**
 
-| Candidate | Why it was considered | Why it was not used for this wave |
+| Source | When used | `evidence.extra.source` |
 |---|---|---|
-| **OSV.dev** (`https://api.osv.dev`) | Free, no API key, [docs state no rate limit](https://google.github.io/osv.dev/api/) today | Organized around **package ecosystems** (npm, PyPI, Go, crates.io, Maven, …). A `Server: Apache/2.4.49` / `nginx/1.18.0` banner is infrastructure product+version, not a package in those ecosystems. Forcing an OSV query would fake a fit. |
-| **NVD CVE API 2.0** | CPE vendor/product/version **does** cover Apache/nginx/etc. | Without an API key: **5 requests / 30 s**; with a key: **50 / 30 s** ([NVD developers — Start Here](https://nvd.nist.gov/developers/start-here)). Unattended multi-host scans need a key, pacing, and local CPE mirroring to be honest — not a silent live call per host. |
+| **NVD CVE API 2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`) | Non-empty `NVD_API_KEY` env var; CPE constructed from the banner product/version; key sent in the `apiKey` **header** (never the URL). Paced to NVD's documented limits (50/30s with key, 5/30s without); HTTP 429 backed off cleanly. | `nvd-api` |
+| **Curated table** | Key missing/invalid, transport failure, non-success status, empty NVD result, or no CPE mapping for the product token. | `colonia-hardcoded-known-cves` |
 
-**What this wave *does*:**
+OSV.dev remains a poor fit for infrastructure `Server:` banners (package
+ecosystems, not CPE products) and is not queried.
+
+**What the lookup does:**
 
 1. Extract `product` + `version` from the live `Server:` header (exact raw
    banner preserved in evidence).
-2. Exact-equality lookup against a curated table of real CVE IDs (e.g.
-   Apache `2.4.49` → `CVE-2021-41773`). Lookups are cached for the lifetime
-   of one `colonia run` via `VersionLookupCache` so repeating banners do
-   not re-walk the table (and so a future live backend can plug the same
-   cache seam without per-host hammering).
+2. `VersionLookupCache` (one per `colonia run`) tries NVD then curated
+   fallback; memoizes the result so repeating banners do not re-query.
 3. Evidence always carries `banner`, `cve_ids`, `source`, and advisory URLs —
    never a vague "this version is old."
 
 **Limitations (stated, not deferred silently):**
 
-- The table is **not** a live vulnerability database. Absence of a finding
-  does **not** mean the banner is safe — only that no curated row matched.
-- Matching is **exact product-token + version string**, not CPE version
-  ranges. A banner of `2.4.49` matches; `2.4.49-1ubuntu1` does not until a
-  row (or a future range engine) says so.
-- HTML/JS asset paths (outdated front-end libraries) are a natural
-  **future** extension and a much better OSV fit; not implemented here.
-- A later wave may add optional NVD/OSV backends behind the same evidence
-  shape (`source` field already distinguishes them). That must not land as
-  an unbounded unauthenticated NVD scrape.
+- Absence of a finding does **not** mean the banner is safe — only that
+  neither NVD (when attempted) nor the curated table produced a match.
+- Curated matching is **exact product-token + version string**, not CPE
+  ranges. NVD matching uses a constructed CPE name for known tokens
+  (`Apache` → `apache:http_server`, `nginx` → `f5:nginx`).
+- The API key is read only from `NVD_API_KEY` — never hardcoded or committed.
+- HTML/JS asset paths (outdated front-end libraries) remain a future
+  extension and a better OSV fit; not implemented here.
 
 ### Other finding types
 
@@ -386,7 +382,7 @@ way later.
   validator-internal and mechanism-specific. The common injection-point
   *param-name* list lives once in `colonia-validator::injection_params`.
 - It does not hardcode any CVE database HTTP/API shape — version-banner
-  matches use `VulnerableSoftwareVersion` + `evidence.extra`. The first-wave
-  matcher lives in `colonia-validator::version_fingerprint` as a curated
-  exact-row table (`colonia-hardcoded-known-cves`), not a live OSV/NVD client
-  — see "Milestone 3 — version-banner data source" above.
+  matches use `VulnerableSoftwareVersion` + `evidence.extra`. Live NVD
+  (when `NVD_API_KEY` is set) and the curated
+  `colonia-hardcoded-known-cves` fallback both label
+  `evidence.extra.source` — see "Milestone 3 — version-banner data source".

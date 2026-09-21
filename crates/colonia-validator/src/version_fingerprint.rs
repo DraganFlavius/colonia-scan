@@ -2,30 +2,35 @@
 //!
 //! # What this module proves
 //! A live HTTP response advertises a `Server:` product/version that matches
-//! a **curated, exact** row in [`KNOWN_VULNERABLE_VERSIONS`]. Evidence always
-//! carries the raw banner, specific CVE ID(s), and the data-source label —
-//! never a vague "this version is old."
+//! either a live [NVD CVE API 2.0](https://nvd.nist.gov/developers/vulnerabilities)
+//! CPE query (when `NVD_API_KEY` is set) or a curated exact row in
+//! [`KNOWN_VULNERABLE_VERSIONS`]. Evidence always carries the raw banner,
+//! specific CVE ID(s), and the data-source label (`nvd-api` vs
+//! `colonia-hardcoded-known-cves`) — never a vague "this version is old."
 //!
-//! # Data-source decision (see also `CONTRACT.md`)
-//! Live OSV is package-ecosystem oriented and does not cleanly model
-//! infrastructure `Server:` banners. Live NVD CPE matching would fit the
-//! product model but requires API-key rate limits unsuitable for a first-wave
-//! unattended multi-host scan. This wave therefore uses fingerprint
-//! **extraction** plus a small, explicitly labeled hardcoded table
-//! (`source = "colonia-hardcoded-known-cves"`). Absence of a finding does
-//! **not** mean the banner is safe.
+//! # Lookup order
+//! 1. Cache hit for `(product, version)` → return memoized result.
+//! 2. If `NVD_API_KEY` is present → query NVD with a constructed CPE, pacing
+//!    to the documented rate limit and backing off on HTTP 429. On success
+//!    with ≥1 CVE, cache and return (`source = "nvd-api"`).
+//! 3. Otherwise (missing/invalid key, transport error, non-success status,
+//!    empty NVD result, unrecognized product for CPE mapping) → fall back to
+//!    [`KNOWN_VULNERABLE_VERSIONS`]. Never error out of the check solely
+//!    because NVD failed; never silently return empty when the curated table
+//!    has a row.
 //!
-//! # Future extension (noted, not implemented)
-//! HTML/JS asset paths (outdated front-end libraries) are a natural next
-//! surface and a much better OSV fit than `Server:` headers.
+//! # Rate limits (NVD documented)
+//! - With API key: 50 requests / rolling 30 s
+//! - Without API key: 5 requests / rolling 30 s (we only call NVD when a key
+//!   is present; the slower limit is still encoded for the limiter)
 //!
 //! # Caching
 //! [`VersionLookupCache`] memoizes product+version → advisory matches for
-//! the lifetime of one `colonia run`, so repeating banners across hosts do
-//! not re-walk the table (and so a future live backend can share the seam).
+//! the lifetime of one `colonia run`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
@@ -36,8 +41,23 @@ use regex::Regex;
 use reqwest::Client;
 use uuid::Uuid;
 
-/// Stable `evidence.extra.source` value for this wave's curated table.
+/// Stable `evidence.extra.source` for the curated offline table.
 pub const SOURCE_HARDCODED_KNOWN_CVES: &str = "colonia-hardcoded-known-cves";
+
+/// Stable `evidence.extra.source` when the match came from a live NVD query.
+pub const SOURCE_NVD_API: &str = "nvd-api";
+
+/// Environment variable holding the NVD API key (never hardcoded / committed).
+pub const ENV_NVD_API_KEY: &str = "NVD_API_KEY";
+
+/// Production NVD CVE API 2.0 base URL (no query string).
+pub const DEFAULT_NVD_CVE_API: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+
+const NVD_WINDOW: Duration = Duration::from_secs(30);
+const NVD_MAX_WITH_KEY: usize = 50;
+const NVD_MAX_WITHOUT_KEY: usize = 5;
+const NVD_429_BACKOFF: Duration = Duration::from_secs(6);
+const NVD_429_MAX_RETRIES: u32 = 2;
 
 /// One curated exact product-token + version → real CVE mapping.
 ///
@@ -56,7 +76,7 @@ pub struct KnownVulnerableVersion {
 }
 
 /// Small starting table of well-known, independently verifiable CVEs.
-/// Grow deliberately; do not pretend this is a live vulnerability feed.
+/// Grow deliberately; do not pretend this alone is a live vulnerability feed.
 pub const KNOWN_VULNERABLE_VERSIONS: &[KnownVulnerableVersion] = &[
     KnownVulnerableVersion {
         product_token: "Apache",
@@ -109,21 +129,76 @@ pub struct MatchedAdvisory {
     pub source: String,
 }
 
+/// Rolling-window rate limiter for NVD (30 s window).
+#[derive(Debug)]
+struct NvdRateLimiter {
+    stamps: VecDeque<Instant>,
+    max_per_window: usize,
+}
+
+impl NvdRateLimiter {
+    fn new(max_per_window: usize) -> Self {
+        Self {
+            stamps: VecDeque::new(),
+            max_per_window,
+        }
+    }
+}
+
 /// Process-local memoization of product+version → advisory matches for one
-/// `colonia run`. Thread-safe; empty `Vec` means "looked up, no curated hit."
-#[derive(Debug, Default)]
+/// `colonia run`. Optionally queries NVD when `NVD_API_KEY` is set.
 pub struct VersionLookupCache {
     inner: Mutex<HashMap<(String, String), Vec<MatchedAdvisory>>>,
+    /// Present only when a non-empty `NVD_API_KEY` was available at construction
+    /// (or injected by tests). Never logged.
+    api_key: Option<String>,
+    /// Overridable for wiremock; production default is [`DEFAULT_NVD_CVE_API`].
+    nvd_base_url: String,
+    rate_limiter: Mutex<NvdRateLimiter>,
+}
+
+impl Default for VersionLookupCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VersionLookupCache {
+    /// Build a cache for one `colonia run`. Reads `NVD_API_KEY` from the
+    /// environment (empty / unset → NVD disabled, hardcoded fallback only).
     pub fn new() -> Self {
-        Self::default()
+        let api_key = std::env::var(ENV_NVD_API_KEY)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::with_nvd_config(DEFAULT_NVD_CVE_API.to_string(), api_key)
     }
 
-    /// Exact product-token + version lookup against [`KNOWN_VULNERABLE_VERSIONS`].
-    /// Results are cached under a normalized `(product_lower, version)` key.
-    pub fn lookup(&self, product: &str, version: &str) -> Vec<MatchedAdvisory> {
+    /// Test / injection seam: fixed NVD base URL + optional API key.
+    pub fn with_nvd_config(nvd_base_url: String, api_key: Option<String>) -> Self {
+        let has_key = api_key.as_ref().is_some_and(|k| !k.is_empty());
+        let max = if has_key {
+            NVD_MAX_WITH_KEY
+        } else {
+            NVD_MAX_WITHOUT_KEY
+        };
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            api_key: api_key.filter(|k| !k.is_empty()),
+            nvd_base_url,
+            rate_limiter: Mutex::new(NvdRateLimiter::new(max)),
+        }
+    }
+
+    /// Lookup advisories for `product`/`version`. Prefer live NVD when a key
+    /// is configured; on any NVD failure or empty result, fall back to the
+    /// curated table. Results are cached for the rest of this run.
+    pub async fn lookup(
+        &self,
+        product: &str,
+        version: &str,
+        http: &Client,
+    ) -> Vec<MatchedAdvisory> {
         let key = (product.to_ascii_lowercase(), version.to_string());
         {
             let guard = self.inner.lock().expect("version lookup cache lock");
@@ -132,16 +207,160 @@ impl VersionLookupCache {
             }
         }
 
-        let matches = lookup_hardcoded(product, version);
+        let matches = self.resolve_uncached(product, version, http).await;
+
         let mut guard = self.inner.lock().expect("version lookup cache lock");
         guard.entry(key).or_insert_with(|| matches.clone());
         matches
+    }
+
+    async fn resolve_uncached(
+        &self,
+        product: &str,
+        version: &str,
+        http: &Client,
+    ) -> Vec<MatchedAdvisory> {
+        if let Some(key) = self.api_key.as_deref() {
+            match self.query_nvd(product, version, key, http).await {
+                Ok(hits) if !hits.is_empty() => return hits,
+                Ok(_) => {
+                    tracing::debug!(
+                        product,
+                        version,
+                        "NVD returned zero CVEs for CPE; falling back to curated table"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        product,
+                        version,
+                        error = %err,
+                        "NVD lookup failed; falling back to curated table"
+                    );
+                }
+            }
+        }
+
+        lookup_hardcoded(product, version)
+    }
+
+    async fn query_nvd(
+        &self,
+        product: &str,
+        version: &str,
+        api_key: &str,
+        http: &Client,
+    ) -> anyhow::Result<Vec<MatchedAdvisory>> {
+        let Some(cpe) = cpe_name_for_banner_product(product, version) else {
+            anyhow::bail!("no CPE mapping for product token {product:?}");
+        };
+
+        let mut attempt = 0u32;
+        loop {
+            self.pace().await;
+
+            let url = format!(
+                "{}{}cpeName={}",
+                self.nvd_base_url,
+                if self.nvd_base_url.contains('?') {
+                    "&"
+                } else {
+                    "?"
+                },
+                // NVD documents CPE names with literal `:` / `*` in the query
+                // (see their cpeName examples). No `reqwest` `query` feature
+                // in this workspace — build the URL explicitly.
+                cpe
+            );
+            let response = http
+                .get(&url)
+                // apiKey in the header — never as a query parameter.
+                .header("apiKey", api_key)
+                .send()
+                .await
+                .context("NVD HTTP request failed")?;
+            let status = response.status();
+
+            if status.as_u16() == 429 {
+                if attempt >= NVD_429_MAX_RETRIES {
+                    anyhow::bail!("NVD HTTP 429 after {NVD_429_MAX_RETRIES} backoffs");
+                }
+                attempt += 1;
+                tracing::warn!(attempt, "NVD rate-limited (429); backing off");
+                tokio::time::sleep(NVD_429_BACKOFF).await;
+                continue;
+            }
+
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                anyhow::bail!("NVD rejected API key (HTTP {status})");
+            }
+            if !status.is_success() {
+                anyhow::bail!("NVD returned HTTP {status}");
+            }
+
+            let body: serde_json::Value = response
+                .json()
+                .await
+                .context("NVD response was not valid JSON")?;
+            return Ok(parse_nvd_cve_response(&body));
+        }
+    }
+
+    async fn pace(&self) {
+        // Spin until we can record a stamp. Sleeps happen without holding the lock.
+        loop {
+            let maybe_wait = {
+                let mut limiter = self.rate_limiter.lock().expect("nvd rate limiter");
+                let now = Instant::now();
+                while limiter
+                    .stamps
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) >= NVD_WINDOW)
+                {
+                    limiter.stamps.pop_front();
+                }
+                if limiter.stamps.len() < limiter.max_per_window {
+                    limiter.stamps.push_back(Instant::now());
+                    None
+                } else {
+                    let oldest = *limiter.stamps.front().expect("at capacity ⇒ non-empty");
+                    Some(
+                        NVD_WINDOW.saturating_sub(now.duration_since(oldest))
+                            + Duration::from_millis(5),
+                    )
+                }
+            };
+            match maybe_wait {
+                None => return,
+                Some(wait) => tokio::time::sleep(wait).await,
+            }
+        }
     }
 
     /// Number of distinct product+version keys already memoized (tests / diagnostics).
     pub fn cached_key_count(&self) -> usize {
         self.inner.lock().expect("version lookup cache lock").len()
     }
+
+    /// Whether this cache will attempt live NVD queries.
+    pub fn nvd_enabled(&self) -> bool {
+        self.api_key.is_some()
+    }
+}
+
+/// Map a `Server:` product token + version to a CPE 2.3 name NVD accepts.
+/// Returns `None` for unrecognized products (NVD skipped → hardcoded fallback).
+pub fn cpe_name_for_banner_product(product: &str, version: &str) -> Option<String> {
+    let vendor_product = match product.to_ascii_lowercase().as_str() {
+        "apache" => ("apache", "http_server"),
+        // Historical NVD CPE; F5 acquired nginx — both appear in the wild.
+        "nginx" => ("f5", "nginx"),
+        _ => return None,
+    };
+    Some(format!(
+        "cpe:2.3:a:{}:{}:{}:*:*:*:*:*:*:*",
+        vendor_product.0, vendor_product.1, version
+    ))
 }
 
 fn lookup_hardcoded(product: &str, version: &str) -> Vec<MatchedAdvisory> {
@@ -156,6 +375,82 @@ fn lookup_hardcoded(product: &str, version: &str) -> Vec<MatchedAdvisory> {
             source: SOURCE_HARDCODED_KNOWN_CVES.to_string(),
         })
         .collect()
+}
+
+/// Parse NVD CVE API 2.0 JSON into [`MatchedAdvisory`] rows (`source = nvd-api`).
+fn parse_nvd_cve_response(body: &serde_json::Value) -> Vec<MatchedAdvisory> {
+    let Some(vulns) = body.get("vulnerabilities").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in vulns {
+        let Some(cve) = item.get("cve") else {
+            continue;
+        };
+        let Some(id) = cve.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+
+        let summary = cve
+            .get("descriptions")
+            .and_then(|d| d.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|e| e.get("lang").and_then(|l| l.as_str()) == Some("en"))
+                    .or_else(|| arr.first())
+            })
+            .and_then(|e| e.get("value").and_then(|v| v.as_str()))
+            .unwrap_or(id)
+            .to_string();
+
+        let severity = nvd_severity_from_metrics(cve.get("metrics"));
+
+        let mut urls = Vec::new();
+        urls.push(format!("https://nvd.nist.gov/vuln/detail/{id}"));
+        if let Some(refs) = cve.get("references").and_then(|r| r.as_array()) {
+            for r in refs.iter().take(5) {
+                if let Some(u) = r.get("url").and_then(|v| v.as_str()) {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        urls.sort();
+        urls.dedup();
+
+        out.push(MatchedAdvisory {
+            cve_ids: vec![id.to_string()],
+            advisory_urls: urls,
+            severity,
+            summary,
+            source: SOURCE_NVD_API.to_string(),
+        });
+    }
+    out
+}
+
+fn nvd_severity_from_metrics(metrics: Option<&serde_json::Value>) -> Severity {
+    let Some(metrics) = metrics else {
+        return Severity::Medium;
+    };
+    for key in ["cvssMetricV31", "cvssMetricV30", "cvssMetricV2"] {
+        if let Some(arr) = metrics.get(key).and_then(|v| v.as_array())
+            && let Some(sev) = arr
+                .first()
+                .and_then(|m| m.get("cvssData"))
+                .and_then(|d| d.get("baseSeverity").or_else(|| d.get("baseScore")))
+            && let Some(s) = sev.as_str()
+        {
+            return match s.to_ascii_uppercase().as_str() {
+                "CRITICAL" => Severity::Critical,
+                "HIGH" => Severity::High,
+                "MEDIUM" | "MODERATE" => Severity::Medium,
+                "LOW" => Severity::Low,
+                _ => Severity::Medium,
+            };
+        }
+    }
+    Severity::Medium
 }
 
 /// `Apache/2.4.49 (Unix)` → product `Apache`, version `2.4.49`.
@@ -183,7 +478,7 @@ pub fn parse_server_banner(server_header: &str) -> Option<ParsedServerBanner> {
     })
 }
 
-/// Scoped GET of `http://{host}/`, extract `Server:`, match curated CVEs.
+/// Scoped GET of `http://{host}/`, extract `Server:`, match NVD and/or curated CVEs.
 pub async fn check_version_fingerprint(
     host: &str,
     http: &Client,
@@ -216,20 +511,21 @@ pub async fn check_version_fingerprint(
         return Ok(Vec::new());
     };
 
-    let matches = cache.lookup(&parsed.product, &parsed.version);
+    let matches = cache.lookup(&parsed.product, &parsed.version, http).await;
     if matches.is_empty() {
         return Ok(Vec::new());
     }
 
-    // One finding per host covering every curated advisory that hit this banner.
     let mut all_cve_ids = Vec::new();
     let mut all_urls = Vec::new();
     let mut summaries = Vec::new();
     let mut severity = Severity::Low;
+    let mut sources: Vec<String> = Vec::new();
     for m in &matches {
         all_cve_ids.extend(m.cve_ids.iter().cloned());
         all_urls.extend(m.advisory_urls.iter().cloned());
         summaries.push(m.summary.clone());
+        sources.push(m.source.clone());
         if m.severity > severity {
             severity = m.severity;
         }
@@ -238,6 +534,11 @@ pub async fn check_version_fingerprint(
     all_cve_ids.dedup();
     all_urls.sort();
     all_urls.dedup();
+    sources.sort();
+    sources.dedup();
+    // One source label when homogeneous; otherwise join (should not happen
+    // with current prefer-NVD-then-fallback logic, which uses one backend).
+    let source_label = sources.join(",");
 
     Ok(vec![Candidate {
         finding_draft: Finding {
@@ -255,10 +556,14 @@ pub async fn check_version_fingerprint(
                     "version": parsed.version,
                     "cve_ids": all_cve_ids,
                     "advisory_urls": all_urls,
-                    "source": SOURCE_HARDCODED_KNOWN_CVES,
-                    "source_limitation": "curated exact product+version rows; not a live NVD/OSV query",
+                    "source": source_label,
+                    "source_limitation": if source_label == SOURCE_NVD_API {
+                        "live NVD CVE API 2.0 CPE query; absence of further CVEs is not a clean bill of health"
+                    } else {
+                        "curated exact product+version rows (NVD unavailable, rejected, empty, or no CPE mapping)"
+                    },
                     "summaries": summaries,
-                    "reason": "live Server: banner exact-matches a curated known-vulnerable version row",
+                    "reason": "live Server: banner matched a known-vulnerable version via the labeled source",
                 }),
             },
         },
@@ -269,15 +574,14 @@ pub async fn check_version_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Utc::now();
-        let expires_at = issued_at + Duration::hours(1);
+        let expires_at = issued_at + chrono::Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
             issued_at,
@@ -286,15 +590,34 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
+    fn sample_nvd_body(cve_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "resultsPerPage": 1,
+            "startIndex": 0,
+            "totalResults": 1,
+            "format": "NVD_CVE",
+            "version": "2.0",
+            "timestamp": "2026-01-01T00:00:00.000",
+            "vulnerabilities": [{
+                "cve": {
+                    "id": cve_id,
+                    "descriptions": [{
+                        "lang": "en",
+                        "value": "Path traversal in Apache HTTP Server 2.4.49"
+                    }],
+                    "metrics": {
+                        "cvssMetricV31": [{
+                            "cvssData": {
+                                "baseSeverity": "CRITICAL"
+                            }
+                        }]
+                    },
+                    "references": [{
+                        "url": "https://httpd.apache.org/security/vulnerabilities_24.html"
+                    }]
+                }
+            }]
+        })
     }
 
     #[test]
@@ -312,6 +635,19 @@ mod tests {
     }
 
     #[test]
+    fn cpe_mapping_covers_apache_and_nginx() {
+        assert_eq!(
+            cpe_name_for_banner_product("Apache", "2.4.49").as_deref(),
+            Some("cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*")
+        );
+        assert_eq!(
+            cpe_name_for_banner_product("nginx", "1.3.9").as_deref(),
+            Some("cpe:2.3:a:f5:nginx:1.3.9:*:*:*:*:*:*:*")
+        );
+        assert!(cpe_name_for_banner_product("cloudflare", "1.0").is_none());
+    }
+
+    #[test]
     fn curated_table_includes_fixture_cve_2021_41773() {
         let hits = lookup_hardcoded("Apache", "2.4.49");
         assert_eq!(hits.len(), 1);
@@ -324,18 +660,178 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lookup_cache_memoizes_repeated_product_version() {
-        let cache = VersionLookupCache::new();
-        let first = cache.lookup("Apache", "2.4.49");
-        let second = cache.lookup("Apache", "2.4.49");
+    #[tokio::test]
+    async fn lookup_cache_memoizes_repeated_product_version() {
+        let cache = VersionLookupCache::with_nvd_config(
+            "http://127.0.0.1:9/unreachable".into(),
+            None, // no key → hardcoded only
+        );
+        let http = Client::new();
+        let first = cache.lookup("Apache", "2.4.49", &http).await;
+        let second = cache.lookup("Apache", "2.4.49", &http).await;
         assert_eq!(first, second);
         assert_eq!(cache.cached_key_count(), 1);
-        let _ = cache.lookup("Apache", "2.4.68");
+        let _ = cache.lookup("Apache", "2.4.68", &http).await;
         assert_eq!(cache.cached_key_count(), 2);
-        let again = cache.lookup("apache", "2.4.49"); // case-normalized key
+        let again = cache.lookup("apache", "2.4.49", &http).await;
         assert_eq!(again, first);
         assert_eq!(cache.cached_key_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn nvd_success_labels_source_nvd_api() {
+        let nvd = MockServer::start().await;
+        let cpe = cpe_name_for_banner_product("Apache", "2.4.49").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .and(query_param("cpeName", cpe.as_str()))
+            .and(header("apiKey", "test-nvd-key"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_nvd_body("CVE-2021-41773")),
+            )
+            .expect(1)
+            .mount(&nvd)
+            .await;
+
+        let cache = VersionLookupCache::with_nvd_config(
+            format!("{}/rest/json/cves/2.0", nvd.uri()),
+            Some("test-nvd-key".into()),
+        );
+        let http = Client::new();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, SOURCE_NVD_API);
+        assert!(hits[0].cve_ids.iter().any(|id| id == "CVE-2021-41773"));
+        assert!(cache.nvd_enabled());
+    }
+
+    #[tokio::test]
+    async fn nvd_unreachable_falls_back_to_hardcoded() {
+        let cache = VersionLookupCache::with_nvd_config(
+            "http://127.0.0.1:9/no-nvd-here".into(),
+            Some("test-nvd-key".into()),
+        );
+        let http = Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert_eq!(hits.len(), 1, "must fall back to curated row, got {hits:?}");
+        assert_eq!(hits[0].source, SOURCE_HARDCODED_KNOWN_CVES);
+        assert!(hits[0].cve_ids.iter().any(|id| id == "CVE-2021-41773"));
+    }
+
+    #[tokio::test]
+    async fn nvd_rejected_key_falls_back_to_hardcoded() {
+        let nvd = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .and(header("apiKey", "bad-key"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .expect(1)
+            .mount(&nvd)
+            .await;
+
+        let cache = VersionLookupCache::with_nvd_config(
+            format!("{}/rest/json/cves/2.0", nvd.uri()),
+            Some("bad-key".into()),
+        );
+        let http = Client::new();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, SOURCE_HARDCODED_KNOWN_CVES);
+    }
+
+    #[tokio::test]
+    async fn nvd_429_then_success_after_backoff() {
+        let nvd = MockServer::start().await;
+        // First call 429, second 200 — confirms backoff path does not give up
+        // immediately and still labels nvd-api on eventual success.
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&nvd)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_nvd_body("CVE-2021-41773")),
+            )
+            .expect(1)
+            .mount(&nvd)
+            .await;
+
+        let cache = VersionLookupCache::with_nvd_config(
+            format!("{}/rest/json/cves/2.0", nvd.uri()),
+            Some("test-nvd-key".into()),
+        );
+        let http = Client::new();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert_eq!(hits[0].source, SOURCE_NVD_API);
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_never_calls_nvd_uses_hardcoded() {
+        let nvd = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_nvd_body("CVE-9999-0001")),
+            )
+            .expect(0)
+            .mount(&nvd)
+            .await;
+
+        let cache =
+            VersionLookupCache::with_nvd_config(format!("{}/rest/json/cves/2.0", nvd.uri()), None);
+        let http = Client::new();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert_eq!(hits[0].source, SOURCE_HARDCODED_KNOWN_CVES);
+        assert!(!cache.nvd_enabled());
+    }
+
+    #[tokio::test]
+    async fn check_version_fingerprint_records_nvd_source_in_evidence() {
+        let nvd = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_nvd_body("CVE-2021-41773")),
+            )
+            .mount(&nvd)
+            .await;
+
+        let banner_host = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("Server", "Apache/2.4.49 (Unix)"),
+            )
+            .mount(&banner_host)
+            .await;
+
+        let host = banner_host.address().to_string();
+        let token = token_for(vec![&host]);
+        let http = Client::new();
+        let cache = VersionLookupCache::with_nvd_config(
+            format!("{}/rest/json/cves/2.0", nvd.uri()),
+            Some("test-nvd-key".into()),
+        );
+
+        let candidates = check_version_fingerprint(&host, &http, &token, &cache)
+            .await
+            .expect("probe");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0]
+                .finding_draft
+                .evidence
+                .extra
+                .get("source")
+                .and_then(|v| v.as_str()),
+            Some(SOURCE_NVD_API)
+        );
     }
 
     #[tokio::test]
@@ -353,7 +849,7 @@ mod tests {
         let host = mock_server.address().to_string();
         let token = token_for(vec!["totally-different.example.com"]);
         let http = Client::new();
-        let cache = VersionLookupCache::new();
+        let cache = VersionLookupCache::with_nvd_config("http://127.0.0.1:9/unused".into(), None);
 
         let result = check_version_fingerprint(&host, &http, &token, &cache).await;
         assert!(
@@ -386,7 +882,7 @@ mod tests {
         let host = mock_server.address().to_string();
         let token = token_for(vec![&host]);
         let http = Client::new();
-        let cache = VersionLookupCache::new();
+        let cache = VersionLookupCache::with_nvd_config("http://127.0.0.1:9/unused".into(), None);
 
         let candidates = check_version_fingerprint(&host, &http, &token, &cache)
             .await
@@ -431,7 +927,7 @@ mod tests {
         let host = mock_server.address().to_string();
         let token = token_for(vec![&host]);
         let http = Client::new();
-        let cache = VersionLookupCache::new();
+        let cache = VersionLookupCache::with_nvd_config("http://127.0.0.1:9/unused".into(), None);
 
         let candidates = check_version_fingerprint(&host, &http, &token, &cache)
             .await
@@ -445,14 +941,13 @@ mod tests {
     // ---- real fixture stack (8090 old / 8091 current) -------------------
 
     #[tokio::test]
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     async fn fixture_version_banner_old_host_is_flagged_with_cve_2021_41773() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8090";
         let token = token_for(vec![host]);
         let http = Client::new();
-        let cache = VersionLookupCache::new();
+        // No NVD key in CI unit path for this fixture — curated table must hit.
+        let cache = VersionLookupCache::with_nvd_config("http://127.0.0.1:9/unused".into(), None);
 
         let candidates = check_version_fingerprint(host, &http, &token, &cache)
             .await
@@ -486,14 +981,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     async fn fixture_version_banner_current_host_produces_zero_findings() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8091";
         let token = token_for(vec![host]);
         let http = Client::new();
-        let cache = VersionLookupCache::new();
+        let cache = VersionLookupCache::with_nvd_config("http://127.0.0.1:9/unused".into(), None);
 
         let candidates = check_version_fingerprint(host, &http, &token, &cache)
             .await

@@ -189,15 +189,14 @@ jobs:
     runs-on: ubuntu-latest
     # Neither colonia-recon's nor colonia-prover's real-fixture integration
     # tests run under the plain `cargo test --workspace` in the `test` job
-    # above -- they're gated behind COLONIA_RECON_FIXTURE_TESTS /
-    # COLONIA_PROVER_FIXTURE_TESTS specifically so a machine without Docker
-    # running doesn't fail `cargo test`. That means, until this job
-    # existed, NOTHING in CI ever actually ran them: a core.autocrlf-driven
-    # CRLF corruption of a fixture file (found and fixed while building
-    # colonia-prover) would have sailed through every other job here green.
-    # This job's entire purpose is closing that gap. colonia-cli's
-    # `tests/e2e.rs` (COLONIA_CLI_E2E_TESTS) joined the same gate for the
-    # same reason: it's the one test that exercises the full
+    # above -- they're marked `#[ignore]` (with ignore messages that name
+    # COLONIA_RECON_FIXTURE_TESTS / COLONIA_PROVER_FIXTURE_TESTS /
+    # COLONIA_VALIDATOR_FIXTURE_TESTS / COLONIA_CLI_E2E_TESTS) so a machine
+    # without Docker running doesn't fail `cargo test`. This job closes the
+    # gap by bringing the fixture stack up, setting those env vars, and
+    # running `cargo test --workspace -- --include-ignored` so ignored
+    # fixture tests actually execute. colonia-cli's `tests/e2e.rs` is in
+    # the same set: it's the one test that exercises the full
     # recon -> validate -> prove -> verify pipeline together, end to end,
     # against the real fixture, rather than one crate's slice of it.
     steps:
@@ -252,13 +251,13 @@ jobs:
       - name: Bring up and verify the fixture stack
         run: bash fixtures/verify.sh
 
-      - name: cargo test --workspace (fixture tests enabled)
+      - name: cargo test --workspace -- --include-ignored (fixture tests)
         env:
           COLONIA_RECON_FIXTURE_TESTS: "1"
           COLONIA_PROVER_FIXTURE_TESTS: "1"
           COLONIA_VALIDATOR_FIXTURE_TESTS: "1"
           COLONIA_CLI_E2E_TESTS: "1"
-        run: cargo test --workspace
+        run: cargo test --workspace -- --include-ignored
 
       - name: Show fixture container logs (on failure only)
         if: failure()

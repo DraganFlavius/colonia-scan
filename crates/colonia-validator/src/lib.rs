@@ -13,8 +13,8 @@
 //! probes — never write commands), Milestone 3 [`check_reflected_xss`]
 //! (inert marker reflection with exact unescaped-angle-bracket confirmation),
 //! and [`check_ssti`] (safe-arithmetic-only template evaluation confirmation),
-//! and [`check_version_fingerprint`] (Server: banner extraction + curated
-//! known-CVE exact match — see `CONTRACT.md` for why this is not live NVD/OSV).
+//! and [`check_version_fingerprint`] (Server: banner extraction + optional
+//! live NVD CPE lookup with curated-table fallback — see `CONTRACT.md`).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -78,8 +78,9 @@ pub use tls_health::{
 };
 pub use unauth_services::{ServiceKind, check_unauthenticated_service};
 pub use version_fingerprint::{
-    KNOWN_VULNERABLE_VERSIONS, KnownVulnerableVersion, MatchedAdvisory, ParsedServerBanner,
-    SOURCE_HARDCODED_KNOWN_CVES, VersionLookupCache, check_version_fingerprint,
+    DEFAULT_NVD_CVE_API, ENV_NVD_API_KEY, KNOWN_VULNERABLE_VERSIONS, KnownVulnerableVersion,
+    MatchedAdvisory, ParsedServerBanner, SOURCE_HARDCODED_KNOWN_CVES, SOURCE_NVD_API,
+    VersionLookupCache, check_version_fingerprint, cpe_name_for_banner_product,
     parse_server_banner,
 };
 

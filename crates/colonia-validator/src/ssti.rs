@@ -200,17 +200,6 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     #[test]
     fn uses_the_shared_injection_param_list() {
         assert_eq!(
@@ -476,11 +465,9 @@ mod tests {
 
     // ---- real fixture stack (8088 vulnerable / 8089 safe) --------------
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_ssti_vulnerable_host_is_flagged() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8088";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -524,11 +511,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_ssti_safe_host_produces_zero_findings() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8089";
         let token = token_for(vec![host]);
         let http = Client::new();
