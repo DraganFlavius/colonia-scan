@@ -34,6 +34,12 @@ pub trait Proof {
 /// Proves a finding by replaying the literal HTTP request/response pair
 /// that demonstrated it — e.g. `GET /.git/HEAD` returning a real Git ref.
 ///
+/// Replaying an exchange only re-validates that specific recorded exchange —
+/// never any external, out-of-band claim a Finding's evidence might separately
+/// reference (for example a CVE / advisory-database match stored alongside the
+/// exchange). Future evidence shapes that combine a replayable HTTP capture
+/// with an external attribution must keep that boundary explicit.
+///
 /// Evidence encoding is `request || NUL || response`. That is safe for
 /// Milestone 1 HTTP text (and kept stable for `colonia-verify --replay`),
 /// but it is **not** used by [`RawExchangeProof`] — binary wire payloads
@@ -77,11 +83,14 @@ impl Proof for HttpReplayProof {
 ///
 /// # Why this exists (Milestone 2)
 /// [`HttpReplayProof`] is honest only when the confirming exchange really
-/// was HTTP. DNS TXT lookups (`WeakDnsHygiene`), TLS handshake observations
-/// (`WeakTlsConfiguration`), and raw TCP probes (`UnauthenticatedNetworkService`)
-/// are not HTTP. Stuffing those into `HttpReplayProof` would lie to
-/// `colonia-verify --replay`, which only knows how to re-GET `http-replay`
-/// evidence.
+/// was HTTP **and** the confirming signal lives in something
+/// `colonia-verify --replay` can re-check (today: response **bodies**).
+/// DNS TXT lookups (`WeakDnsHygiene`), TLS handshake observations
+/// (`WeakTlsConfiguration`), raw TCP probes (`UnauthenticatedNetworkService`),
+/// and version-banner / CVE-attribution captures (`VulnerableSoftwareVersion`
+/// — confirming signal is a `Server:` **header**, with CVE IDs as scan-time
+/// attribution) are not a fit. Stuffing those into `HttpReplayProof` would
+/// lie to `--replay`.
 ///
 /// # Framing — length-prefixed, not NUL-delimited
 /// Request and response are opaque byte strings framed as:

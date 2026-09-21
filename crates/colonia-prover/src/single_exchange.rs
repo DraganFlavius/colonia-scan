@@ -13,8 +13,10 @@
 //! full multi-probe checker and then sign a different capture.
 //!
 //! # HTTP vs raw evidence
-//! - Response hygiene, known-path, XSS, SSTI, version-banner → [`HttpReplayProof`].
-//! - DNS hygiene, TLS health, unauthenticated services → [`RawExchangeProof`]
+//! - Response hygiene, known-path, XSS, SSTI → [`HttpReplayProof`].
+//! - DNS hygiene, TLS health, unauthenticated services, **version-banner /
+//!   CVE attribution** → [`RawExchangeProof`] (banner is header evidence;
+//!   CVE IDs are scan-time attribution — not HTTP-body replay material).
 //!   (see `colonia_common::proof` for why `HttpReplayProof` would be a lie).
 
 use anyhow::{Context, Result, bail};
@@ -466,8 +468,13 @@ async fn prove_ssti(
 /// change independently of what a host advertises today.
 ///
 /// The signed artifact therefore carries:
-/// - **Live proof bytes** ([`HttpReplayProof`]): the re-confirmed `Server:`
-///   header from this proof-time GET.
+/// - **Live proof bytes** ([`RawExchangeProof`], kind `"raw-exchange"`): the
+///   re-confirmed `Server:` header from this proof-time GET. This is
+///   deliberately **not** [`HttpReplayProof`]: the confirming signal is a
+///   response header, and `colonia-verify --replay` only compares live HTTP
+///   **bodies** against recorded evidence — a headers-only capture would
+///   produce a misleading DRIFT/FAIL. `"raw-exchange"` reuses the existing
+///   clean `--replay` refusal for non-`http-replay` kinds.
 /// - **Finding `evidence.extra`**: `cve_ids`, `source`, and
 ///   `cve_match_timing = "matched_at_detection"` — clearly labeled as the
 ///   scan-time match, not a live re-validation.
@@ -478,7 +485,7 @@ async fn prove_vulnerable_software_version(
     candidate: &Candidate,
     http: &Client,
     _token: &ScopeToken,
-) -> Result<(HttpReplayProof, Finding)> {
+) -> Result<(RawExchangeProof, Finding)> {
     let host = candidate.finding_draft.target.as_str();
     let extra = &candidate.finding_draft.evidence.extra;
     let expected_banner = extra
@@ -528,10 +535,10 @@ async fn prove_vulnerable_software_version(
         );
     }
 
-    let proof = HttpReplayProof {
-        request: format!("GET {url} HTTP/1.1"),
-        response: format!("HTTP/1.1 {status}\nServer: {live_banner}\n"),
-    };
+    let proof = RawExchangeProof::from_utf8_exchange(
+        format!("GET {url} HTTP/1.1"),
+        format!("HTTP/1.1 {status}\nServer: {live_banner}\n"),
+    );
 
     let mut finding = candidate.finding_draft.clone();
     let mut annotated = finding.evidence.extra.clone();
@@ -767,7 +774,7 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity};
-    use colonia_common::proof::HttpReplayProof;
+    use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::validator_contract::Confidence;
     use colonia_validator::{
@@ -1232,16 +1239,17 @@ mod tests {
         );
     }
 
-    /// Version-banner artifact must record the live `Server:` banner in proof
-    /// bytes and the CVE ID / source distinctly in finding.extra, labeled as
-    /// matched at detection time.
+    /// Version-banner artifact must record the live `Server:` banner in
+    /// raw-exchange proof bytes and the CVE ID / source distinctly in
+    /// finding.extra, labeled as matched at detection time.
     #[test]
     fn signed_version_banner_artifact_records_live_banner_and_cve_distinctly() {
         let banner = "Apache/2.4.49 (Unix)";
-        let proof = HttpReplayProof {
-            request: "GET http://host/ HTTP/1.1".into(),
-            response: format!("HTTP/1.1 200\nServer: {banner}\n"),
-        };
+        let proof = RawExchangeProof::from_utf8_exchange(
+            "GET http://host/ HTTP/1.1",
+            format!("HTTP/1.1 200\nServer: {banner}\n"),
+        );
+        assert_eq!(proof.kind(), "raw-exchange");
         let finding = Finding {
             id: Uuid::new_v4(),
             target: "host".into(),
@@ -1264,11 +1272,17 @@ mod tests {
         };
         let signing_key = generate_dev_keypair();
         let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
-        let response = http_replay_response_half(&artifact.proof_evidence);
-        assert_eq!(
-            header_line_value(&response, "Server").as_deref(),
-            Some(banner),
-            "proof bytes must carry the live Server: banner"
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+        // Default (non-replay) hash/signature verification does not depend on
+        // proof kind — still must PASS.
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+
+        let decoded = RawExchangeProof::from_evidence_bytes(&artifact.proof_evidence)
+            .expect("raw-exchange framing");
+        let response = String::from_utf8(decoded.response).expect("response UTF-8");
+        assert!(
+            response.contains(&format!("Server: {banner}")),
+            "proof bytes must carry the live Server: banner, got {response:?}"
         );
         let cves = artifact
             .finding
@@ -1572,12 +1586,19 @@ mod tests {
         let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
             .await
             .expect("prove version banner");
-        assert_eq!(artifact.proof_kind, "http-replay");
-        let response = http_replay_response_half(&artifact.proof_evidence);
         assert_eq!(
-            header_line_value(&response, "Server").as_deref(),
-            Some("Apache/2.4.49 (Unix)"),
-            "proof must carry the live re-confirmed Server: banner"
+            artifact.proof_kind, "raw-exchange",
+            "version-banner proofs must be raw-exchange so --replay refuses cleanly"
+        );
+        // Default verify (hash + signatures) must still PASS for raw-exchange.
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+
+        let decoded = RawExchangeProof::from_evidence_bytes(&artifact.proof_evidence)
+            .expect("raw-exchange framing");
+        let response = String::from_utf8(decoded.response).expect("response UTF-8");
+        assert!(
+            response.contains("Server: Apache/2.4.49 (Unix)"),
+            "proof must carry the live re-confirmed Server: banner, got {response:?}"
         );
         let cves = artifact
             .finding
@@ -1608,6 +1629,5 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some(SOURCE_HARDCODED_KNOWN_CVES)
         );
-        assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 }
