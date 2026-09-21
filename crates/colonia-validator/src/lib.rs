@@ -40,9 +40,12 @@
 
 mod dns_hygiene;
 mod fingerprints;
+mod injection_params;
 mod known_paths;
 mod path_fingerprints;
+mod reflected_xss;
 pub mod response_hygiene;
+mod ssti;
 mod tls_health;
 mod unauth_services;
 

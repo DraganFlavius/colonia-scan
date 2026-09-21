@@ -85,6 +85,21 @@ pub enum VulnClass {
     /// A network service (e.g. Redis, MongoDB) accepts connections without
     /// authentication.
     UnauthenticatedNetworkService,
+
+    // ---- Milestone 3: XSS / SSTI / version banners ----
+    /// User-controlled input is echoed into an HTML response without
+    /// escaping (reflected XSS). Detector and probe-marker details stay
+    /// validator-internal — not a shared colonia-common probe type.
+    ReflectedXss,
+    /// User-controlled input is interpolated into a server-side template
+    /// *source* before render (textbook SSTI, e.g. CWE-1336). Probe markers
+    /// (safe arithmetic only) stay validator-internal, separate from XSS.
+    ServerSideTemplateInjection,
+    /// A response advertises a software version string that matches a known
+    /// vulnerable release in an external CVE/advisory database. Matched CVE
+    /// IDs, database identity, and the raw banner travel in
+    /// `evidence.extra` — no vendor-specific request/response types here.
+    VulnerableSoftwareVersion,
 }
 
 impl VulnClass {
@@ -106,6 +121,9 @@ impl VulnClass {
             Self::WeakDnsHygiene => "WeakDnsHygiene",
             Self::WeakTlsConfiguration => "WeakTlsConfiguration",
             Self::UnauthenticatedNetworkService => "UnauthenticatedNetworkService",
+            Self::ReflectedXss => "ReflectedXss",
+            Self::ServerSideTemplateInjection => "ServerSideTemplateInjection",
+            Self::VulnerableSoftwareVersion => "VulnerableSoftwareVersion",
         }
     }
 
@@ -128,6 +146,9 @@ impl VulnClass {
             Self::WeakDnsHygiene => "dns-hygiene",
             Self::WeakTlsConfiguration => "tls-health",
             Self::UnauthenticatedNetworkService => "unauthenticated-network-service",
+            Self::ReflectedXss => "reflected-xss",
+            Self::ServerSideTemplateInjection => "server-side-template-injection",
+            Self::VulnerableSoftwareVersion => "vulnerable-software-version",
         }
     }
 }
