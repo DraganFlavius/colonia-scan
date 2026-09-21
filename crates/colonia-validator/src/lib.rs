@@ -12,7 +12,9 @@
 //! rustls `TlsInfo`), [`unauth_services`] (read-only Redis/Mongo/ES
 //! probes — never write commands), Milestone 3 [`check_reflected_xss`]
 //! (inert marker reflection with exact unescaped-angle-bracket confirmation),
-//! and [`check_ssti`] (safe-arithmetic-only template evaluation confirmation).
+//! and [`check_ssti`] (safe-arithmetic-only template evaluation confirmation),
+//! and [`check_version_fingerprint`] (Server: banner extraction + curated
+//! known-CVE exact match — see `CONTRACT.md` for why this is not live NVD/OSV).
 //!
 //! # Contract reminder
 //! Every function here that touches the network takes
@@ -50,6 +52,7 @@ pub mod response_hygiene;
 mod ssti;
 mod tls_health;
 mod unauth_services;
+mod version_fingerprint;
 
 pub use dns_hygiene::{
     REASON_DMARC_POLICY_NONE, REASON_MISSING_DMARC, REASON_MISSING_SPF, REASON_SPF_PASS_ALL,
@@ -73,6 +76,11 @@ pub use tls_health::{
     TlsHandshakeObservation, check_tls_health, evaluate_tls_health, observe_tls_handshake,
 };
 pub use unauth_services::{ServiceKind, check_unauthenticated_service};
+pub use version_fingerprint::{
+    KNOWN_VULNERABLE_VERSIONS, KnownVulnerableVersion, MatchedAdvisory, ParsedServerBanner,
+    SOURCE_HARDCODED_KNOWN_CVES, VersionLookupCache, check_version_fingerprint,
+    parse_server_banner,
+};
 
 use std::sync::LazyLock;
 
