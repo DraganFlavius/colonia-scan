@@ -40,6 +40,10 @@ const SESSION_LIKE_NAME_MARKERS: &[&str] = &[
     "session", "sess", "auth", "token", "jwt", "sid", "sso", "login", "remember",
 ];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!OPEN_REDIRECT_PARAM_NAMES.is_empty());
+const _: () = assert!(!SESSION_LIKE_NAME_MARKERS.is_empty());
+
 /// One scoped GET to `http://{host}/`, then [`check_security_headers`] and
 /// [`check_cookie_flags`] against **that same response** — no per-check
 /// refetch. CORS and open-redirect are separate probes ([`check_cors`],

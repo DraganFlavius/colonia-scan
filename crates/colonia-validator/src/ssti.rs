@@ -41,6 +41,10 @@ const EVALUATED_RESULT: &str = "49";
 /// Do not append object-access / RCE payloads here — ever.
 const SAFE_ARITHMETIC_EXPRESSIONS: &[&str] = &["{{7*7}}", "${7*7}", "#{7*7}", "<%= 7*7 %>"];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!SAFE_ARITHMETIC_EXPRESSIONS.is_empty());
+const _: () = assert!(!SSTI_PATHS.is_empty());
+
 /// Shared injection-point names for this mechanism (same list as XSS).
 #[inline]
 pub(crate) fn injection_param_names() -> &'static [&'static str] {
@@ -234,6 +238,43 @@ mod tests {
         );
     }
 
+    /// Fragments that must never appear in [`SAFE_ARITHMETIC_EXPRESSIONS`].
+    const FORBIDDEN: &[&str] = &[
+        "__",
+        ".",
+        "`",
+        "[",
+        "]",
+        "class",
+        "mro",
+        "globals",
+        "builtins",
+        "import",
+        "config",
+        "self",
+        "request",
+        "os",
+        "popen",
+        "system",
+        "eval",
+        "exec",
+        "lipsum",
+        "cycler",
+        "joiner",
+        "namespace",
+        "subprocess",
+        "open(",
+        "file(",
+        "read(",
+        "write(",
+        "\\x",
+        "{{_",
+        "${_",
+        "#{_",
+    ];
+
+    const _: () = assert!(!FORBIDDEN.is_empty());
+
     #[test]
     fn safe_arithmetic_allow_list_rejects_exploit_like_markers() {
         // The four known-good forms must remain present.
@@ -247,39 +288,6 @@ mod tests {
         // Every entry — including any future fifth syntax — is scanned for
         // genuinely dangerous fragments. Asserting only the four literals
         // would miss an unsafe addition to this array.
-        const FORBIDDEN: &[&str] = &[
-            "__",
-            ".",
-            "`",
-            "[",
-            "]",
-            "class",
-            "mro",
-            "globals",
-            "builtins",
-            "import",
-            "config",
-            "self",
-            "request",
-            "os",
-            "popen",
-            "system",
-            "eval",
-            "exec",
-            "lipsum",
-            "cycler",
-            "joiner",
-            "namespace",
-            "subprocess",
-            "open(",
-            "file(",
-            "read(",
-            "write(",
-            "\\x",
-            "{{_",
-            "${_",
-            "#{_",
-        ];
 
         // Conservative character class: only what the four arithmetic forms need.
         // A fifth marker that introduces letters (config/os/…) or quotes fails here.
@@ -292,10 +300,8 @@ mod tests {
             })
         }
 
-        assert!(
-            !SAFE_ARITHMETIC_EXPRESSIONS.is_empty(),
-            "allow-list must not be empty"
-        );
+        // Non-emptiness of SAFE_ARITHMETIC_EXPRESSIONS is enforced at compile
+        // time (`const _: () = assert!(...)` above), not re-checked at runtime.
         for expr in SAFE_ARITHMETIC_EXPRESSIONS {
             assert!(
                 expr.contains("7*7"),

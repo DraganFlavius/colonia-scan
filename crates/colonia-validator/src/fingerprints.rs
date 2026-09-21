@@ -89,6 +89,9 @@ pub const DEFAULT_FINGERPRINTS: &[TakeoverFingerprint] = &[
     },
 ];
 
+/// Emptied by accident → compile failure, not a delayed test failure.
+const _: () = assert!(!DEFAULT_FINGERPRINTS.is_empty());
+
 #[cfg(test)]
 mod tests {
     use super::*;
