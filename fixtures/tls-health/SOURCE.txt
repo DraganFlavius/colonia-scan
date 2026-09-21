@@ -7,8 +7,8 @@
 #     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 #
 # Intentional properties:
-#   - issuer == subject (self-signed) ? platform verifier rejects
-#   - long-lived notAfter (~10 years) ? live fixture is NOT a wall-clock
+#   - issuer == subject (self-signed) -> platform verifier rejects
+#   - long-lived notAfter (~10 years) -> live fixture is NOT a wall-clock
 #     expiry test; expires-soon / expired are unit-tested on constructed
 #     TlsHandshakeObservation values instead
 #   - SAN matches localhost so the failure mode is trust, not hostname
