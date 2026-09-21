@@ -445,30 +445,18 @@ mod tests {
     // ---- Live fixture integration tests ------------------------------
     //
     // These run against the real fixture stack (fixtures/docker-compose.yml)
-    // and are gated behind an env var so they don't fail in an environment
+    // and are marked `#[ignore]` so they don't fail in an environment
     // without Docker running. To run them:
     //   docker compose -f fixtures/docker-compose.yml up -d
-    //   COLONIA_PROVER_FIXTURE_TESTS=1 cargo test -p colonia-prover
+    //   COLONIA_PROVER_FIXTURE_TESTS=1 cargo test -p colonia-prover -- --ignored
+    // (or `--include-ignored`; CI uses `--include-ignored` with the env var).
     // They target the fixture ports directly (localhost:8081 / :8082)
     // rather than the hostnames in fixtures/hosts.txt, so they don't
     // additionally depend on the system hosts file being edited.
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_PROVER_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_PROVER_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn git_walk_recovers_the_real_fixtures_exact_dummy_content() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let token = token_for(vec!["localhost:8081"]);
         let http = reqwest::Client::new();
 
@@ -567,12 +555,9 @@ mod tests {
     /// `github-pages-404.SOURCE.txt` (captured via a real live fetch
     /// against the actual GitHub Pages 404 page), independent of whatever
     /// any given checkout currently has on disk.
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn dangling_fixture_body_matches_its_documented_external_provenance() {
-        if !fixture_tests_enabled() {
-            return;
-        }
-
         let source_note =
             std::fs::read_to_string("../../fixtures/dangling-cname/github-pages-404.SOURCE.txt")
                 .expect("provenance file must exist relative to the workspace root");
@@ -620,11 +605,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn takeover_proof_matches_the_real_fixtures_404_body_byte_for_byte() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let token = token_for(vec!["localhost:8082"]);
         let http = reqwest::Client::new();
         let candidate = sample_takeover_candidate("localhost:8082");

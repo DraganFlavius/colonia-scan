@@ -36,17 +36,6 @@ use std::time::Duration;
 use colonia_common::recon_contract::FakeDnsResolve;
 use colonia_common::scope::generate_dev_keypair;
 
-fn fixture_e2e_tests_enabled() -> bool {
-    if std::env::var("COLONIA_CLI_E2E_TESTS").is_err() {
-        eprintln!(
-            "skipping colonia-cli e2e test: set COLONIA_CLI_E2E_TESTS=1 with the fixture stack \
-             running (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-        );
-        return false;
-    }
-    true
-}
-
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("colonia-cli-e2e-{label}-{}", uuid::Uuid::new_v4()))
 }
@@ -77,12 +66,9 @@ fn run_colonia_cli(args: &[&str]) -> String {
 /// still happens in `check_known_paths`; listing each class here would
 /// only duplicate that crate's own fixture tests and inflate this
 /// pipeline walk.
+#[ignore = "requires fixture stack; set COLONIA_CLI_E2E_TESTS=1"]
 #[tokio::test]
 async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
-    if !fixture_e2e_tests_enabled() {
-        return;
-    }
-
     let work_dir = unique_temp_dir("run");
     let keys_dir = work_dir.join("keys");
     let scope_token_path = work_dir.join("scope.json");

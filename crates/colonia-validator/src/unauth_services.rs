@@ -298,22 +298,9 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_unauth_redis_ping_is_detected() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         // Scope checks bare host; port is the compose-published 6380→6379 map.
         let host = "localhost";
         let token = token_for(vec![host]);
@@ -350,11 +337,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_unauth_mongo_hello_is_detected() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost";
         let token = token_for(vec![host]);
         let candidate = check_unauthenticated_service(host, 27018, ServiceKind::MongoDb, &token)

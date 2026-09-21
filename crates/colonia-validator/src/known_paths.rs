@@ -128,17 +128,6 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     fn classes_of(candidates: &[Candidate]) -> Vec<VulnClass> {
         let mut v: Vec<_> = candidates
             .iter()
@@ -164,11 +153,9 @@ mod tests {
 
     // ---- real fixture stack (localhost:8085) ----------------------------
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_known_paths_host_flags_each_simulated_fingerprint() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8085";
         let token = token_for(vec![host]);
         let http = Client::new();

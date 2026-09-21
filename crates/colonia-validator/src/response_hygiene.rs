@@ -530,17 +530,6 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     fn classes_of(candidates: &[Candidate]) -> Vec<VulnClass> {
         let mut v: Vec<_> = candidates
             .iter()
@@ -552,11 +541,9 @@ mod tests {
 
     // ---- real fixture stack (8083 good / 8084 bad) ----------------------
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_good_host_produces_zero_header_and_cookie_findings() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8083";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -571,11 +558,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_bad_host_produces_missing_headers_and_clickjacking() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -601,11 +586,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_cors_endpoint_is_flagged_for_reflected_origin_with_credentials() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -622,11 +605,9 @@ mod tests {
         assert_eq!(candidates[0].confidence, Confidence::Confirmed);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_open_redirect_endpoint_is_flagged() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();

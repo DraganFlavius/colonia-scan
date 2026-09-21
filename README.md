@@ -48,9 +48,12 @@ never claims or registers anything it finds; it only observes and proves.
   expression evaluates at the injection point (canary sandwich). No
   object-access / RCE payloads are ever sent.
 - **Vulnerable software version** — `Server:` banner extraction matched
-  against the curated `colonia-hardcoded-known-cves` table (not a live
-  NVD/OSV query). Proof re-confirms the live banner as `raw-exchange`;
-  CVE IDs are labeled matched-at-detection.
+  via live NVD CVE API 2.0 when `NVD_API_KEY` is set (CPE query; key in
+  the `apiKey` header; paced + 429 backoff), otherwise the curated
+  `colonia-hardcoded-known-cves` table. Evidence labels which source
+  actually matched (`nvd-api` vs `colonia-hardcoded-known-cves`). Proof
+  re-confirms the live banner as `raw-exchange`; CVE IDs are labeled
+  matched-at-detection.
 
 `VulnClass` stays a flat, exhaustive enum (one variant per class —
 twenty classes across M1–M3 Val A). `run-summary.json` still counts per
@@ -121,7 +124,7 @@ the fixture-based, full pipeline walkthrough, run the same way in CI:
 # real running fixture over real HTTP/TLS/TCP, then a real colonia-verify
 # PASS check on every artifact produced (M1 + each M2 mechanism + each
 # M3 Val A class: reflected XSS, SSTI, vulnerable software version).
-COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --nocapture
+COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --include-ignored --nocapture
 ```
 
 Against a **real** authorized target (a domain you have documented,

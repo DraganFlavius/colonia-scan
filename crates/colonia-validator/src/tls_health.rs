@@ -462,17 +462,6 @@ mod tests {
             .collect()
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     fn modern_valid_observation(now: DateTime<Utc>) -> TlsHandshakeObservation {
         TlsHandshakeObservation {
             negotiated_version: ObservedTlsVersion::Tls13,
@@ -657,11 +646,9 @@ mod tests {
 
     // ---- live fixture (localhost:8543 self-signed) --------------------------
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_selfsigned_https_flags_self_signed_via_live_handshake() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8543";
         let token = token_for(vec![host]);
 

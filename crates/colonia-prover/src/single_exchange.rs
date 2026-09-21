@@ -800,17 +800,6 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_PROVER_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_PROVER_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     fn unique_temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("colonia-prover-m2-{label}-{}", Uuid::new_v4()))
     }
@@ -837,11 +826,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_response_hygiene_proves_and_verifies() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -862,11 +849,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_known_paths_proves_and_verifies() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8085";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -921,11 +906,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_tls_health_proves_and_verifies() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8543";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1014,11 +997,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_unauth_redis_proves_and_verifies() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost";
         let port = 6380;
         let token = token_for(vec![host]);
@@ -1354,11 +1335,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_cors_signed_bytes_satisfy_detection_without_pipeline() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1384,11 +1363,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_open_redirect_signed_bytes_satisfy_detection_without_pipeline() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8084";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1438,11 +1415,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_known_path_signed_bytes_satisfy_fingerprint_without_pipeline() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8085";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1480,11 +1455,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_xss_signed_bytes_satisfy_detection_without_pipeline() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8087";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1520,11 +1493,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_ssti_signed_bytes_satisfy_detection_without_pipeline() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8088";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -1566,11 +1537,9 @@ mod tests {
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_PROVER_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_version_banner_artifact_records_live_banner_and_cve() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8090";
         let token = token_for(vec![host]);
         let http = Client::new();

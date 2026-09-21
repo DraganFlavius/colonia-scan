@@ -44,8 +44,8 @@ const MAX_CNAME_HOPS: usize = 5;
 /// nondeterministic failures from network conditions, resolver caching, or
 /// a target host's own uptime have no business deciding whether this
 /// crate's *logic* is correct. The one test that legitimately needs the
-/// real network ([`tests` module's fixture smoke test][crate], gated behind
-/// an environment variable) uses [`HickoryResolve`] explicitly instead.
+/// real network ([`tests` module's fixture smoke test][crate], marked
+/// `#[ignore]` and requiring `COLONIA_RECON_FIXTURE_TESTS=1`) uses [`HickoryResolve`] explicitly instead.
 pub struct Recon {
     resolver: Box<dyn DnsResolve>,
     http: reqwest::Client,
@@ -288,27 +288,19 @@ mod tests {
         );
     }
 
-    /// Real-fixture integration test, gated behind an environment variable
-    /// so the normal `cargo test` / CI run never depends on network access
-    /// or the Milestone-1 fixture stack being up.
+    /// Real-fixture integration test, marked `#[ignore]` so the normal
+    /// `cargo test` / default CI job never depends on network access or the
+    /// Milestone-1 fixture stack being up.
     ///
     /// To run it: start the fixture (`docker compose -f
     /// fixtures/docker-compose.yml up -d`), add the two hostnames from
-    /// `fixtures/hosts.txt` to the system hosts file, then run:
+    /// `fixtures/hosts.txt` to the system hosts file, then run with
+    /// `--ignored` (or `--include-ignored`) *and* the env var:
     /// `COLONIA_RECON_FIXTURE_TESTS=1 cargo test -p colonia-recon -- --ignored fixture`
-    /// (or just set the env var; the test also runs under a plain `cargo
-    /// test` once the var is set, it is not marked `#[ignore]`-only).
+    /// (CI uses `--include-ignored` with the env var set).
+    #[ignore = "requires fixture stack; set COLONIA_RECON_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn resolves_real_fixture_hosts_via_the_system_resolver() {
-        if std::env::var("COLONIA_RECON_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping resolves_real_fixture_hosts_via_the_system_resolver: \
-                 set COLONIA_RECON_FIXTURE_TESTS=1 with the fixture stack running \
-                 (see fixtures/README.md and fixtures/hosts.txt) to run this test"
-            );
-            return;
-        }
-
         // This authorizes the fixture's own test domain -- see
         // fixtures/README.md: "colonia.test" is the canonical Milestone-1
         // test domain, not a real one anybody owns.

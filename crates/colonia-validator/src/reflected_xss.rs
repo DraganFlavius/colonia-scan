@@ -197,17 +197,6 @@ mod tests {
         )
     }
 
-    fn fixture_tests_enabled() -> bool {
-        if std::env::var("COLONIA_VALIDATOR_FIXTURE_TESTS").is_err() {
-            eprintln!(
-                "skipping: set COLONIA_VALIDATOR_FIXTURE_TESTS=1 with the fixture stack running \
-                 (docker compose -f fixtures/docker-compose.yml up -d) to run this test"
-            );
-            return false;
-        }
-        true
-    }
-
     #[test]
     fn uses_the_shared_injection_param_list() {
         assert_eq!(
@@ -419,11 +408,9 @@ mod tests {
 
     // ---- real fixture stack (8086 good / 8087 bad) ----------------------
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_xss_good_host_produces_zero_findings() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8086";
         let token = token_for(vec![host]);
         let http = Client::new();
@@ -437,11 +424,9 @@ mod tests {
         );
     }
 
+    #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]
     #[tokio::test]
     async fn fixture_xss_bad_host_is_flagged() {
-        if !fixture_tests_enabled() {
-            return;
-        }
         let host = "localhost:8087";
         let token = token_for(vec![host]);
         let http = Client::new();
