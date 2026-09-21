@@ -157,8 +157,8 @@ the check solely because NVD is unavailable.**
 
 | Source | When used | `evidence.extra.source` |
 |---|---|---|
-| **NVD CVE API 2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`) | Non-empty `NVD_API_KEY` env var; CPE constructed from the banner product/version; key sent in the `apiKey` **header** (never the URL). Paced to NVD's documented limits (50/30s with key, 5/30s without); HTTP 429 backed off cleanly. | `nvd-api` |
-| **Curated table** | Key missing/invalid, transport failure, non-success status, empty NVD result, or no CPE mapping for the product token. | `colonia-hardcoded-known-cves` |
+| **NVD CVE API 2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`) | Non-empty `NVD_API_KEY` env var; CPE constructed from the banner product/version; key sent in the `apiKey` **header** (never the URL). Paced to NVD's documented limits (50/30s with key, 5/30s without); HTTP 429 backed off cleanly. A **successful** response — including zero CVEs — is authoritative. | `nvd-api` (when ≥1 CVE) |
+| **Curated table** | Key missing, or NVD **call failure** only (transport error, rejected key, exhausted 429 retries, non-success status, malformed body, no CPE mapping). **Not** used after a successful empty NVD result. | `colonia-hardcoded-known-cves` |
 
 OSV.dev remains a poor fit for infrastructure `Server:` banners (package
 ecosystems, not CPE products) and is not queried.
@@ -167,8 +167,9 @@ ecosystems, not CPE products) and is not queried.
 
 1. Extract `product` + `version` from the live `Server:` header (exact raw
    banner preserved in evidence).
-2. `VersionLookupCache` (one per `colonia run`) tries NVD then curated
-   fallback; memoizes the result so repeating banners do not re-query.
+2. `VersionLookupCache` (one per `colonia run`) tries NVD when keyed; on
+   NVD **failure** only, falls back to the curated table. A successful
+   empty NVD answer is cached as empty (no finding) — never second-guessed.
 3. Evidence always carries `banner`, `cve_ids`, `source`, and advisory URLs —
    never a vague "this version is old."
 

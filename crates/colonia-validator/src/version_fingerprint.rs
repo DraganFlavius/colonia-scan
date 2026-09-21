@@ -11,13 +11,14 @@
 //! # Lookup order
 //! 1. Cache hit for `(product, version)` → return memoized result.
 //! 2. If `NVD_API_KEY` is present → query NVD with a constructed CPE, pacing
-//!    to the documented rate limit and backing off on HTTP 429. On success
-//!    with ≥1 CVE, cache and return (`source = "nvd-api"`).
-//! 3. Otherwise (missing/invalid key, transport error, non-success status,
-//!    empty NVD result, unrecognized product for CPE mapping) → fall back to
+//!    to the documented rate limit and backing off on HTTP 429. A **successful**
+//!    NVD response (including zero CVEs) is authoritative — return it and do
+//!    **not** consult the curated table.
+//! 3. Otherwise (missing key, or NVD call failure: transport error, rejected
+//!    key, exhausted 429 retries, non-success status, malformed body, or no
+//!    CPE mapping for the product token) → fall back to
 //!    [`KNOWN_VULNERABLE_VERSIONS`]. Never error out of the check solely
-//!    because NVD failed; never silently return empty when the curated table
-//!    has a row.
+//!    because NVD failed.
 //!
 //! # Rate limits (NVD documented)
 //! - With API key: 50 requests / rolling 30 s
@@ -191,8 +192,12 @@ impl VersionLookupCache {
     }
 
     /// Lookup advisories for `product`/`version`. Prefer live NVD when a key
-    /// is configured; on any NVD failure or empty result, fall back to the
-    /// curated table. Results are cached for the rest of this run.
+    /// is configured. A **successful** NVD response (including zero CVEs) is
+    /// authoritative and is returned as-is — the curated table is **not**
+    /// consulted afterward. The curated table is used only when NVD is not
+    /// configured, or when the NVD call fails (network, rejected key, 429
+    /// exhausted, non-success status, malformed body, no CPE mapping).
+    /// Results are cached for the rest of this run.
     pub async fn lookup(
         &self,
         product: &str,
@@ -222,13 +227,10 @@ impl VersionLookupCache {
     ) -> Vec<MatchedAdvisory> {
         if let Some(key) = self.api_key.as_deref() {
             match self.query_nvd(product, version, key, http).await {
-                Ok(hits) if !hits.is_empty() => return hits,
-                Ok(_) => {
-                    tracing::debug!(
-                        product,
-                        version,
-                        "NVD returned zero CVEs for CPE; falling back to curated table"
-                    );
+                Ok(hits) => {
+                    // Success — including an empty vulnerability set — is the
+                    // live answer. Do not second-guess with the stale table.
+                    return hits;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -703,6 +705,65 @@ mod tests {
         assert_eq!(hits[0].source, SOURCE_NVD_API);
         assert!(hits[0].cve_ids.iter().any(|id| id == "CVE-2021-41773"));
         assert!(cache.nvd_enabled());
+    }
+
+    #[tokio::test]
+    async fn nvd_successful_empty_is_authoritative_no_hardcoded_fallback() {
+        // Apache/2.4.49 IS in KNOWN_VULNERABLE_VERSIONS. A live NVD 200 with
+        // zero vulnerabilities must still produce no match — the curated
+        // table must not second-guess a successful clean result.
+        let nvd = MockServer::start().await;
+        let cpe = cpe_name_for_banner_product("Apache", "2.4.49").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/rest/json/cves/2.0"))
+            .and(query_param("cpeName", cpe.as_str()))
+            .and(header("apiKey", "test-nvd-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resultsPerPage": 0,
+                "startIndex": 0,
+                "totalResults": 0,
+                "format": "NVD_CVE",
+                "version": "2.0",
+                "timestamp": "2026-01-01T00:00:00.000",
+                "vulnerabilities": []
+            })))
+            .expect(1)
+            .mount(&nvd)
+            .await;
+
+        let cache = VersionLookupCache::with_nvd_config(
+            format!("{}/rest/json/cves/2.0", nvd.uri()),
+            Some("test-nvd-key".into()),
+        );
+        let http = Client::new();
+        let hits = cache.lookup("Apache", "2.4.49", &http).await;
+        assert!(
+            hits.is_empty(),
+            "successful empty NVD must yield no advisories; hardcoded must not be consulted, got {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.source == SOURCE_HARDCODED_KNOWN_CVES),
+            "hardcoded source must never appear after a successful empty NVD response"
+        );
+
+        // End-to-end: check_version_fingerprint must also produce zero findings.
+        let banner_host = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("Server", "Apache/2.4.49 (Unix)"),
+            )
+            .mount(&banner_host)
+            .await;
+        let host = banner_host.address().to_string();
+        let token = token_for(vec![&host]);
+        let candidates = check_version_fingerprint(&host, &http, &token, &cache)
+            .await
+            .expect("probe");
+        assert!(
+            candidates.is_empty(),
+            "live clean NVD must mean no finding even when the banner is in the curated table, got {candidates:?}"
+        );
     }
 
     #[tokio::test]
