@@ -13,8 +13,9 @@
 //!   `HttpReplayProof`, DNS/TLS/TCP → `RawExchangeProof`), re-issued at
 //!   proof time. Milestone 3 XSS/SSTI follow the same "classify THIS
 //!   exchange, then sign those bytes" discipline as M2 CORS/redirect/paths.
-//!   `VulnerableSoftwareVersion` re-confirms the live banner but records
-//!   CVE IDs as matched at detection time (see that proof path's docs).
+//!   `VulnerableSoftwareVersion` re-confirms the live banner into a
+//!   `RawExchangeProof` (not `HttpReplayProof`) and records CVE IDs as
+//!   matched at detection time (see that proof path's docs).
 //!
 //! Milestone 1 paths are untouched by the M2/M3 extensions.
 //!
