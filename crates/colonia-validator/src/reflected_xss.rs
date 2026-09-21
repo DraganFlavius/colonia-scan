@@ -47,7 +47,7 @@ use colonia_common::validator_contract::{Candidate, Confidence};
 use reqwest::Client;
 use uuid::Uuid;
 
-use crate::injection_params::COMMON_INJECTION_PARAM_NAMES;
+use crate::injection_params::{COMMON_INJECTION_PARAM_NAMES, percent_encode_query_component};
 
 /// Paths commonly treated as reflection surfaces for query-param probes.
 /// Kept small and explicit — not a crawler.
@@ -158,21 +158,6 @@ pub async fn check_reflected_xss(
     }
 
     Ok(out)
-}
-
-/// Percent-encode a query component so `<` / `>` survive the request URI
-/// and arrive as the intended marker value at the server.
-fn percent_encode_query_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() * 3);
-    for b in value.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 fn truncate_for_evidence(body: &str) -> String {

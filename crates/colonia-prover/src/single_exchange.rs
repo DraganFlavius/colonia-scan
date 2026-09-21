@@ -1,19 +1,26 @@
-//! Single-exchange proofs for Milestone 2 `VulnClass` variants.
+//! Single-exchange proofs for Milestone 2 and Milestone 3 `VulnClass` variants.
 //!
 //! Unlike the multi-step git object walk, each of these mechanisms is
 //! proven by **one** live confirming exchange re-issued at proof time —
 //! the same discipline as [`crate::takeover_proof`]: never sign off the
 //! validator's (possibly stale) capture alone.
 //!
+//! # Classify the exchange you sign
+//! For CORS, open-redirect, known-path, XSS, and SSTI the prover issues
+//! **one** confirming request, runs the validator's shared detection
+//! predicate on **that** response, and only then packages those same
+//! request/response bytes as [`HttpReplayProof`]. It must not re-run a
+//! full multi-probe checker and then sign a different capture.
+//!
 //! # HTTP vs raw evidence
-//! - Response hygiene + known-path classes → [`HttpReplayProof`] (real HTTP).
+//! - Response hygiene, known-path, XSS, SSTI, version-banner → [`HttpReplayProof`].
 //! - DNS hygiene, TLS health, unauthenticated services → [`RawExchangeProof`]
 //!   (see `colonia_common::proof` for why `HttpReplayProof` would be a lie).
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use colonia_common::artifact::SignedArtifact;
-use colonia_common::finding::VulnClass;
+use colonia_common::finding::{Finding, VulnClass};
 use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
@@ -22,7 +29,8 @@ use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
     check_cookie_flags, check_dns_hygiene, check_response_hygiene, check_security_headers,
     check_unauthenticated_service, cors_reflected_origin_with_credentials, evaluate_tls_health,
-    observe_tls_handshake, open_redirect_probe_url,
+    evaluated_at_injection_point, observe_tls_handshake, open_redirect_probe_url,
+    parse_server_banner, percent_encode_query_component, unescaped_marker_reflected,
 };
 use ed25519_dalek::SigningKey;
 use reqwest::header::HeaderMap;
@@ -86,6 +94,13 @@ async fn prove_single_exchange_inner(
     };
     assert_in_scope(token, scope_host)?;
 
+    // VulnerableSoftwareVersion may annotate the finding (CVE timing label)
+    // before signing — handled as its own return path below.
+    if candidate.finding_draft.vuln_class == VulnClass::VulnerableSoftwareVersion {
+        let (proof, finding) = prove_vulnerable_software_version(candidate, http, token).await?;
+        return Ok(SignedArtifact::sign(finding, &proof, signing_key));
+    }
+
     let proof: Box<dyn Proof> = match candidate.finding_draft.vuln_class {
         VulnClass::MissingSecurityHeaders
         | VulnClass::InsecureCookie
@@ -108,6 +123,10 @@ async fn prove_single_exchange_inner(
         VulnClass::WeakTlsConfiguration => Box::new(prove_tls_health(candidate, token).await?),
         VulnClass::UnauthenticatedNetworkService => {
             Box::new(prove_unauth_service(candidate, token).await?)
+        }
+        VulnClass::ReflectedXss => Box::new(prove_reflected_xss(candidate, http, token).await?),
+        VulnClass::ServerSideTemplateInjection => {
+            Box::new(prove_ssti(candidate, http, token).await?)
         }
         other => bail!(
             "prove_single_exchange does not handle VulnClass::{other:?} \
@@ -326,6 +345,218 @@ async fn prove_known_path(
     })
 }
 
+async fn prove_reflected_xss(
+    candidate: &Candidate,
+    http: &Client,
+    _token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let extra = &candidate.finding_draft.evidence.extra;
+    let marker = extra
+        .get("marker")
+        .and_then(|v| v.as_str())
+        .context("XSS candidate missing evidence.extra.marker")?;
+    let path = extra
+        .get("path")
+        .and_then(|v| v.as_str())
+        .context("XSS candidate missing evidence.extra.path")?;
+    let param = extra
+        .get("parameter")
+        .and_then(|v| v.as_str())
+        .context("XSS candidate missing evidence.extra.parameter")?;
+
+    // Reconstruct the same probe URI the detector classified (shared encoder).
+    let url = format!(
+        "http://{host}{path}?{param}={}",
+        percent_encode_query_component(marker)
+    );
+
+    // Single exchange: classify THIS body, then sign the same bytes.
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (XSS proof) failed"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("failed to read XSS proof body from {url}"))?;
+    if !unescaped_marker_reflected(&body, marker) {
+        bail!(
+            "live XSS exchange on {host} no longer reflects the unescaped marker; refusing to sign"
+        );
+    }
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format_http_exchange(status, &headers, &truncate_body(&body, 4096)),
+    })
+}
+
+async fn prove_ssti(
+    candidate: &Candidate,
+    http: &Client,
+    _token: &ScopeToken,
+) -> Result<HttpReplayProof> {
+    let host = candidate.finding_draft.target.as_str();
+    let extra = &candidate.finding_draft.evidence.extra;
+    let path = extra
+        .get("path")
+        .and_then(|v| v.as_str())
+        .context("SSTI candidate missing evidence.extra.path")?;
+    let param = extra
+        .get("parameter")
+        .and_then(|v| v.as_str())
+        .context("SSTI candidate missing evidence.extra.parameter")?;
+    let wrapped = extra
+        .get("wrapped_marker")
+        .and_then(|v| v.as_str())
+        .context("SSTI candidate missing evidence.extra.wrapped_marker")?;
+    let canary_left = extra
+        .get("canary_left")
+        .and_then(|v| v.as_str())
+        .context("SSTI candidate missing evidence.extra.canary_left")?;
+    let canary_right = extra
+        .get("canary_right")
+        .and_then(|v| v.as_str())
+        .context("SSTI candidate missing evidence.extra.canary_right")?;
+
+    // Re-issue the exact wrapped marker from detection (same canaries).
+    let url = format!(
+        "http://{host}{path}?{param}={}",
+        percent_encode_query_component(wrapped)
+    );
+
+    // Single exchange: classify THIS body, then sign the same bytes.
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (SSTI proof) failed"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("failed to read SSTI proof body from {url}"))?;
+    if !evaluated_at_injection_point(&body, canary_left, canary_right) {
+        bail!(
+            "live SSTI exchange on {host} no longer evaluates arithmetic at the injection point; \
+             refusing to sign"
+        );
+    }
+
+    Ok(HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format_http_exchange(status, &headers, &truncate_body(&body, 4096)),
+    })
+}
+
+/// Prove [`VulnClass::VulnerableSoftwareVersion`] by re-capturing the live
+/// `Server:` banner and binding it to the CVE attribution recorded at
+/// detection time.
+///
+/// # Evidentiary boundary (honest — do not paper over)
+/// Re-fetching the banner only proves the **banner is still present** and
+/// still parses to the same product+version the detector recorded. It does
+/// **not** re-verify that those CVE ID(s) still apply in any external
+/// database (NVD, OSV, or even this crate's curated table): advisory corpora
+/// change independently of what a host advertises today.
+///
+/// The signed artifact therefore carries:
+/// - **Live proof bytes** ([`HttpReplayProof`]): the re-confirmed `Server:`
+///   header from this proof-time GET.
+/// - **Finding `evidence.extra`**: `cve_ids`, `source`, and
+///   `cve_match_timing = "matched_at_detection"` — clearly labeled as the
+///   scan-time match, not a live re-validation.
+///
+/// Consumers must not read this proof as "CVE X was re-confirmed against a
+/// live vulnerability feed at proof time."
+async fn prove_vulnerable_software_version(
+    candidate: &Candidate,
+    http: &Client,
+    _token: &ScopeToken,
+) -> Result<(HttpReplayProof, Finding)> {
+    let host = candidate.finding_draft.target.as_str();
+    let extra = &candidate.finding_draft.evidence.extra;
+    let expected_banner = extra
+        .get("banner")
+        .and_then(|v| v.as_str())
+        .context("version-banner candidate missing evidence.extra.banner")?;
+    let expected_product = extra
+        .get("product")
+        .and_then(|v| v.as_str())
+        .context("version-banner candidate missing evidence.extra.product")?;
+    let expected_version = extra
+        .get("version")
+        .and_then(|v| v.as_str())
+        .context("version-banner candidate missing evidence.extra.version")?;
+    let cve_ids = extra
+        .get("cve_ids")
+        .cloned()
+        .context("version-banner candidate missing evidence.extra.cve_ids")?;
+    let source = extra
+        .get("source")
+        .and_then(|v| v.as_str())
+        .context("version-banner candidate missing evidence.extra.source")?
+        .to_string();
+
+    // Single exchange: classify THIS Server: header, then sign the same bytes.
+    let url = format!("http://{host}/");
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (version-banner proof) failed"))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let live_banner = header_value(&headers, "server")
+        .context("live version-banner proof response missing Server: header; refusing to sign")?;
+
+    let parsed = parse_server_banner(&live_banner).with_context(|| {
+        format!("live Server: {live_banner:?} is not a parseable product/version banner")
+    })?;
+    if live_banner != expected_banner
+        || parsed.product != expected_product
+        || parsed.version != expected_version
+    {
+        bail!(
+            "live Server: banner on {host} no longer matches detection-time capture \
+             (live={live_banner:?}, expected={expected_banner:?}); refusing to sign"
+        );
+    }
+
+    let proof = HttpReplayProof {
+        request: format!("GET {url} HTTP/1.1"),
+        response: format!("HTTP/1.1 {status}\nServer: {live_banner}\n"),
+    };
+
+    let mut finding = candidate.finding_draft.clone();
+    let mut annotated = finding.evidence.extra.clone();
+    if let Some(obj) = annotated.as_object_mut() {
+        obj.insert(
+            "cve_match_timing".into(),
+            serde_json::json!("matched_at_detection"),
+        );
+        obj.insert("proof_live_banner".into(), serde_json::json!(live_banner));
+        obj.insert("cve_ids".into(), cve_ids);
+        obj.insert("source".into(), serde_json::json!(source));
+        obj.insert(
+            "proof_banner_note".into(),
+            serde_json::json!(
+                "Server: re-confirmed live at proof time; CVE IDs/source are scan-time attribution only"
+            ),
+        );
+    }
+    finding.evidence.extra = annotated;
+    finding.evidence.raw_request = Some(format!("GET {url}"));
+    finding.evidence.raw_response = Some(format!("HTTP {status}\nServer: {live_banner}"));
+
+    Ok((proof, finding))
+}
+
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -541,9 +772,11 @@ mod tests {
     use colonia_common::validator_contract::Confidence;
     use colonia_validator::{
         CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL,
-        REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, ServiceKind, check_dns_hygiene,
-        check_known_paths, check_response_hygiene, check_tls_health, check_unauthenticated_service,
-        cors_reflected_origin_with_credentials, open_redirect_probe_url,
+        REASON_CERT_SELF_SIGNED, REASON_MISSING_SPF, SOURCE_HARDCODED_KNOWN_CVES, ServiceKind,
+        VersionLookupCache, check_dns_hygiene, check_known_paths, check_reflected_xss,
+        check_response_hygiene, check_ssti, check_tls_health, check_unauthenticated_service,
+        check_version_fingerprint, cors_reflected_origin_with_credentials,
+        evaluated_at_injection_point, open_redirect_probe_url, unescaped_marker_reflected,
     };
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -908,6 +1141,167 @@ mod tests {
         );
     }
 
+    /// Signed XSS evidence alone must still satisfy
+    /// [`unescaped_marker_reflected`] — the same predicate
+    /// [`colonia_validator::check_reflected_xss`] uses — with no pipeline context.
+    #[test]
+    fn signed_xss_evidence_bytes_alone_satisfy_xss_detection() {
+        let marker = "<colonia-xss-probe-deadbeefcafebabe>";
+        let body = format!("<html><body>echo: {marker}</body></html>");
+        assert!(
+            unescaped_marker_reflected(&body, marker),
+            "fixture body must already satisfy the XSS detector"
+        );
+        let proof = HttpReplayProof {
+            request: format!(
+                "GET http://host/search?q={} HTTP/1.1",
+                percent_encode_query_component(marker)
+            ),
+            response: format!("HTTP/1.1 200\n\n{body}"),
+        };
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "host".into(),
+            vuln_class: VulnClass::ReflectedXss,
+            severity: Severity::High,
+            discovered_at: Utc::now(),
+            evidence: Evidence {
+                raw_request: None,
+                raw_response: None,
+                extra: serde_json::json!({
+                    "marker": marker,
+                    "path": "/search",
+                    "parameter": "q",
+                }),
+            },
+        };
+        let signing_key = generate_dev_keypair();
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            unescaped_marker_reflected(body_only, marker),
+            "signed XSS response bytes alone must still match check_reflected_xss's detector"
+        );
+    }
+
+    /// Signed SSTI evidence alone must still satisfy
+    /// [`evaluated_at_injection_point`] — the same predicate
+    /// [`colonia_validator::check_ssti`] uses — with no pipeline context.
+    #[test]
+    fn signed_ssti_evidence_bytes_alone_satisfy_ssti_detection() {
+        let left = "cLdeadbeefcafebabe0011223344556677";
+        let right = "cR0011223344556677deadbeefcafebabe";
+        let body = format!("result={left}49{right}");
+        assert!(
+            evaluated_at_injection_point(&body, left, right),
+            "fixture body must already satisfy the SSTI detector"
+        );
+        let proof = HttpReplayProof {
+            request: "GET http://host/greet?name=… HTTP/1.1".into(),
+            response: format!("HTTP/1.1 200\n\n{body}"),
+        };
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "host".into(),
+            vuln_class: VulnClass::ServerSideTemplateInjection,
+            severity: Severity::High,
+            discovered_at: Utc::now(),
+            evidence: Evidence {
+                raw_request: None,
+                raw_response: None,
+                extra: serde_json::json!({
+                    "canary_left": left,
+                    "canary_right": right,
+                }),
+            },
+        };
+        let signing_key = generate_dev_keypair();
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            evaluated_at_injection_point(body_only, left, right),
+            "signed SSTI response bytes alone must still match check_ssti's detector"
+        );
+    }
+
+    /// Version-banner artifact must record the live `Server:` banner in proof
+    /// bytes and the CVE ID / source distinctly in finding.extra, labeled as
+    /// matched at detection time.
+    #[test]
+    fn signed_version_banner_artifact_records_live_banner_and_cve_distinctly() {
+        let banner = "Apache/2.4.49 (Unix)";
+        let proof = HttpReplayProof {
+            request: "GET http://host/ HTTP/1.1".into(),
+            response: format!("HTTP/1.1 200\nServer: {banner}\n"),
+        };
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "host".into(),
+            vuln_class: VulnClass::VulnerableSoftwareVersion,
+            severity: Severity::Critical,
+            discovered_at: Utc::now(),
+            evidence: Evidence {
+                raw_request: Some("GET http://host/".into()),
+                raw_response: Some(format!("HTTP 200\nServer: {banner}")),
+                extra: serde_json::json!({
+                    "banner": banner,
+                    "product": "Apache",
+                    "version": "2.4.49",
+                    "cve_ids": ["CVE-2021-41773"],
+                    "source": SOURCE_HARDCODED_KNOWN_CVES,
+                    "cve_match_timing": "matched_at_detection",
+                    "proof_live_banner": banner,
+                }),
+            },
+        };
+        let signing_key = generate_dev_keypair();
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        assert_eq!(
+            header_line_value(&response, "Server").as_deref(),
+            Some(banner),
+            "proof bytes must carry the live Server: banner"
+        );
+        let cves = artifact
+            .finding
+            .evidence
+            .extra
+            .get("cve_ids")
+            .and_then(|v| v.as_array())
+            .expect("cve_ids in finding.extra");
+        assert!(
+            cves.iter().any(|v| v.as_str() == Some("CVE-2021-41773")),
+            "finding.extra must carry the CVE distinctly from the banner"
+        );
+        assert_eq!(
+            artifact
+                .finding
+                .evidence
+                .extra
+                .get("source")
+                .and_then(|v| v.as_str()),
+            Some(SOURCE_HARDCODED_KNOWN_CVES)
+        );
+        assert_eq!(
+            artifact
+                .finding
+                .evidence
+                .extra
+                .get("cve_match_timing")
+                .and_then(|v| v.as_str()),
+            Some("matched_at_detection"),
+            "CVE attribution must be labeled as scan-time, not live re-verification"
+        );
+    }
+
     #[test]
     fn signed_open_redirect_evidence_bytes_alone_satisfy_redirect_detection() {
         let proof = HttpReplayProof {
@@ -1068,6 +1462,151 @@ mod tests {
         assert!(
             fp.matches_body(body_only),
             "signed evidence body alone must match the fingerprint"
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_xss_signed_bytes_satisfy_detection_without_pipeline() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8087";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidates = check_reflected_xss(host, &http, &token)
+            .await
+            .expect("xss check");
+        let candidate = candidates
+            .into_iter()
+            .next()
+            .expect("xss-bad fixture must flag ReflectedXss");
+        let marker = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("marker")
+            .and_then(|v| v.as_str())
+            .expect("marker")
+            .to_string();
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove XSS");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            unescaped_marker_reflected(body_only, &marker),
+            "fixture-signed XSS bytes alone must still match check_reflected_xss's detector"
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_ssti_signed_bytes_satisfy_detection_without_pipeline() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8088";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let candidates = check_ssti(host, &http, &token).await.expect("ssti check");
+        let candidate = candidates
+            .into_iter()
+            .next()
+            .expect("ssti-vulnerable fixture must flag SSTI");
+        let left = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("canary_left")
+            .and_then(|v| v.as_str())
+            .expect("canary_left")
+            .to_string();
+        let right = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("canary_right")
+            .and_then(|v| v.as_str())
+            .expect("canary_right")
+            .to_string();
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove SSTI");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        let body_only = response
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&response);
+        assert!(
+            evaluated_at_injection_point(body_only, &left, &right),
+            "fixture-signed SSTI bytes alone must still match check_ssti's detector"
+        );
+        assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    #[tokio::test]
+    async fn fixture_version_banner_artifact_records_live_banner_and_cve() {
+        if !fixture_tests_enabled() {
+            return;
+        }
+        let host = "localhost:8090";
+        let token = token_for(vec![host]);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let cache = VersionLookupCache::new();
+        let candidates = check_version_fingerprint(host, &http, &token, &cache)
+            .await
+            .expect("version-banner check");
+        let candidate = candidates
+            .into_iter()
+            .next()
+            .expect("version-banner-old must flag VulnerableSoftwareVersion");
+        let artifact = prove_single_exchange(&candidate, &http, &token, &signing_key)
+            .await
+            .expect("prove version banner");
+        assert_eq!(artifact.proof_kind, "http-replay");
+        let response = http_replay_response_half(&artifact.proof_evidence);
+        assert_eq!(
+            header_line_value(&response, "Server").as_deref(),
+            Some("Apache/2.4.49 (Unix)"),
+            "proof must carry the live re-confirmed Server: banner"
+        );
+        let cves = artifact
+            .finding
+            .evidence
+            .extra
+            .get("cve_ids")
+            .and_then(|v| v.as_array())
+            .expect("cve_ids");
+        assert!(
+            cves.iter().any(|v| v.as_str() == Some("CVE-2021-41773")),
+            "finding must still carry the detection-time CVE distinctly"
+        );
+        assert_eq!(
+            artifact
+                .finding
+                .evidence
+                .extra
+                .get("cve_match_timing")
+                .and_then(|v| v.as_str()),
+            Some("matched_at_detection")
+        );
+        assert_eq!(
+            artifact
+                .finding
+                .evidence
+                .extra
+                .get("source")
+                .and_then(|v| v.as_str()),
+            Some(SOURCE_HARDCODED_KNOWN_CVES)
         );
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
     }

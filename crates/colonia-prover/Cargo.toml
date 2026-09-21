@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, a read-only subdomain-takeover re-confirmation, or a Milestone 2 single-exchange proof."
+description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, a read-only subdomain-takeover re-confirmation, or a Milestone 2/3 single-exchange proof."
 
 [dependencies]
 colonia-common = { path = "../colonia-common" }
