@@ -97,12 +97,11 @@ something a caller can improvise with a string.
 
 ### Milestone 3 — no shared "marker probe" type in colonia-common
 
-**Decision: do not add a shared marker-probe / injection-point type here.**
+**Decision: do not add a shared marker-probe type to colonia-common.**
 
 Reflected XSS and SSTI both inject a probe string and look for a response
-signal, but their injection-point lists, marker shapes, and success
-criteria differ enough that a shared abstraction would be forced and
-leaky:
+signal, but their *marker shapes* and success criteria differ enough that
+a shared abstraction in this crate would be forced and leaky:
 
 | Concern | XSS | SSTI |
 |---|---|---|
@@ -111,12 +110,16 @@ leaky:
 | Constraint | Escaping vs raw echo | Template *source* interpolation vs parameterized render |
 | Safety | Lab sink only | Colonia must never send exploit-like payloads |
 
-That is the same reason `OPEN_REDIRECT_PARAM_NAMES` stayed internal to
-`colonia-validator`'s `response_hygiene` module in Milestone 2 rather than
-being promoted into this crate. Keep XSS and SSTI probe tables
-validator-internal until (if ever) a clean shared shape emerges from real
-duplication — not from speculative symmetry.
+That is why probe *markers* stay validator-internal and mechanism-specific
+— the same reason `OPEN_REDIRECT_PARAM_NAMES` stayed out of colonia-common
+in Milestone 2.
 
+**Exception — shared injection-point *param names* (validator-internal):**
+XSS and SSTI live in separate modules (`reflected_xss`, `ssti`), so a
+hand-maintained copy of `q` / `search` / `name` / `message` / `comment` in
+each file would drift. That list is defined **once** in
+`colonia-validator`'s `injection_params::COMMON_INJECTION_PARAM_NAMES` and
+imported by both modules. Markers stay separate; param names do not.
 ### Milestone 3 — CVE matching uses existing Finding / Evidence
 
 **Decision: do not hardcode any CVE database's request/response shape into
@@ -332,7 +335,8 @@ way later.
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2
   or 3 — the existing shapes already carry every new `VulnClass`.
-- It does not define a shared XSS/SSTI marker-probe type — those stay
-  validator-internal until real duplication appears.
+- It does not define a shared XSS/SSTI *marker-probe* type — markers stay
+  validator-internal and mechanism-specific. The common injection-point
+  *param-name* list lives once in `colonia-validator::injection_params`.
 - It does not hardcode any CVE database HTTP/API shape — version-banner
   matches use `VulnerableSoftwareVersion` + `evidence.extra`.
