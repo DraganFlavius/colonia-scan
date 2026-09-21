@@ -68,8 +68,10 @@ services:
     restart: unless-stopped
 
   # ---- Milestone 2: TLS health (self-signed HTTPS) ----
-  # Short-lived self-signed leaf on 8543 so check_tls_health's live path
+  # Long-lived self-signed leaf on 8543 so check_tls_health's live path
   # (validating client → danger_accept recovery → x509-parser) is exercised.
+  # Expiry-window distinctions are unit-tested synthetically — this leaf is
+  # deliberately not short-lived (avoids wall-clock fixture drift).
   # TLS 1.0/1.1 remain synthetic — rustls will not negotiate them.
   # Host port 8543 avoids clashing with common local 8443/8444/8445 services.
   tls-health-selfsigned-host:
