@@ -12,10 +12,11 @@
 //!   in `colonia-common`, matching how NVD/HTTP probes are done elsewhere.
 //!
 //! # Model
-//! Default [`DEFAULT_TRIAGE_MODEL`] = `gpt-4o-mini`: supports Structured
-//! Outputs, is small/fast/cheap enough for a per-candidate yes/no with
-//! short reasoning, and does not need a top-tier reasoning model. See
-//! `CONTRACT.md`.
+//! Default [`DEFAULT_TRIAGE_MODEL`] = `gpt-5-nano`: live on this project's
+//! OpenAI account (`GET /v1/models`), supports Chat Completions Structured
+//! Outputs, and is OpenAI's fastest/cheapest GPT-5 tier — appropriate for a
+//! per-candidate yes/no with short reasoning. Prefer the GPT-5 family over
+//! still-listed GPT-4o aliases for new work. See `CONTRACT.md`.
 //!
 //! # Failure modes (three distinct paths)
 //! 1. [`TriageError::Network`] — transport, non-success HTTP, missing key.
@@ -40,9 +41,10 @@ pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 /// Default Chat Completions endpoint.
 pub const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
 
-/// Small, fast, Structured-Outputs-capable model for yes/no triage.
-/// Documented in `CONTRACT.md` (why not a larger reasoning model).
-pub const DEFAULT_TRIAGE_MODEL: &str = "gpt-4o-mini";
+/// Small, fast, Structured-Outputs-capable GPT-5 model for yes/no triage.
+/// Picked from a live `GET /v1/models` on this account; documented in
+/// `CONTRACT.md` (why not a larger reasoning model / why not GPT-4o-mini).
+pub const DEFAULT_TRIAGE_MODEL: &str = "gpt-5-nano";
 
 /// Live [`TriageEngine`] backed by OpenAI Chat Completions + strict schema.
 #[derive(Debug)]
@@ -219,7 +221,7 @@ mod tests {
         json!({
             "id": "chatcmpl-test",
             "object": "chat.completion",
-            "model": "gpt-4o-mini",
+            "model": "gpt-5-nano",
             "choices": [{
                 "index": 0,
                 "message": {
