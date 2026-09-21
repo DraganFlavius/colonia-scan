@@ -29,6 +29,7 @@ pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns}
 use anyhow::{Context, Result};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
+use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::ScopeToken;
 use colonia_common::validator_contract::Candidate;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -40,11 +41,17 @@ use std::path::{Path, PathBuf};
 /// Calls `assert_in_scope` (inside the chosen proof path) before any
 /// network request -- there is no dispatch branch here that reaches the
 /// network before that check.
+///
+/// `dns` is required for [`VulnClass::WeakDnsHygiene`]. The CLI passes
+/// recon's own resolver so proof TXT lookups cannot diverge from
+/// validation. Other callers (and tests that do not prove DNS) pass
+/// `None`, which falls back to a system [`colonia_recon::HickoryResolve`].
 pub async fn prove_and_sign(
     token: &ScopeToken,
     candidate: &Candidate,
     http: &reqwest::Client,
     signing_key: &SigningKey,
+    dns: Option<&dyn DnsResolve>,
 ) -> Result<SignedArtifact> {
     match candidate.finding_draft.vuln_class {
         VulnClass::ExposedGit => {
@@ -66,18 +73,27 @@ pub async fn prove_and_sign(
             ))
         }
         VulnClass::WeakDnsHygiene => {
-            // Production DNS path: system resolver. Tests that need canned
-            // TXT records call `prove_single_exchange_with_dns` directly.
-            let resolver = colonia_recon::HickoryResolve::from_system_config()
-                .context("building system DNS resolver for WeakDnsHygiene proof")?;
-            single_exchange::prove_single_exchange_with_dns(
-                candidate,
-                http,
-                token,
-                signing_key,
-                &resolver,
-            )
-            .await
+            if let Some(resolver) = dns {
+                single_exchange::prove_single_exchange_with_dns(
+                    candidate,
+                    http,
+                    token,
+                    signing_key,
+                    resolver,
+                )
+                .await
+            } else {
+                let resolver = colonia_recon::HickoryResolve::from_system_config()
+                    .context("building system DNS resolver for WeakDnsHygiene proof")?;
+                single_exchange::prove_single_exchange_with_dns(
+                    candidate,
+                    http,
+                    token,
+                    signing_key,
+                    &resolver,
+                )
+                .await
+            }
         }
         VulnClass::MissingSecurityHeaders
         | VulnClass::InsecureCookie
@@ -176,14 +192,17 @@ pub fn read_and_verify_artifact_files(json_path: &Path, sig_path: &Path) -> Resu
 
 /// Convenience wrapper: proves `candidate`, signs it, and writes both
 /// artifact files in one call.
+///
+/// `dns` is forwarded to [`prove_and_sign`] (needed for WeakDnsHygiene).
 pub async fn prove_sign_and_write(
     token: &ScopeToken,
     candidate: &Candidate,
     http: &reqwest::Client,
     signing_key: &SigningKey,
     output_dir: &Path,
+    dns: Option<&dyn DnsResolve>,
 ) -> Result<(SignedArtifact, PathBuf, PathBuf)> {
-    let artifact = prove_and_sign(token, candidate, http, signing_key).await?;
+    let artifact = prove_and_sign(token, candidate, http, signing_key, dns).await?;
     let (json_path, sig_path) = write_artifact_files(&artifact, output_dir, signing_key)?;
     Ok((artifact, json_path, sig_path))
 }
@@ -408,7 +427,7 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let candidate = sample_takeover_candidate("some-host.example.com");
 
-        let result = prove_and_sign(&token, &candidate, &http, &signing_key).await;
+        let result = prove_and_sign(&token, &candidate, &http, &signing_key, None).await;
         assert!(
             result.is_err(),
             "prove_and_sign must reject an out-of-scope candidate"

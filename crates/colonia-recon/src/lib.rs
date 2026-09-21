@@ -68,6 +68,13 @@ impl Recon {
         ))
     }
 
+    /// The injected [`DnsResolve`]. DNS-hygiene validation and proof must
+    /// use this same resolver — not a second independently constructed one
+    /// — so recon facts and SPF/DMARC TXT lookups cannot silently diverge.
+    pub fn dns_resolver(&self) -> &dyn DnsResolve {
+        &*self.resolver
+    }
+
     /// End-to-end recon for `domain`: enumerate candidates via crt.sh, then
     /// resolve every candidate `token` actually authorizes.
     ///

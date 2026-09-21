@@ -1,27 +1,54 @@
 ﻿# Colonia
 
 Colonia is a scope-checked recon → validate → prove → verify pipeline for
-finding two specific, deterministic, evidence-backed classes of external
-attack surface issue on domains you are authorized to test:
-
-- **Exposed `.git` directories** — an unauthenticated `.git/HEAD` (and
-  usually the rest of the repository) reachable over HTTP.
-- **Subdomain takeovers** — a CNAME pointing at a de-provisioned
-  third-party resource (a GitHub Pages site, an S3 bucket, ...) that an
-  attacker could claim and serve content from, under your domain.
+finding specific, deterministic, evidence-backed classes of external attack
+surface on domains you are authorized to test.
 
 Every finding Colonia reports comes with **cryptographic, independently
 verifiable proof** — not just "we think this is vulnerable." The pipeline
 never claims or registers anything it finds; it only observes and proves.
+
+## What it detects (by mechanism)
+
+### Milestone 1
+
+- **Exposed `.git` directories** — an unauthenticated `.git/HEAD` (and
+  usually the rest of the repository) reachable over HTTP.
+- **Subdomain takeovers** — a CNAME pointing at a de-provisioned
+  third-party resource (a GitHub Pages site, an S3 bucket, …) that an
+  attacker could claim and serve content from, under your domain.
+
+### Milestone 2
+
+- **Response hygiene** — missing/weak security headers, insecure
+  session cookies, CORS that reflects an attacker `Origin` *with*
+  credentials, clickjacking (framing not denied), and open redirects.
+- **Known-path exposure** — reachable secrets/config (`.env`), backups,
+  admin UIs, API docs, and directory listings, confirmed by
+  compiled-in `PathFingerprint`s rather than status-200-alone.
+- **DNS hygiene** — missing SPF and/or DMARC, SPF `+all` / unqualified
+  `all` (pass any sender), and DMARC `p=none`. Softfail (`~all`) is
+  treated as an intentional policy and is not flagged. There is no
+  Docker DNS fixture; checks go through the existing `DnsResolve` seam.
+- **TLS health** — deprecated protocol versions (TLS 1.0 / 1.1) and
+  certificate trust/expiry problems (expired, expiring soon, self-signed,
+  chain validation failure). Cipher-suite inspection is out of scope.
+- **Unauthenticated network services** — Redis, MongoDB, and
+  Elasticsearch that accept a **read-only** probe (`PING` / `hello` /
+  `GET /`) without authentication. Nothing in this path writes.
+
+`VulnClass` stays a flat, exhaustive enum (one variant per class).
+`run-summary.json` still counts per class and also rolls those counts
+into the mechanism families above.
 
 ## How it fits together
 
 | Crate | Job |
 |---|---|
 | [`colonia-common`](crates/colonia-common) | Every type shared across the pipeline: `ScopeToken`/`assert_in_scope` (the one authorization primitive everything else is built on), `Finding`, `Candidate`, `SignedArtifact`, and the `DnsResolve` trait. See its `CONTRACT.md` for the full contract. |
-| [`colonia-recon`](crates/colonia-recon) | Turns an authorized domain into scope-checked DNS facts: certificate-transparency enumeration, then CNAME-chain and A-record resolution. |
-| [`colonia-validator`](crates/colonia-validator) | Turns recon output into confirmed `Candidate`s: a live takeover-fingerprint match, or a live exposed-`.git/HEAD` confirmation. |
-| [`colonia-prover`](crates/colonia-prover) | Turns a confirmed `Candidate` into a signed, evidence-backed `SignedArtifact`: a bounded git-object walk, or a read-only takeover re-confirmation. |
+| [`colonia-recon`](crates/colonia-recon) | Turns an authorized domain into scope-checked DNS facts: certificate-transparency enumeration, then CNAME-chain, A-record, and TXT resolution. |
+| [`colonia-validator`](crates/colonia-validator) | Turns recon output into confirmed `Candidate`s: takeover fingerprint, exposed `.git`, plus the five Milestone 2 checks above. |
+| [`colonia-prover`](crates/colonia-prover) | Turns a confirmed `Candidate` into a signed `SignedArtifact`: bounded git-object walk, read-only takeover re-confirmation, or a single-exchange M2 proof (`HttpReplayProof` / `RawExchangeProof`). |
 | [`colonia-verify`](crates/colonia-verify) | An independent, minimal-dependency re-verifier for a `SignedArtifact` — built so a third party (a client's own security team) can audit the signing scheme without trusting this project's own say-so. |
 | [`colonia-cli`](crates/colonia-cli) | The `colonia` binary: ties the above into one `colonia run`, plus `colonia keygen`/`colonia issue-scope` local dev tooling. |
 
@@ -31,16 +58,20 @@ everywhere in this workspace, with no way to opt out — see
 
 ## Quickstart: the local fixture
 
-Milestone 1 ships a local, deliberately-vulnerable, Docker-based fixture
-(`fixtures/`) so the whole pipeline can be exercised safely, without
-pointing it at anything on the real Internet.
+The local, deliberately-vulnerable, Docker-based fixture (`fixtures/`)
+lets the whole pipeline be exercised safely, without pointing it at
+anything on the real Internet. Milestone 1 hosts sit on **8081** (exposed
+`.git`) and **8082** (dangling GitHub Pages 404). Milestone 2 adds
+response-hygiene **8083/8084**, known-paths **8085**, self-signed TLS
+**8543**, unauthenticated Redis **6380**, and unauthenticated Mongo
+**27018**. DNS hygiene has no container — tests inject canned TXT via
+`FakeDnsResolve`.
 
 ```bash
 # 1. Build everything once.
 cargo build --workspace
 
-# 2. Bring up the fixture (an exposed .git host on :8081, and a dangling
-#    subdomain-takeover 404 host on :8082) and confirm it's healthy.
+# 2. Bring up the fixture and confirm it's healthy.
 docker compose -f fixtures/docker-compose.yml up -d
 bash fixtures/verify.sh
 
@@ -56,10 +87,10 @@ bash fixtures/verify.sh
 
 **Running the full pipeline against this fixture specifically** needs one
 more piece that a bare `colonia run` invocation doesn't have: the fixture
-publishes its two services on non-standard host ports (8081/8082, not the
-80/443 a real `colonia run --domain your-authorized-domain.com ...` targets
-implicitly), and `/etc/hosts`-style local DNS has no way to express a CNAME
-record — which the takeover check needs to see. `colonia-cli`'s own module
+publishes services on non-standard host ports (not the 80/443 a real
+`colonia run --domain your-authorized-domain.com ...` targets implicitly),
+and `/etc/hosts`-style local DNS has no way to express a CNAME record —
+which the takeover check needs to see. `colonia-cli`'s own module
 doc (`crates/colonia-cli/src/lib.rs`) and its end-to-end test's module doc
 (`crates/colonia-cli/tests/e2e.rs`) explain this in full; that test *is*
 the fixture-based, full pipeline walkthrough, run the same way in CI:
@@ -67,8 +98,8 @@ the fixture-based, full pipeline walkthrough, run the same way in CI:
 ```bash
 # Runs `colonia keygen` + `colonia issue-scope` for real, then calls the
 # exact same `run_pipeline` function `colonia run` calls, against the
-# real running fixture over real HTTP, then a real colonia-verify PASS
-# check on every artifact produced.
+# real running fixture over real HTTP/TLS/TCP, then a real colonia-verify
+# PASS check on every artifact produced (M1 + each M2 mechanism).
 COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --nocapture
 ```
 
@@ -103,14 +134,15 @@ has documented, explicit, written authorization to test.** There is no
   managed entirely outside this codebase, by a real, out-of-band,
   authorized process — not a one-line local CLI command.
 - Nothing in this repository is configured to scan, or intended to be
-  used against, any domain except the local Milestone 1 fixture
-  (`fixtures/`, `*.colonia.test` — not a real domain anyone owns) unless
-  you have supplied your own scope token for a domain you are personally
+  used against, any domain except the local fixture (`fixtures/`,
+  `*.colonia.test` — not a real domain anyone owns) unless you have
+  supplied your own scope token for a domain you are personally
   authorized to test.
 - Colonia's proof-gathering is deliberately read-only: it never claims,
   registers, or modifies anything it finds (see
-  `crates/colonia-prover/src/takeover_proof.rs`'s module doc for the
-  explicit reasoning on subdomain takeovers specifically).
+  `crates/colonia-prover/src/takeover_proof.rs` and
+  `crates/colonia-validator/src/unauth_services.rs` for the explicit
+  reasoning on takeovers and data-store probes).
 
 If you find a vulnerability **in Colonia itself** (as opposed to a target
 it scans), see [`SECURITY.md`](SECURITY.md). See

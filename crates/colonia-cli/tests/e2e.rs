@@ -5,37 +5,33 @@
 //! artifact produced.
 //!
 //! # Why recon's DNS resolution is faked here, but nothing else is
-//! The Milestone 1 fixture (`fixtures/docker-compose.yml`) publishes its
-//! two vulnerable services on non-standard host ports 8081/8082, not port
-//! 80 -- nothing listens on port 80 on the host at all. That means a bare
-//! DNS hostname (`git-exposed.colonia.test`, `dangling.colonia.test`) can
-//! never actually reach either service: `colonia-validator`/`colonia-prover`
-//! build plain `http://{host}/...` URLs with an implicit port 80. Every
-//! *existing* fixture-gated test in this workspace already works around
-//! this the same way -- `colonia-prover`'s own fixture tests
-//! (`crates/colonia-prover/src/lib.rs`) call `walk_exposed_git`/
-//! `prove_takeover` with the literal host string `"localhost:8081"` /
-//! `"localhost:8082"`, never through DNS at all.
+//! The fixture (`fixtures/docker-compose.yml`) publishes services on
+//! non-standard host ports (8081–8085, 8543, 6380, 27018), not 80/443 —
+//! nothing listens on those defaults on the host. Bare DNS hostnames
+//! (`git-exposed.colonia.test`, …) therefore cannot reach the containers:
+//! validators/provers build `http://{host}/...` with an implicit port 80
+//! (or 443 for TLS). Every existing fixture-gated test in this workspace
+//! already works around this the same way — they pass `localhost:PORT`.
 //!
 //! This test needs the *DNS-resolution* stage to run too (it's testing
 //! `colonia-recon`'s real `resolve_candidates`, not skipping it), so it
-//! uses `--seed-host localhost:8081`/`--seed-host localhost:8082` (see
-//! `colonia_cli`'s module doc for why that flag exists) with
+//! uses `--seed-host localhost:PORT` (see `colonia_cli`'s module doc) with
 //! `colonia_common::recon_contract::FakeDnsResolve` standing in for the
-//! system resolver -- **only** to supply the one fact a local hosts-file
-//! setup structurally cannot represent: a CNAME chain. (`/etc/hosts` only
-//! maps a name straight to an IP; it cannot express "this name is a CNAME
-//! for that other name," which `check_takeover`'s fingerprint match
-//! requires.) Every other stage runs for real: real live HTTP GETs against
-//! the real running fixture containers (recon's own scope-checked
-//! resolution is exercised via `Recon::resolve_candidates`, exactly as
-//! `colonia run` calls it), a real bounded git-object walk, a real
-//! read-only takeover re-confirmation, real Ed25519 signing, real
-//! artifact files written to disk, and a real, independent
-//! `colonia_verify::verify_artifact` check on each one afterwards.
+//! system resolver. That fake supplies two facts a local hosts-file setup
+//! structurally cannot represent:
+//! 1. a CNAME chain (`localhost:8082` → `some-user.github.io`) that
+//!    `check_takeover` needs;
+//! 2. empty TXT for `colonia.test`, so DNS hygiene (no Docker DNS fixture
+//!    exists) can still produce a proven `WeakDnsHygiene` artifact through
+//!    the same `DnsResolve` recon/validate/prove share.
+//!
+//! Every other stage runs for real: live HTTP/TLS/TCP against the running
+//! fixture, bounded git walk, single-exchange M2 proofs, Ed25519 signing,
+//! artifacts on disk, and independent `colonia_verify::verify_artifact`.
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use colonia_common::recon_contract::FakeDnsResolve;
 use colonia_common::scope::generate_dev_keypair;
@@ -73,8 +69,14 @@ fn run_colonia_cli(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+/// Full extended fixture stack: M1 git + takeover, plus one representative
+/// proven artifact for each Milestone 2 mechanism. Known-path is asserted
+/// as a single class (`ExposedSecretFile` for `/.env`) rather than every
+/// seeded fingerprint — running the full table still happens in
+/// `check_known_paths`; listing each class here would only duplicate that
+/// crate's own fixture tests and inflate this pipeline walk.
 #[tokio::test]
-async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_both_verify() {
+async fn full_pipeline_proves_m1_and_each_m2_mechanism_and_all_artifacts_verify() {
     if !fixture_e2e_tests_enabled() {
         return;
     }
@@ -84,7 +86,6 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
     let scope_token_path = work_dir.join("scope.json");
     let out_dir = work_dir.join("out");
 
-    // ---- 1. `colonia keygen` (real CLI invocation) -----------------------
     run_colonia_cli(&[
         "keygen",
         "--out",
@@ -97,11 +98,8 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
         "keygen must write issuer.pub"
     );
 
-    // ---- 2. `colonia issue-scope` (real CLI invocation) -------------------
-    // `--extra-domain` authorizes the exact `host:port` fixture addresses;
-    // see this file's own module doc and `colonia_cli`'s module doc for
-    // why `git-exposed.colonia.test`/`dangling.colonia.test` alone would
-    // not be enough to actually reach the fixture's non-standard ports.
+    // `localhost` (bare) is required because unauth probes call
+    // `assert_in_scope` on the hostname without the port.
     run_colonia_cli(&[
         "issue-scope",
         "--domain",
@@ -113,9 +111,21 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
         "--out",
         scope_token_path.to_str().unwrap(),
         "--extra-domain",
+        "localhost",
+        "--extra-domain",
         "localhost:8081",
         "--extra-domain",
         "localhost:8082",
+        "--extra-domain",
+        "localhost:8084",
+        "--extra-domain",
+        "localhost:8085",
+        "--extra-domain",
+        "localhost:8543",
+        "--extra-domain",
+        "localhost:6380",
+        "--extra-domain",
+        "localhost:27018",
     ]);
     assert!(
         scope_token_path.exists(),
@@ -125,22 +135,24 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
     let token = colonia_cli::load_and_verify_scope_token(&scope_token_path)
         .expect("the just-issued scope token must load and verify");
 
-    // ---- 3. `colonia run`'s pipeline, called directly (not the binary) --
-    // See this file's own module doc for why: only this in-process call
-    // can inject `FakeDnsResolve` for the one DNS fact
-    // (`localhost:8082`'s CNAME) a local hosts-file setup cannot express.
-    // This is the exact same `run_pipeline` function the compiled
-    // `colonia run` binary calls -- not a reimplementation of it.
     let resolver = FakeDnsResolve::new().with_cname("localhost:8082", "some-user.github.io");
-    // No `.with_cname(...)` for "localhost:8081" -- a real exposed-.git
-    // host normally has no CNAME at all, and `FakeDnsResolve`'s documented
-    // behavior for an unconfigured host is `Ok(None)`, matching that.
     let recon = colonia_recon::Recon::new(Box::new(resolver), reqwest::Client::new());
-    let http = reqwest::Client::new();
-    // A separate keypair from the scope-token issuer above -- issuer
-    // identity and prover signing identity are two distinct roles
-    // everywhere else in this codebase too.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
     let prover_signing_key = generate_dev_keypair();
+
+    let seed_hosts = [
+        "localhost:8081",
+        "localhost:8082",
+        "localhost:8084",
+        "localhost:8085",
+        "localhost:8543",
+        "localhost:6380",
+        "localhost:27018",
+    ]
+    .map(str::to_string);
 
     let summary = colonia_cli::run_pipeline(
         &token,
@@ -151,53 +163,84 @@ async fn full_pipeline_produces_one_exposed_git_and_one_takeover_artifact_and_bo
         &prover_signing_key,
         &out_dir,
         &colonia_recon::CrtShOptions::default(),
-        &["localhost:8081".to_string(), "localhost:8082".to_string()],
+        &seed_hosts,
         true, // --skip-crtsh: colonia.test will never have real CT log entries.
     )
     .await
     .expect("the full pipeline must succeed against the real fixture");
 
-    // ---- 4. Assert exactly two findings, one of each class ---------------
-    assert_eq!(
-        summary.total_findings, 2,
-        "expected exactly two findings (one ExposedGit, one SubdomainTakeover), got {summary:#?}"
-    );
-    let findings_by_class = &summary.findings_by_class;
-    assert_eq!(
-        findings_by_class.get("ExposedGit").copied(),
-        Some(1),
-        "expected exactly one ExposedGit finding, got {findings_by_class:#?}"
-    );
-    assert_eq!(
-        findings_by_class.get("SubdomainTakeover").copied(),
-        Some(1),
-        "expected exactly one SubdomainTakeover finding, got {findings_by_class:#?}"
-    );
-    assert_eq!(summary.artifacts.len(), 2);
+    let by_class = &summary.findings_by_class;
+    let by_cat = &summary.findings_by_category;
 
-    // run-summary.json and prover.pub must actually have been written.
+    assert!(
+        summary.total_findings >= 7,
+        "expected at least one artifact per M1 class plus each M2 mechanism, got {summary:#?}"
+    );
+
+    // Milestone 1
+    assert_eq!(
+        by_class.get("ExposedGit").copied(),
+        Some(1),
+        "{by_class:#?}"
+    );
+    assert_eq!(
+        by_class.get("SubdomainTakeover").copied(),
+        Some(1),
+        "{by_class:#?}"
+    );
+
+    // Milestone 2 — one representative class per mechanism (not every
+    // known-path fingerprint / every hygiene subclass).
+    assert!(
+        by_class.get("CorsMisconfiguration").copied().unwrap_or(0) >= 1,
+        "response-hygiene (CORS) missing: {by_class:#?}"
+    );
+    assert!(
+        by_class.get("ExposedSecretFile").copied().unwrap_or(0) >= 1,
+        "known-path (/.env) missing: {by_class:#?}"
+    );
+    assert!(
+        by_class.get("WeakDnsHygiene").copied().unwrap_or(0) >= 1,
+        "dns-hygiene missing: {by_class:#?}"
+    );
+    assert!(
+        by_class.get("WeakTlsConfiguration").copied().unwrap_or(0) >= 1,
+        "tls-health missing: {by_class:#?}"
+    );
+    assert!(
+        by_class
+            .get("UnauthenticatedNetworkService")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "unauth service missing: {by_class:#?}"
+    );
+
+    for family in [
+        "exposed-git",
+        "subdomain-takeover",
+        "response-hygiene",
+        "known-path-exposure",
+        "dns-hygiene",
+        "tls-health",
+        "unauthenticated-network-service",
+    ] {
+        assert!(
+            by_cat.get(family).copied().unwrap_or(0) >= 1,
+            "run-summary category {family} empty: {by_cat:#?}"
+        );
+    }
+
     assert!(out_dir.join("run-summary.json").exists());
     let prover_pub_path = out_dir.join("prover.pub");
     assert!(prover_pub_path.exists());
+    assert_eq!(summary.artifacts.len(), summary.total_findings);
 
-    // ---- 5. `colonia-verify` returns PASS on both artifacts ---------------
-    // Calling `colonia_verify::verify_artifact` directly (rather than
-    // shelling out to a separately-built `colonia-verify` binary) is
-    // deliberate: it is the exact verification logic the compiled binary
-    // itself calls (see `crates/colonia-verify/src/main.rs`), and doing it
-    // this way doesn't depend on that sibling package's binary having
-    // already been built by whatever invoked this test.
-    assert_eq!(
-        summary.artifacts.len(),
-        2,
-        "sanity check before verifying each one"
-    );
     for artifact_summary in &summary.artifacts {
-        let pubkey_path = prover_pub_path.as_path();
         verify_one_artifact(
             &artifact_summary.artifact_json_path,
             &artifact_summary.artifact_sig_path,
-            pubkey_path,
+            prover_pub_path.as_path(),
         );
     }
 

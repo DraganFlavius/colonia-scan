@@ -87,6 +87,51 @@ pub enum VulnClass {
     UnauthenticatedNetworkService,
 }
 
+impl VulnClass {
+    /// Stable wire / summary name for this variant (`"ExposedGit"`, …).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ExposedGit => "ExposedGit",
+            Self::SubdomainTakeover => "SubdomainTakeover",
+            Self::MissingSecurityHeaders => "MissingSecurityHeaders",
+            Self::InsecureCookie => "InsecureCookie",
+            Self::CorsMisconfiguration => "CorsMisconfiguration",
+            Self::ClickjackingExposure => "ClickjackingExposure",
+            Self::OpenRedirect => "OpenRedirect",
+            Self::ExposedSecretFile => "ExposedSecretFile",
+            Self::ExposedBackupFile => "ExposedBackupFile",
+            Self::ExposedAdminPanel => "ExposedAdminPanel",
+            Self::ExposedApiDocumentation => "ExposedApiDocumentation",
+            Self::DirectoryListingEnabled => "DirectoryListingEnabled",
+            Self::WeakDnsHygiene => "WeakDnsHygiene",
+            Self::WeakTlsConfiguration => "WeakTlsConfiguration",
+            Self::UnauthenticatedNetworkService => "UnauthenticatedNetworkService",
+        }
+    }
+
+    /// Mechanism family this class belongs to. Used by `run-summary.json`
+    /// for grouped counts; the enum itself stays flat (see module docs).
+    pub fn mechanism_family(self) -> &'static str {
+        match self {
+            Self::ExposedGit => "exposed-git",
+            Self::SubdomainTakeover => "subdomain-takeover",
+            Self::MissingSecurityHeaders
+            | Self::InsecureCookie
+            | Self::CorsMisconfiguration
+            | Self::ClickjackingExposure
+            | Self::OpenRedirect => "response-hygiene",
+            Self::ExposedSecretFile
+            | Self::ExposedBackupFile
+            | Self::ExposedAdminPanel
+            | Self::ExposedApiDocumentation
+            | Self::DirectoryListingEnabled => "known-path-exposure",
+            Self::WeakDnsHygiene => "dns-hygiene",
+            Self::WeakTlsConfiguration => "tls-health",
+            Self::UnauthenticatedNetworkService => "unauthenticated-network-service",
+        }
+    }
+}
+
 /// How serious a [`Finding`] is, ordered from least to most severe. Derives
 /// `Ord` so findings can be sorted/prioritized directly by severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
