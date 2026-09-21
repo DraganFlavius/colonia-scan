@@ -66,8 +66,12 @@ pub fn unevaluated_marker_echoed(body: &str, wrapped_marker: &str) -> bool {
 }
 
 fn fresh_canaries() -> (String, String) {
-    // Hex-only tokens: no `{`, `$`, `#`, `<`, `%` that template engines might
-    // treat as syntax. Distinct left/right so the sandwich is unique.
+    // Unique per `check_ssti` invocation (two fresh UUIDs) — not fixed
+    // literals reused across scans. Hex-only after the prefix: no `{`, `$`,
+    // `#`, `<`, `%` that template engines might treat as syntax. The same
+    // pair is reused for every path×param×expression within one call so the
+    // evaluated sandwich stays consistent; UUID entropy makes incidental
+    // page collisions on `{left}49{right}` vanishingly unlikely.
     let left = format!("cL{}", Uuid::new_v4().as_simple());
     let right = format!("cR{}", Uuid::new_v4().as_simple());
     (left, right)
@@ -231,33 +235,106 @@ mod tests {
     }
 
     #[test]
-    fn safe_arithmetic_allow_list_is_bounded_and_arithmetic_only() {
-        assert_eq!(SAFE_ARITHMETIC_EXPRESSIONS.len(), 4);
+    fn safe_arithmetic_allow_list_rejects_exploit_like_markers() {
+        // The four known-good forms must remain present.
+        for required in ["{{7*7}}", "${7*7}", "#{7*7}", "<%= 7*7 %>"] {
+            assert!(
+                SAFE_ARITHMETIC_EXPRESSIONS.contains(&required),
+                "allow-list must include required safe form {required}"
+            );
+        }
+
+        // Every entry — including any future fifth syntax — is scanned for
+        // genuinely dangerous fragments. Asserting only the four literals
+        // would miss an unsafe addition to this array.
+        const FORBIDDEN: &[&str] = &[
+            "__",
+            ".",
+            "`",
+            "[",
+            "]",
+            "class",
+            "mro",
+            "globals",
+            "builtins",
+            "import",
+            "config",
+            "self",
+            "request",
+            "os",
+            "popen",
+            "system",
+            "eval",
+            "exec",
+            "lipsum",
+            "cycler",
+            "joiner",
+            "namespace",
+            "subprocess",
+            "open(",
+            "file(",
+            "read(",
+            "write(",
+            "\\x",
+            "{{_",
+            "${_",
+            "#{_",
+        ];
+
+        // Conservative character class: only what the four arithmetic forms need.
+        // A fifth marker that introduces letters (config/os/…) or quotes fails here.
+        fn chars_are_arithmetic_only(expr: &str) -> bool {
+            expr.chars().all(|c| {
+                matches!(
+                    c,
+                    '{' | '}' | '$' | '#' | '<' | '%' | '=' | '>' | '7' | '*' | ' '
+                )
+            })
+        }
+
+        assert!(
+            !SAFE_ARITHMETIC_EXPRESSIONS.is_empty(),
+            "allow-list must not be empty"
+        );
         for expr in SAFE_ARITHMETIC_EXPRESSIONS {
             assert!(
                 expr.contains("7*7"),
                 "every allow-listed marker must be 7*7 arithmetic, got {expr}"
             );
+            assert!(
+                chars_are_arithmetic_only(expr),
+                "SAFETY: marker {expr:?} contains characters outside the arithmetic-only class"
+            );
             let lowered = expr.to_ascii_lowercase();
-            for forbidden in [
-                "__class__",
-                "__mro__",
-                "__globals__",
-                "config",
-                "os.",
-                "popen",
-                "import",
-                "lipsum",
-                "cycler",
-                "joiner",
-                "request",
-                "self",
-            ] {
+            for forbidden in FORBIDDEN {
                 assert!(
                     !lowered.contains(forbidden),
-                    "SAFETY: allow-list must never contain exploit-like fragment {forbidden:?} (in {expr})"
+                    "SAFETY: allow-list entry {expr:?} must not contain exploit-like fragment {forbidden:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn canaries_are_uuid_derived_not_fixed_literals() {
+        let (a_l, a_r) = fresh_canaries();
+        let (b_l, b_r) = fresh_canaries();
+        assert!(a_l.starts_with("cL") && a_r.starts_with("cR"));
+        assert_ne!(
+            a_l, b_l,
+            "left canaries must differ across fresh_canaries calls"
+        );
+        assert_ne!(
+            a_r, b_r,
+            "right canaries must differ across fresh_canaries calls"
+        );
+        assert_ne!(a_l, a_r, "left and right within one pair must differ");
+        // Hex-only after the prefix — no template metacharacters.
+        for token in [&a_l[2..], &a_r[2..], &b_l[2..], &b_r[2..]] {
+            assert!(
+                token.chars().all(|c| c.is_ascii_hexdigit()),
+                "canary entropy must be hex-only, got {token}"
+            );
         }
     }
 
