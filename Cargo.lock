@@ -349,12 +349,15 @@ dependencies = [
  "colonia-common",
  "ed25519-dalek",
  "rand",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
