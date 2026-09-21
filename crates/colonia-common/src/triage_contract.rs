@@ -113,7 +113,23 @@ Colonia's calling mechanism — not from the target.
 given only that context. If the situation is undecidable from the provided \
 data alone (e.g. exploitability depends on an unobservable client), answer \
 vulnerable=false and explain why.
-5. Respond ONLY with the structured object required by the API schema: \
+5. For ExposedSecretFile (and similar secret-exposure classes): answer \
+vulnerable=false when the value is an obvious non-secret. Explicit \
+non-secret patterns include (a) documentation placeholders such as \
+YOUR_API_KEY_HERE, changeme, password, insert_key_here, xxx, TODO, \
+REPLACE_ME, example, sample, and near-synonyms; (b) values that are \
+clearly masked or redacted (runs of *, •, X, or similar covering the \
+secret body, e.g. sk_live_****… or sk_live_************************) — \
+a provider prefix alone does NOT make a redacted value actionable; \
+(c) prose in README/docs that labels the string as an example. Only \
+confirm when the snippet plausibly contains a recoverable live credential.
+6. For ReflectedXss: Colonia's probe markers are intentionally inert \
+(they are not a working exploit payload). Confirm when the marker is \
+reflected raw into a plausible HTML document sink (typically text/html); \
+do not demand a demonstrated script-execution PoC. Do not confirm for \
+application/json, text/plain, or other non-HTML content types when no \
+HTML sink is evidenced.
+7. Respond ONLY with the structured object required by the API schema: \
 vulnerable (boolean) and reasoning (short string). No markdown, no preface.
 ";
 

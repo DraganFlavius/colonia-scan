@@ -36,6 +36,14 @@ pub struct TriageExample {
     pub expected: bool,
     /// Why this example is labeled this way (disagreement risk goes here).
     pub note: String,
+    /// When `true`, this row exercises a capability the **current** Val B
+    /// production wiring will not send (e.g. HTML attribute-context XSS,
+    /// which Val A deliberately left out of scope). Still run through the
+    /// engine for visibility, but **excluded** from the in-wave
+    /// precision / recall / F1 numbers so F1 is not credited for coverage
+    /// nothing in production exercises yet.
+    #[serde(default)]
+    pub future_capability: bool,
 }
 
 /// Seeded labeled set shipped with the crate (`eval/triage_examples.json`).
@@ -129,16 +137,22 @@ pub struct EvalRow {
     pub expected: bool,
     pub predicted: bool,
     pub match_ok: bool,
+    pub future_capability: bool,
     pub model: String,
     pub reasoning: String,
 }
 
 /// Full harness result: rows + aggregate / per-class metrics.
+///
+/// `overall` / `per_class` count only **in-wave** examples
+/// (`future_capability == false`). `future_held_out` scores the held-out
+/// rows separately so they remain visible without inflating wave F1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalReport {
     pub rows: Vec<EvalRow>,
     pub overall: ConfusionCounts,
     pub per_class: BTreeMap<&'static str, ConfusionCounts>,
+    pub future_held_out: ConfusionCounts,
 }
 
 impl EvalReport {
@@ -151,9 +165,12 @@ impl EvalReport {
             "slice", "tp", "fp", "tn", "fn", "prec", "recall", "f1", "n"
         );
         let _ = writeln!(out, "{}", "-".repeat(90));
-        self.write_metric_line(&mut out, "OVERALL", self.overall);
+        self.write_metric_line(&mut out, "OVERALL (in-wave)", self.overall);
         for (name, counts) in &self.per_class {
             self.write_metric_line(&mut out, name, *counts);
+        }
+        if self.future_held_out.support() > 0 {
+            self.write_metric_line(&mut out, "FUTURE (held out)", self.future_held_out);
         }
         let _ = writeln!(out);
         let _ = writeln!(
@@ -205,6 +222,13 @@ fn truncate_id(id: &str, max: usize) -> String {
 }
 
 /// Run every example through `engine` and score against labels.
+///
+/// Per-class buckets use each example's `context.vuln_class.name()` — not a
+/// hardcoded XSS/secret list — so a third labeled class in the JSON fixture
+/// gets its own precision/recall/F1 with no harness code change.
+/// Examples with `future_capability: true` still produce rows but are
+/// excluded from `overall` / `per_class` and counted only in
+/// `future_held_out`.
 pub async fn run_triage_eval(
     engine: &dyn TriageEngine,
     examples: &[TriageExample],
@@ -212,21 +236,27 @@ pub async fn run_triage_eval(
     let mut rows = Vec::with_capacity(examples.len());
     let mut overall = ConfusionCounts::default();
     let mut per_class: BTreeMap<&'static str, ConfusionCounts> = BTreeMap::new();
+    let mut future_held_out = ConfusionCounts::default();
 
     for ex in examples {
         let verdict = engine.triage(&ex.context).await?;
         let predicted = verdict.confirmed;
         let match_ok = predicted == ex.expected;
-        overall = overall.observe(ex.expected, predicted);
-        let class_name = ex.context.vuln_class.name();
-        let class_counts = per_class.remove(class_name).unwrap_or_default();
-        per_class.insert(class_name, class_counts.observe(ex.expected, predicted));
+        if ex.future_capability {
+            future_held_out = future_held_out.observe(ex.expected, predicted);
+        } else {
+            overall = overall.observe(ex.expected, predicted);
+            let class_name = ex.context.vuln_class.name();
+            let class_counts = per_class.remove(class_name).unwrap_or_default();
+            per_class.insert(class_name, class_counts.observe(ex.expected, predicted));
+        }
         rows.push(EvalRow {
             id: ex.id.clone(),
             vuln_class: ex.context.vuln_class,
             expected: ex.expected,
             predicted,
             match_ok,
+            future_capability: ex.future_capability,
             model: verdict.model,
             reasoning: verdict.reasoning,
         });
@@ -236,6 +266,7 @@ pub async fn run_triage_eval(
         rows,
         overall,
         per_class,
+        future_held_out,
     })
 }
 
@@ -293,6 +324,16 @@ mod tests {
             examples.iter().any(|e| e.expected) && examples.iter().any(|e| !e.expected),
             "seed set must include both positive and negative labels"
         );
+        assert!(
+            examples.iter().any(|e| e.future_capability),
+            "seed set should mark held-out future-capability rows explicitly"
+        );
+        assert!(
+            examples
+                .iter()
+                .any(|e| e.id == "xss-tp-html-attribute" && e.future_capability),
+            "xss-tp-html-attribute must be held out as future_capability"
+        );
     }
 
     #[test]
@@ -342,10 +383,37 @@ mod tests {
         assert_eq!(report.overall.fp, 0);
         assert_eq!(report.overall.fn_, 0);
         assert!((report.overall.f1() - 1.0).abs() < 1e-9);
+        assert_eq!(report.future_held_out.support(), 1);
         let table = report.render_table();
-        assert!(table.contains("OVERALL"));
+        assert!(table.contains("OVERALL (in-wave)"));
+        assert!(table.contains("FUTURE (held out)"));
         assert!(table.contains("precision") || table.contains("prec"));
         assert!(table.contains("ReflectedXss") || table.contains("xss-"));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn harness_groups_by_context_vuln_class_not_hardcoded_names() {
+        // A third class must get its own metrics bucket with no harness edit.
+        let examples = vec![TriageExample {
+            id: "third-class".into(),
+            context: TriageContext {
+                vuln_class: VulnClass::ServerSideTemplateInjection,
+                untrusted_snippet: "x".into(),
+                technical_signal: json!({}),
+                hint: None,
+            },
+            expected: false,
+            note: "unit".into(),
+            future_capability: false,
+        }];
+        let engine = FakeTriageEngine::always_reject();
+        let report = run_triage_eval(&engine, &examples).await.expect("fake");
+        assert!(
+            report.per_class.contains_key("ServerSideTemplateInjection"),
+            "per_class keys come from VulnClass::name(), got {:?}",
+            report.per_class.keys().collect::<Vec<_>>()
+        );
     }
 
     #[cfg(feature = "test-support")]
@@ -361,6 +429,7 @@ mod tests {
             },
             expected: true,
             note: "unit".into(),
+            future_capability: false,
         }];
         let engine = FakeTriageEngine::always_reject();
         let report = run_triage_eval(&engine, &examples).await.expect("fake");

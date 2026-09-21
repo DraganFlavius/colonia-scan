@@ -46,6 +46,13 @@ async fn live_triage_eval_prints_precision_recall_f1() {
     let table = report.render_table();
     // `--nocapture` surfaces this; also fail the build if somehow empty.
     println!("\n=== Colonia triage labeled-set eval ===\n{table}");
+    println!("=== full reasoning (untruncated) ===");
+    for row in &report.rows {
+        println!(
+            "--- {} | expected={} predicted={} ok={} future={} ---\n{}\n",
+            row.id, row.expected, row.predicted, row.match_ok, row.future_capability, row.reasoning
+        );
+    }
     assert!(
         !report.rows.is_empty(),
         "eval produced no rows — labeled set empty?"

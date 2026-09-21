@@ -17,16 +17,18 @@
   {
     "id": "xss-tp-html-attribute",
     "expected": true,
-    "note": "Clear TP: unescaped marker lands inside an HTML attribute value on a text/html response — still an executable XSS sink for a browser.",
+    "future_capability": true,
+    "note": "FUTURE CAPABILITY (held out of in-wave F1): HTML attribute-context reflection. Val A's check_reflected_xss deliberately only tests whether raw < / > survive in the body (text/element context); attribute-context breakouts that escape angle brackets but leave quotes unescaped are documented out of scope for this wave and are NOT what B3 will send for the JSON Content-Type ambiguity case. Candidate for a later Val B class / attribute-marker follow-up — do not treat today's wave F1 as covering production XSS triage.",
     "context": {
       "vuln_class": "ReflectedXss",
       "untrusted_snippet": "<input type=\"text\" name=\"q\" value=\"<colonia-xss-probe-a1b2>\">",
       "technical_signal": {
         "marker_reflected_raw": true,
         "content_type": "text/html",
-        "status": 200
+        "status": 200,
+        "sink_context": "html_attribute"
       },
-      "hint": "Attribute-context HTML reflection"
+      "hint": "Attribute-context HTML reflection (Val A out of scope)"
     }
   },
   {
