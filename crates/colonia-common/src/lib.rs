@@ -19,9 +19,12 @@
 
 pub mod artifact;
 pub mod finding;
+#[cfg(feature = "openai-triage")]
+pub mod openai_triage;
 pub mod proof;
 pub mod recon_contract;
 pub mod scope;
+pub mod triage_contract;
 pub mod validator_contract;
 
 /// Internal serde helper for fixed-size byte arrays wider than 32 bytes.
