@@ -59,6 +59,17 @@ headers() {
 
 echo "== colonia fixtures verify =="
 
+# sqlmap-api-host declares env_file: .env — compose config/up fail hard if
+# that path is missing. Generate ephemeral credentials before any compose
+# invocation so CI (no committed secrets) and a fresh local clone both work.
+if [[ ! -f "${FIXTURE_ROOT}/.env" ]]; then
+  python3 -c "import secrets; print('SQLMAP_API_USERNAME=colonia-sqlmap'); print('SQLMAP_API_PASSWORD=' + secrets.token_urlsafe(24))" \
+    >"${FIXTURE_ROOT}/.env"
+  echo "[ok] generated fixtures/.env (sqlmapapi basic auth)"
+else
+  echo "[ok] fixtures/.env present"
+fi
+
 # 1) Compose config must parse
 "${COMPOSE[@]}" config >/dev/null
 echo "[ok] docker compose config"
@@ -107,16 +118,6 @@ assert_git_attr "fixtures/.env.example" eol lf
 # phpMyAdmin capture stays binary even though it lives under known-paths/**
 assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
 echo "[ok] .gitattributes directory globs apply to new files"
-
-# sqlmap-api-host requires fixtures/.env (gitignored). Generate once if absent
-# so local/CI verify can bring the stack up without committing secrets.
-if [[ ! -f "${FIXTURE_ROOT}/.env" ]]; then
-  python3 -c "import secrets; print('SQLMAP_API_USERNAME=colonia-sqlmap'); print('SQLMAP_API_PASSWORD=' + secrets.token_urlsafe(24))" \
-    >"${FIXTURE_ROOT}/.env"
-  echo "[ok] generated fixtures/.env (sqlmapapi basic auth)"
-else
-  echo "[ok] fixtures/.env present"
-fi
 
 # 2) Ensure stack is up and actually responding (no fixed sleep)
 "${COMPOSE[@]}" up -d --build
