@@ -30,7 +30,9 @@ use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::proof::RawExchangeProof;
 use colonia_common::scope::{ScopeToken, assert_active_exploitation_authorized, assert_in_scope};
-use colonia_common::sqlmap_contract::{SQLMAP_MAX_RISK, SqlmapScanConfig, SqlmapScanResult};
+use colonia_common::sqlmap_contract::{
+    SQLMAP_MAX_LEVEL, SQLMAP_MAX_RISK, SqlmapScanConfig, SqlmapScanResult,
+};
 use colonia_common::validator_contract::{Candidate, Confidence};
 use ed25519_dalek::SigningKey;
 use reqwest::Client;
@@ -43,6 +45,24 @@ pub const SQLMAP_NOT_INJECTABLE_PREFIX: &str = "sqlmap not injectable:";
 /// sqlmap API transport failure, HTTP error, malformed response, poll
 /// timeout, or task never reaching `terminated`. Distinct from not-injectable.
 pub const SQLMAP_UNREACHABLE_PREFIX: &str = "sqlmap unreachable:";
+
+/// Default sqlmap `--level` for the production prove path.
+///
+/// **Hardcoded** to [`SQLMAP_MAX_LEVEL`] (`3`) — the thoroughness ceiling
+/// allowed by `sqlmap_contract` / Prompt C2 (not a safety dial; `--risk`
+/// remains capped separately at [`SQLMAP_MAX_RISK`] = 1).
+///
+/// **Tradeoff — thoroughness vs. request volume / wall-clock.** Higher
+/// `level` tells sqlmap to try more payload places and variants against the
+/// *single* pre-scoped parameter, which increases HTTP chatter and time on
+/// the target. Defaulting below the ceiling (e.g. `1` or `2`) would leave
+/// headroom to "turn up" later, but a NeedsProof → Prover confirmation is
+/// meant to settle injectability, not leave a false-negative gap because we
+/// under-tested a parameter we already decided was worth an active scan.
+/// Callers constructing [`SqlmapScanConfig`] directly may still pick
+/// `1..=2` for experiments; [`prove_sql_injection`] always uses this
+/// constant so production confirmation is consistent.
+pub const SQLMAP_PROVE_LEVEL: u8 = SQLMAP_MAX_LEVEL;
 
 /// sqlmapapi connection settings (fixture: host port 8776 + basic auth).
 #[derive(Debug, Clone)]
@@ -116,7 +136,7 @@ pub async fn prove_sql_injection(
     let url_host = url_authority_host(&target_url)?;
     assert_in_scope(token, &url_host).context("sqlmap prove: target_url host assert_in_scope")?;
 
-    let config = SqlmapScanConfig::new(target_url, parameter, SQLMAP_MAX_RISK, 3)
+    let config = SqlmapScanConfig::new(target_url, parameter, SQLMAP_MAX_RISK, SQLMAP_PROVE_LEVEL)
         .context("building SqlmapScanConfig")?;
 
     let scan = match run_sqlmap_scan(token, host, &config, http, api).await {
@@ -361,6 +381,10 @@ async fn sqlmap_fetch_data(http: &Client, api: &SqlmapApiConfig, task_id: &str) 
 /// Injectable iff a TECHNIQUES payload is present with a non-empty value
 /// (numeric `type == 1` and/or `type_name == "TECHNIQUES"`). Empty `data`
 /// → not injectable.
+///
+/// **sqlmap 1.10 shape note:** the pinned fixture API often returns
+/// `value` as a *string* (Python-repr of the techniques list), not a JSON
+/// array. Newer docs show a native array. Both must count as injectable.
 fn parse_sqlmap_data(raw: Value) -> SqlmapScanResult {
     let mut injectable = false;
     let mut dbms: Option<String> = None;
@@ -377,12 +401,7 @@ fn parse_sqlmap_data(raw: Value) -> SqlmapScanResult {
             let Some(value) = item.get("value") else {
                 continue;
             };
-            let non_empty = match value {
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(o) => !o.is_empty(),
-                _ => false,
-            };
-            if !non_empty {
+            if !techniques_value_is_non_empty(value) {
                 continue;
             }
             injectable = true;
@@ -403,6 +422,18 @@ fn parse_sqlmap_data(raw: Value) -> SqlmapScanResult {
     }
 }
 
+fn techniques_value_is_non_empty(value: &Value) -> bool {
+    match value {
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && t != "[]" && t != "{}" && t != "None" && t != "null"
+        }
+        _ => false,
+    }
+}
+
 fn first_injection_dbms(value: &Value) -> Option<String> {
     if let Some(arr) = value.as_array() {
         for point in arr {
@@ -410,6 +441,9 @@ fn first_injection_dbms(value: &Value) -> Option<String> {
                 return Some(db.to_string());
             }
         }
+    }
+    if let Some(s) = value.as_str() {
+        return extract_python_or_json_field(s, "dbms");
     }
     None
 }
@@ -422,6 +456,9 @@ fn first_injection_technique(value: &Value) -> Option<String> {
                     if let Some(name) = tech.get("technique").and_then(|v| v.as_str()) {
                         return Some(name.to_string());
                     }
+                    if let Some(title) = tech.get("title").and_then(|v| v.as_str()) {
+                        return Some(title.to_string());
+                    }
                 }
             }
             // Older sqlmap: data is a map keyed by technique id.
@@ -432,6 +469,38 @@ fn first_injection_technique(value: &Value) -> Option<String> {
                     }
                 }
             }
+        }
+    }
+    if let Some(s) = value.as_str() {
+        // sqlmap 1.10 string payload: prefer the human title field.
+        return extract_python_or_json_field(s, "title")
+            .or_else(|| extract_python_or_json_field(s, "technique"));
+    }
+    None
+}
+
+/// Pull a simple `'key': 'value'` / `"key": "value"` pair out of a
+/// Python-repr or JSON fragment (sqlmap 1.10 `/data` string values).
+fn extract_python_or_json_field(haystack: &str, key: &str) -> Option<String> {
+    for quote in ['\'', '"'] {
+        let pattern = format!("{quote}{key}{quote}");
+        let Some(idx) = haystack.find(&pattern) else {
+            continue;
+        };
+        let after_key = &haystack[idx + pattern.len()..];
+        let Some(colon) = after_key.find(':') else {
+            continue;
+        };
+        let after_colon = after_key[colon + 1..].trim_start();
+        let delim = after_colon.chars().next()?;
+        if delim != '\'' && delim != '"' {
+            continue;
+        }
+        let rest = &after_colon[1..];
+        let end = rest.find(delim)?;
+        let val = &rest[..end];
+        if !val.is_empty() {
+            return Some(val.to_string());
         }
     }
     None
@@ -531,6 +600,42 @@ mod tests {
         assert!(parsed.injectable);
         assert_eq!(parsed.dbms.as_deref(), Some("SQLite"));
         assert_eq!(parsed.technique.as_deref(), Some("boolean-based blind"));
+    }
+
+    #[test]
+    fn parse_sqlmap_1_10_string_techniques_value_is_injectable() {
+        // Exact shape observed from the pinned sqlmap 1.10 fixture API:
+        // TECHNIQUES `value` is a Python-repr *string*, not a JSON array.
+        let raw = json!({
+            "success": true,
+            "data": [
+                {
+                    "status": 1,
+                    "type": 0,
+                    "value": "{'url': 'http://ssti-vulnerable-host:8080/product', 'query': 'id=1', 'data': None}"
+                },
+                {
+                    "status": 1,
+                    "type": 1,
+                    "value": "[{'place': 'GET', 'parameter': 'id', 'dbms': 'SQLite', 'data': {1: {'title': 'AND boolean-based blind - WHERE or HAVING clause'}}}]"
+                }
+            ],
+            "error": []
+        });
+        let parsed = parse_sqlmap_data(raw);
+        assert!(
+            parsed.injectable,
+            "sqlmap 1.10 string TECHNIQUES value must count as injectable"
+        );
+        assert_eq!(parsed.dbms.as_deref(), Some("SQLite"));
+        assert!(
+            parsed
+                .technique
+                .as_deref()
+                .is_some_and(|t| t.contains("boolean-based blind")),
+            "expected technique title from string payload, got {:?}",
+            parsed.technique
+        );
     }
 
     #[tokio::test]
@@ -787,6 +892,113 @@ mod tests {
             msg.contains("independent guard")
                 || msg.contains("does not authorize active exploitation"),
             "independent guard must refuse, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sql_injection_skips_triage_other_needsproof_classes_do_not() {
+        // Structural: the TriageEngine skip is SqlInjection-only.
+        let sqli = sqli_candidate("localhost:8088", "http://localhost:8088/product?id=1", "id");
+        assert!(sql_injection_skips_triage(&sqli));
+
+        let mut xss = sqli.clone();
+        xss.finding_draft.vuln_class = VulnClass::ReflectedXss;
+        assert!(
+            !sql_injection_skips_triage(&xss),
+            "ReflectedXss NeedsProof must still hit TriageEngine"
+        );
+
+        let mut secret = sqli.clone();
+        secret.finding_draft.vuln_class = VulnClass::ExposedSecretFile;
+        assert!(
+            !sql_injection_skips_triage(&secret),
+            "ExposedSecretFile NeedsProof must still hit TriageEngine"
+        );
+    }
+
+    /// Load sqlmapapi basic-auth from the real `fixtures/.env` produced by
+    /// `fixtures/verify.sh` (same credentials the container uses).
+    fn load_fixture_sqlmap_api() -> SqlmapApiConfig {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/.env");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "fixtures/.env missing at {path:?} ({err}); run fixtures/verify.sh or \
+                 generate SQLMAP_API_USERNAME/PASSWORD there first"
+            )
+        });
+        let mut username = None;
+        let mut password = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("SQLMAP_API_USERNAME=") {
+                username = Some(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix("SQLMAP_API_PASSWORD=") {
+                password = Some(rest.to_string());
+            }
+        }
+        let username = username.expect("SQLMAP_API_USERNAME in fixtures/.env");
+        let password = password.expect("SQLMAP_API_PASSWORD in fixtures/.env");
+        SqlmapApiConfig {
+            base_url: "http://127.0.0.1:8776".to_string(),
+            username,
+            password,
+            // level=3 thoroughness can take several minutes on the fixture.
+            poll_interval: Duration::from_secs(2),
+            max_poll_attempts: 240,
+        }
+    }
+
+    /// Live end-to-end against the real sqlmapapi container (Prompt C1) and
+    /// the real `/product` / `/product-safe` routes — production
+    /// [`prove_sql_injection`] / [`run_sqlmap_scan`] HTTP client, not wiremock.
+    ///
+    /// Target URLs use the compose-network hostname so sqlmap (inside Docker)
+    /// can reach the app; Colonia on the host talks to sqlmapapi on :8776.
+    #[ignore = "requires fixture stack + sqlmapapi; set COLONIA_PROVER_FIXTURE_TESTS=1"]
+    #[tokio::test]
+    async fn fixture_sqlmapapi_product_injectable_and_product_safe_not_injectable() {
+        let api = load_fixture_sqlmap_api();
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+
+        // Host authority as seen in the URL sqlmap will attack (in-network).
+        let target_host = "ssti-vulnerable-host:8080";
+        let token = token_for(vec![target_host, "ssti-vulnerable-host"], true);
+
+        // --- injectable ---
+        let vuln_url = format!("http://{target_host}/product?id=1");
+        let vuln = sqli_candidate(target_host, &vuln_url, "id");
+        let artifact = prove_sql_injection(&token, &vuln, &http, &signing_key, &api)
+            .await
+            .expect("real sqlmapapi must confirm /product?id= injectable");
+        artifact
+            .verify()
+            .expect("signed injectable artifact must verify");
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+        assert_eq!(artifact.finding.vuln_class, VulnClass::SqlInjection);
+        let evidence = String::from_utf8_lossy(&artifact.proof_evidence);
+        assert!(
+            evidence.contains("\"injectable\":true") || evidence.contains("\"injectable\": true"),
+            "evidence must record injectable=true from real sqlmap data, got: {evidence}"
+        );
+
+        // --- not injectable (clean refusal; still a real scan) ---
+        let safe_url = format!("http://{target_host}/product-safe?id=1");
+        let safe = sqli_candidate(target_host, &safe_url, "id");
+        let err = prove_sql_injection(&token, &safe, &http, &signing_key, &api)
+            .await
+            .expect_err("real sqlmapapi must report /product-safe?id= not injectable");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(SQLMAP_NOT_INJECTABLE_PREFIX),
+            "safe route must cleanly refuse with not-injectable prefix, got: {msg}"
+        );
+        assert!(
+            !msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "completed not-injectable must not look like unreachable, got: {msg}"
         );
     }
 }

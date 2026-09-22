@@ -50,8 +50,8 @@ pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 pub use sqlmap_gate::{
-    SQLMAP_NOT_INJECTABLE_PREFIX, SQLMAP_UNREACHABLE_PREFIX, SqlmapApiConfig, prove_sql_injection,
-    run_sqlmap_scan,
+    SQLMAP_NOT_INJECTABLE_PREFIX, SQLMAP_PROVE_LEVEL, SQLMAP_UNREACHABLE_PREFIX, SqlmapApiConfig,
+    prove_sql_injection, run_sqlmap_scan,
 };
 
 use anyhow::{Context, Result, bail};
@@ -170,11 +170,16 @@ pub async fn prove_and_sign(
         | VulnClass::DirectoryListingEnabled
         | VulnClass::WeakTlsConfiguration
         | VulnClass::UnauthenticatedNetworkService
+        // Passive B NeedsProof classes (ReflectedXss / ExposedSecretFile / …)
+        // reach here only after `gate_needs_proof_via_triage` cleared them.
+        // They never enter `sqlmap_gate` — that arm is SqlInjection-only.
         | VulnClass::ReflectedXss
         | VulnClass::ServerSideTemplateInjection
         | VulnClass::VulnerableSoftwareVersion => {
             single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
         }
+        // Active-exploitation path: SqlInjection never shares this arm with
+        // TriageEngine-gated classes, and never falls into single_exchange.
         VulnClass::SqlInjection => {
             let api = sqlmap.ok_or_else(|| {
                 anyhow::anyhow!(
