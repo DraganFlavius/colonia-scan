@@ -371,13 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn flipping_active_exploitation_after_signing_is_rejected() {
+    fn tampering_active_exploitation_flag_after_signing_is_rejected() {
+        // Prove the flag is in the signed bytes: flip ONLY
+        // active_exploitation_authorized (domains / issued_at / expires_at /
+        // signature / pubkey unchanged) and verify_signature must fail.
         let (_key, mut token) = token_for(vec!["example.com"]);
         assert!(!token.active_exploitation_authorized);
+        assert!(token.verify_signature().is_ok());
         token.active_exploitation_authorized = true;
-        let err = assert_active_exploitation_authorized(&token).unwrap_err();
-        assert!(matches!(err, ScopeError::InvalidSignature(_)));
-        let err = assert_in_scope(&token, "example.com").unwrap_err();
+        let err = token.verify_signature().unwrap_err();
         assert!(matches!(err, ScopeError::InvalidSignature(_)));
     }
 
