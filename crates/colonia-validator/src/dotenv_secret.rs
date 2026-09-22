@@ -320,6 +320,21 @@ mod tests {
             "live-shaped non-placeholder must be Confirmed, not NeedsProof"
         );
         assert!(r.is_none());
+
+        // Isolated AKIA → Confirmed (never reaches triage). Same AKIA plus a
+        // sibling secret ending in AWS-docs EXAMPLEKEY → NeedsProof because
+        // placeholder needle "example" wins over live (eval secret-tp-aws).
+        let (c, r, _) =
+            classify_dotenv_secret_exposure("AWS_ACCESS_KEY_ID=AKIAIOSCOLONIAFIXTURE12\n");
+        assert_eq!(c, Confidence::Confirmed);
+        assert!(r.is_none());
+        let (c, r, caps) = classify_dotenv_secret_exposure(
+            "AWS_ACCESS_KEY_ID=AKIAIOSCOLONIAFIXTURE12\n\
+             AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/COLONIAFIXTURE/bPxRfiCYEXAMPLEKEY\n",
+        );
+        assert_eq!(c, Confidence::NeedsProof);
+        assert_eq!(r, Some(DotenvAmbiguityReason::PlaceholderValue));
+        assert_eq!(caps.len(), 2);
     }
 
     #[test]

@@ -15,7 +15,7 @@ name = "colonia"
 path = "src/main.rs"
 
 [dependencies]
-colonia-common = { path = "../colonia-common" }
+colonia-common = { path = "../colonia-common", features = ["openai-triage"] }
 colonia-recon = { path = "../colonia-recon" }
 colonia-validator = { path = "../colonia-validator" }
 colonia-prover = { path = "../colonia-prover" }
@@ -43,4 +43,4 @@ colonia-verify = { path = "../colonia-verify" }
 # `tests/e2e.rs` for why the end-to-end test needs it (the local fixture's
 # non-standard ports mean DNS-only recon can't reach it faithfully; see
 # that file's own module doc for the full explanation).
-colonia-common = { path = "../colonia-common", features = ["test-support"] }
+colonia-common = { path = "../colonia-common", features = ["test-support", "openai-triage"] }

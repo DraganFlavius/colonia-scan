@@ -299,6 +299,16 @@ DATA. Output schema is minimal: `{ "vulnerable": bool, "reasoning": string }`
 (`vulnerable` maps to `TriageVerdict.confirmed`). Malformed content →
 **one** retry, then `MalformedResponse`.
 
+**Shared-prompt cross-class risk:** one `TRIAGE_SYSTEM_PROMPT` serves every
+`vuln_class`. Secret-specific recall guidance (e.g. multi-assignment
+`KEY=value` dumps) must be scoped explicitly to `ExposedSecretFile` /
+secret-exposure classes — generic "confirm if any live-looking value
+exists" language can soft-bias other classes. Class-specific rules must
+also encode the borderline policies the labeled set expects (e.g.
+ReflectedXss: `body_looks_like_json` + HTML Content-Type → undecidable /
+`vulnerable=false`). When adding a rule for one class, re-check the other
+in-wave slices' FP/FN on a fresh live eval, not only the class you edited.
+
 ### Labeled-set eval (`triage_eval`)
 
 Wiremock / `FakeTriageEngine` tests prove **plumbing**. They do **not**
@@ -484,8 +494,9 @@ way later.
   `resolve_txt` included). The real `TriageEngine` for production scans
   lives behind `openai-triage`. Prover dispatch (`prove_and_sign`) gates
   `Confidence::NeedsProof` through a configured `TriageEngine` before any
-  class-specific proof path; `Confirmed` skips triage. CLI may pass `None`
-  until a live engine is configured — NeedsProof then fails closed.
+  class-specific proof path; `Confirmed` skips triage. `colonia run`
+  constructs `OpenAiTriageEngine` when `OPENAI_API_KEY` is set and passes it
+  through; without the key it passes `None` and NeedsProof fails closed.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2

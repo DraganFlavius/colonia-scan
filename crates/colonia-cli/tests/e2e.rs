@@ -6,7 +6,7 @@
 //!
 //! # Why recon's DNS resolution is faked here, but nothing else is
 //! The fixture (`fixtures/docker-compose.yml`) publishes services on
-//! non-standard host ports (8081–8091, 8543, 6380, 27018), not 80/443 —
+//! non-standard host ports (8081–8093, 8543, 6380, 27018), not 80/443 —
 //! nothing listens on those defaults on the host. Bare DNS hostnames
 //! (`git-exposed.colonia.test`, …) therefore cannot reach the containers:
 //! validators/provers build `http://{host}/...` with an implicit port 80
@@ -25,6 +25,14 @@
 //!    exists) can still produce a proven `WeakDnsHygiene` artifact through
 //!    the same `DnsResolve` recon/validate/prove share.
 //!
+//! # Val B triage in this e2e
+//! Live OpenAI spend is reserved for the separate `triage-eval` CI job.
+//! Here we pass [`SeedAlignedTriageEngine`], whose confirm/reject decisions
+//! match the in-wave labeled set (`xss-tn-json-api`,
+//! `secret-tn-placeholder`, `secret-borderline-stripe-test-key`) so the
+//! full CLI path can assert signed-artifact vs clean-refusal end states
+//! for ports 8092 / 8093 without burning API tokens.
+//!
 //! Every other stage runs for real: live HTTP/TLS/TCP against the running
 //! fixture, bounded git walk, single-exchange M2/M3 proofs, Ed25519 signing,
 //! artifacts on disk, and independent `colonia_verify::verify_artifact`.
@@ -35,6 +43,7 @@ use std::time::Duration;
 
 use colonia_common::recon_contract::FakeDnsResolve;
 use colonia_common::scope::generate_dev_keypair;
+use colonia_common::triage_contract::SeedAlignedTriageEngine;
 
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("colonia-cli-e2e-{label}-{}", uuid::Uuid::new_v4()))
@@ -60,7 +69,9 @@ fn run_colonia_cli(args: &[&str]) -> String {
 
 /// Full extended fixture stack: M1 git + takeover, one representative
 /// proven artifact for each Milestone 2 mechanism, plus each Milestone 3
-/// Val A class (reflected XSS, SSTI, vulnerable software version).
+/// Val A class (reflected XSS, SSTI, vulnerable software version), plus
+/// Val B's JSON-XSS and secret-ambiguous end states through the full
+/// CLI prove path.
 /// Known-path is asserted as a single class (`ExposedSecretFile` for
 /// `/.env`) rather than every seeded fingerprint — running the full table
 /// still happens in `check_known_paths`; listing each class here would
@@ -115,6 +126,10 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         "--extra-domain",
         "localhost:8090",
         "--extra-domain",
+        "localhost:8092",
+        "--extra-domain",
+        "localhost:8093",
+        "--extra-domain",
         "localhost:8543",
         "--extra-domain",
         "localhost:6380",
@@ -136,6 +151,7 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         .build()
         .expect("http client");
     let prover_signing_key = generate_dev_keypair();
+    let triage = SeedAlignedTriageEngine;
 
     let seed_hosts = [
         "localhost:8081",
@@ -147,6 +163,9 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         "localhost:8087", // xss-bad
         "localhost:8088", // ssti-vulnerable
         "localhost:8090", // version-banner-old (Apache/2.4.49)
+        // Milestone 3 Val B (NeedsProof → triage → signed or refuse).
+        "localhost:8092", // xss-json-context (seed: reject)
+        "localhost:8093", // secret-ambiguous (placeholder reject, sk_test confirm)
         "localhost:8543",
         "localhost:6380",
         "localhost:27018",
@@ -164,6 +183,7 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         &colonia_recon::CrtShOptions::default(),
         &seed_hosts,
         true, // --skip-crtsh: colonia.test will never have real CT log entries.
+        Some(&triage),
     )
     .await
     .expect("the full pipeline must succeed against the real fixture");
@@ -172,8 +192,8 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
     let by_cat = &summary.findings_by_category;
 
     assert!(
-        summary.total_findings >= 10,
-        "expected at least M1 + each M2 mechanism + each M3 Val A class, got {summary:#?}"
+        summary.total_findings >= 11,
+        "expected at least M1 + each M2 mechanism + each M3 Val A class + Val B sk_test artifact, got {summary:#?}"
     );
 
     // Milestone 1
@@ -267,6 +287,59 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
             prover_pub_path.as_path(),
         );
     }
+
+    // ---- Val B end states (seeded eval expectations via SeedAlignedTriageEngine) ----
+    // xss-tn-json-api → reject: no *ReflectedXss* artifact for the JSON host.
+    // (Confirmed hygiene findings on the same host are unrelated and may still sign.)
+    assert!(
+        summary
+            .artifacts
+            .iter()
+            .all(|a| { !(a.target == "localhost:8092" && a.vuln_class == "ReflectedXss") }),
+        "JSON-context XSS (8092) must be a clean triage refusal — no signed ReflectedXss, got: {:#?}",
+        summary
+            .artifacts
+            .iter()
+            .filter(|a| a.target == "localhost:8092")
+            .collect::<Vec<_>>()
+    );
+    // Val A HTML XSS (8087) must still produce a signed ReflectedXss artifact.
+    assert!(
+        summary
+            .artifacts
+            .iter()
+            .any(|a| a.target == "localhost:8087" && a.vuln_class == "ReflectedXss"),
+        "HTML XSS Val A host must still sign; Val B refusal must not suppress it: {summary:#?}"
+    );
+
+    // secret-tn-placeholder → reject; secret-borderline-stripe-test-key → confirm.
+    let secrets_8093: Vec<_> = summary
+        .artifacts
+        .iter()
+        .filter(|a| a.target == "localhost:8093" && a.vuln_class == "ExposedSecretFile")
+        .collect();
+    assert_eq!(
+        secrets_8093.len(),
+        1,
+        "secret-ambiguous host must yield exactly one signed ExposedSecretFile \
+         (sk_test confirm, placeholder refuse), got {secrets_8093:#?}"
+    );
+    let secret_8093 = verify_one_artifact(
+        &secrets_8093[0].artifact_json_path,
+        &secrets_8093[0].artifact_sig_path,
+        prover_pub_path.as_path(),
+    );
+    assert_eq!(
+        secret_8093
+            .finding
+            .evidence
+            .extra
+            .get("path")
+            .and_then(|v| v.as_str()),
+        Some("/env-real-shaped"),
+        "signed ambiguous-host secret must be the sk_test path, not /env-placeholder: {:?}",
+        secret_8093.finding.evidence.extra
+    );
 
     // Prompt 3.6.1 switched VulnerableSoftwareVersion from http-replay to
     // raw-exchange (banner is headers-only; --replay would DRIFT). The

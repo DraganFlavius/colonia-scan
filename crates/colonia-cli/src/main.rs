@@ -17,7 +17,9 @@ use colonia_cli::{
     ScopeTokenLoadError, issue_scope, keygen, load_and_verify_scope_token, load_signing_key,
     run_pipeline,
 };
+use colonia_common::openai_triage::{ENV_OPENAI_API_KEY, OpenAiTriageEngine};
 use colonia_common::scope::generate_dev_keypair;
+use colonia_common::triage_contract::TriageEngine;
 
 #[derive(Parser)]
 #[command(
@@ -175,6 +177,29 @@ async fn run_command(args: RunArgs) -> ExitCode {
 
     let crtsh_options = colonia_recon::CrtShOptions::default();
 
+    // Val B: Prover already gates NeedsProof on TriageEngine regardless of
+    // caller. Wire the live OpenAI client when OPENAI_API_KEY is present;
+    // otherwise pass None and NeedsProof fails closed (Confirmed unchanged).
+    let triage_engine = match OpenAiTriageEngine::from_env(http.clone()) {
+        Ok(engine) => {
+            tracing::info!(
+                "Val B TriageEngine: OpenAI ({ENV_OPENAI_API_KEY} present); \
+                 NeedsProof candidates will be gated before prove-and-sign"
+            );
+            Some(engine)
+        }
+        Err(_) => {
+            tracing::info!(
+                "Val B TriageEngine: none ({ENV_OPENAI_API_KEY} unset); \
+                 NeedsProof candidates fail closed at the prover gate"
+            );
+            None
+        }
+    };
+    let triage: Option<&dyn TriageEngine> = triage_engine
+        .as_ref()
+        .map(|engine| engine as &dyn TriageEngine);
+
     match run_pipeline(
         &token,
         &args.domain,
@@ -186,6 +211,7 @@ async fn run_command(args: RunArgs) -> ExitCode {
         &crtsh_options,
         &args.seed_host,
         args.skip_crtsh,
+        triage,
     )
     .await
     {
