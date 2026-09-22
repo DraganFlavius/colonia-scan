@@ -33,6 +33,17 @@
 //! full CLI path can assert signed-artifact vs clean-refusal end states
 //! for ports 8092 / 8093 without burning API tokens.
 //!
+//! # Val C SqlInjection (sqlmap) in this e2e
+//! Two ignored fixture runs against the Prompt C1 sqlmap stack:
+//! - without `--allow-active-exploitation`: candidates found, no signed
+//!   `SqlInjection` artifact (gate held);
+//! - with it: signed `/product` artifact, no `/product-safe` artifact,
+//!   and `colonia-verify --replay` refuses the signed one.
+//!
+//! Host-side collect uses `localhost:8088`; proving remaps target URLs to
+//! compose-internal `ssti-vulnerable-host:8080` so sqlmap-in-Docker can
+//! reach the app — the same reachability split the prover fixture E2E uses.
+//!
 //! Every other stage runs for real: live HTTP/TLS/TCP against the running
 //! fixture, bounded git walk, single-exchange M2/M3 proofs, Ed25519 signing,
 //! artifacts on disk, and independent `colonia_verify::verify_artifact`.
@@ -368,6 +379,416 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
     );
 
     std::fs::remove_dir_all(&work_dir).ok();
+}
+
+/// Load sqlmapapi basic-auth from `fixtures/.env` (same source as the
+/// prover fixture E2E and the compose `sqlmap-api-host` service).
+fn load_fixture_sqlmap_api() -> colonia_prover::SqlmapApiConfig {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/.env");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "fixtures/.env missing at {path:?} ({err}); run fixtures/verify.sh or \
+             generate SQLMAP_API_USERNAME/PASSWORD there first"
+        )
+    });
+    let mut username = None;
+    let mut password = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("SQLMAP_API_USERNAME=") {
+            username = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("SQLMAP_API_PASSWORD=") {
+            password = Some(rest.to_string());
+        }
+    }
+    let username = username.expect("SQLMAP_API_USERNAME in fixtures/.env");
+    let password = password.expect("SQLMAP_API_PASSWORD in fixtures/.env");
+    colonia_prover::SqlmapApiConfig {
+        base_url: "http://127.0.0.1:8776".to_string(),
+        username,
+        password,
+        poll_interval: Duration::from_secs(2),
+        max_poll_attempts: 240,
+    }
+}
+
+/// `colonia-verify` binary built next to `colonia` under target/{debug,release}.
+fn colonia_verify_bin() -> std::path::PathBuf {
+    let colonia = std::path::PathBuf::from(env!("CARGO_BIN_EXE_colonia"));
+    let name = if cfg!(windows) {
+        "colonia-verify.exe"
+    } else {
+        "colonia-verify"
+    };
+    colonia.with_file_name(name)
+}
+
+/// Runs `colonia-verify` and returns the raw `Output` (caller asserts
+/// success/failure — replay is expected to FAIL).
+fn run_colonia_verify(args: &[&str]) -> std::process::Output {
+    Command::new(colonia_verify_bin())
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to spawn colonia-verify with {args:?}: {e}"))
+}
+
+/// Host-side collect uses `localhost:PORT`; sqlmap-in-compose needs the
+/// service hostname:internal-port. Test-only remap — production never does this.
+fn remap_sqli_candidate_for_compose_sqlmap(
+    mut candidate: colonia_common::validator_contract::Candidate,
+) -> colonia_common::validator_contract::Candidate {
+    const FROM: &str = "localhost:8088";
+    const TO: &str = "ssti-vulnerable-host:8080";
+    candidate.finding_draft.target = TO.to_string();
+    if let Some(url) = candidate
+        .finding_draft
+        .evidence
+        .extra
+        .get("target_url")
+        .and_then(|v| v.as_str())
+    {
+        let remapped = url.replace(FROM, TO);
+        candidate.finding_draft.evidence.extra["target_url"] = serde_json::Value::String(remapped);
+        if let Some(raw) = candidate.finding_draft.evidence.raw_request.as_mut() {
+            *raw = raw.replace(FROM, TO);
+        }
+    }
+    candidate
+}
+
+/// Val C — gate holds: SqlInjection candidates are found, but without
+/// `--allow-active-exploitation` no SqlInjection artifact is ever signed,
+/// even when sqlmapapi is configured and reachable.
+#[ignore = "requires fixture stack + sqlmapapi; set COLONIA_CLI_E2E_TESTS=1"]
+#[tokio::test]
+async fn sqlmap_gate_holds_without_active_exploitation_authorization() {
+    let work_dir = unique_temp_dir("sqli-gate");
+    let keys_dir = work_dir.join("keys");
+    let scope_token_path = work_dir.join("scope.json");
+    let out_dir = work_dir.join("out");
+
+    run_colonia_cli(&["keygen", "--out", keys_dir.to_str().unwrap()]);
+    let issuer_key_path = keys_dir.join("issuer.key");
+
+    // Deliberately omit --allow-active-exploitation.
+    run_colonia_cli(&[
+        "issue-scope",
+        "--domain",
+        "colonia.test",
+        "--days",
+        "1",
+        "--key",
+        issuer_key_path.to_str().unwrap(),
+        "--out",
+        scope_token_path.to_str().unwrap(),
+        "--extra-domain",
+        "localhost",
+        "--extra-domain",
+        "localhost:8088",
+    ]);
+    let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    assert!(
+        !token.active_exploitation_authorized,
+        "issue-scope without the elevated flag must leave active_exploitation_authorized=false"
+    );
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let candidates =
+        colonia_validator::check_sql_injection_candidates("localhost:8088", &http, &token)
+            .await
+            .expect("sqli candidates on localhost:8088");
+    assert!(
+        candidates.iter().any(|c| {
+            c.finding_draft.vuln_class == colonia_common::finding::VulnClass::SqlInjection
+        }),
+        "expected at least one SqlInjection candidate before proving"
+    );
+    assert!(
+        candidates.iter().any(|c| {
+            c.finding_draft
+                .evidence
+                .extra
+                .get("target_url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.contains("/product?") && !u.contains("/product-safe"))
+        }),
+        "expected /product candidate"
+    );
+
+    let resolver = FakeDnsResolve::new();
+    let recon = colonia_recon::Recon::new(Box::new(resolver), reqwest::Client::new());
+    let prover_signing_key = generate_dev_keypair();
+    let sqlmap = load_fixture_sqlmap_api();
+    let seed_hosts = ["localhost:8088".to_string()];
+
+    let summary = colonia_cli::run_pipeline(
+        &token,
+        "colonia.test",
+        &recon,
+        &http,
+        colonia_validator::DEFAULT_FINGERPRINTS,
+        &prover_signing_key,
+        &out_dir,
+        &colonia_recon::CrtShOptions::default(),
+        &seed_hosts,
+        true,
+        None,
+        Some(&sqlmap),
+    )
+    .await
+    .expect("pipeline must complete even when SQLi prove is refused by the gate");
+
+    assert!(
+        summary
+            .artifacts
+            .iter()
+            .all(|a| a.vuln_class != "SqlInjection"),
+        "WITHOUT active-exploitation auth, no SqlInjection artifact may be signed — gate must hold. Got: {:#?}",
+        summary.artifacts
+    );
+
+    std::fs::remove_dir_all(&work_dir).ok();
+}
+
+/// Val C — authorized path: with `--allow-active-exploitation`, sqlmap
+/// proves `/product` injectable (signed artifact) and `/product-safe` not
+/// (clean not-injectable refusal → no artifact). `colonia-verify --replay`
+/// must refuse the signed one.
+///
+/// Candidates are collected via host-reachable `localhost:8088`, then
+/// remapped to compose-internal `ssti-vulnerable-host:8080` so sqlmap
+/// inside Docker can hit the app (same pattern as the prover fixture E2E).
+/// Proving uses [`colonia_prover::prove_sign_and_write`] — the same
+/// dispatch `run_pipeline` calls for SqlInjection.
+#[ignore = "requires fixture stack + sqlmapapi; set COLONIA_CLI_E2E_TESTS=1"]
+#[tokio::test]
+async fn sqlmap_active_exploitation_proves_product_and_refuses_product_safe_and_replay() {
+    let work_dir = unique_temp_dir("sqli-active");
+    let keys_dir = work_dir.join("keys");
+    let scope_token_path = work_dir.join("scope.json");
+    let out_dir = work_dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    run_colonia_cli(&["keygen", "--out", keys_dir.to_str().unwrap()]);
+    let issuer_key_path = keys_dir.join("issuer.key");
+
+    run_colonia_cli(&[
+        "issue-scope",
+        "--domain",
+        "colonia.test",
+        "--days",
+        "1",
+        "--key",
+        issuer_key_path.to_str().unwrap(),
+        "--out",
+        scope_token_path.to_str().unwrap(),
+        "--extra-domain",
+        "localhost",
+        "--extra-domain",
+        "localhost:8088",
+        "--extra-domain",
+        "ssti-vulnerable-host",
+        "--extra-domain",
+        "ssti-vulnerable-host:8080",
+        "--allow-active-exploitation",
+    ]);
+    let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    assert!(
+        token.active_exploitation_authorized,
+        "issue-scope --allow-active-exploitation must set the signed elevated bit"
+    );
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let candidates =
+        colonia_validator::check_sql_injection_candidates("localhost:8088", &http, &token)
+            .await
+            .expect("sqli candidates on localhost:8088");
+    let remapped: Vec<_> = candidates
+        .into_iter()
+        .map(remap_sqli_candidate_for_compose_sqlmap)
+        .collect();
+    assert!(
+        remapped.iter().any(|c| {
+            c.finding_draft
+                .evidence
+                .extra
+                .get("target_url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.contains("/product?") && !u.contains("/product-safe"))
+        }),
+        "expected remapped /product candidate"
+    );
+    assert!(
+        remapped.iter().any(|c| {
+            c.finding_draft
+                .evidence
+                .extra
+                .get("target_url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.contains("/product-safe?"))
+        }),
+        "expected remapped /product-safe candidate"
+    );
+
+    let prover_signing_key = generate_dev_keypair();
+    let sqlmap = load_fixture_sqlmap_api();
+    let mut signed_product = None;
+
+    for candidate in &remapped {
+        let url = candidate
+            .finding_draft
+            .evidence
+            .extra
+            .get("target_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match colonia_prover::prove_sign_and_write(
+            &token,
+            candidate,
+            &http,
+            &prover_signing_key,
+            &out_dir,
+            None,
+            None,
+            Some(&sqlmap),
+        )
+        .await
+        {
+            Ok((artifact, json_path, sig_path)) => {
+                assert!(
+                    url.contains("/product?") && !url.contains("/product-safe"),
+                    "only /product may sign; got artifact for {url}"
+                );
+                assert_eq!(artifact.proof_kind, "raw-exchange");
+                signed_product = Some((artifact, json_path, sig_path));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if url.contains("/product-safe") {
+                    assert!(
+                        msg.contains(colonia_prover::SQLMAP_NOT_INJECTABLE_PREFIX),
+                        "/product-safe must cleanly refuse as not-injectable, got: {msg}"
+                    );
+                } else if url.contains("/product?") {
+                    panic!("/product must prove injectable, got refusal: {msg}");
+                } else {
+                    panic!("unexpected SQLi prove error for {url}: {msg}");
+                }
+            }
+        }
+    }
+
+    let (_signed, json_path, sig_path) = signed_product
+        .expect("authorized prove must yield a signed /product SqlInjection artifact");
+    let prover_pub_path = out_dir.join("prover.pub");
+    std::fs::write(
+        &prover_pub_path,
+        hex::encode(prover_signing_key.verifying_key().to_bytes()),
+    )
+    .unwrap();
+    let verified = verify_one_artifact(&json_path, &sig_path, prover_pub_path.as_path());
+    assert_eq!(
+        verified.finding.vuln_class,
+        colonia_common::finding::VulnClass::SqlInjection
+    );
+    let evidence = String::from_utf8_lossy(&verified.proof_evidence);
+    assert!(
+        evidence.contains("\"injectable\":true") || evidence.contains("\"injectable\": true"),
+        "evidence must record injectable=true, got: {evidence}"
+    );
+
+    let sqli_json_count = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("artifact-") && name.ends_with(".json")
+        })
+        .count();
+    assert_eq!(
+        sqli_json_count, 1,
+        "exactly one artifact JSON for injectable /product"
+    );
+
+    let replay_http = reqwest::Client::new();
+    let replay_err = colonia_verify::replay(&verified, &replay_http, &token)
+        .await
+        .expect_err("replay must refuse SqlInjection raw-exchange");
+    assert!(
+        matches!(
+            replay_err,
+            colonia_verify::ReplayError::UnsupportedProofKind(_)
+        ),
+        "expected UnsupportedProofKind, got {replay_err:?}"
+    );
+
+    let verify_bin = colonia_verify_bin();
+    assert!(
+        verify_bin.is_file(),
+        "colonia-verify binary must exist next to colonia ({verify_bin:?}); \
+         build -p colonia-verify first"
+    );
+    let replay_out = run_colonia_verify(&[
+        "--artifact",
+        json_path.to_str().unwrap(),
+        "--signature",
+        sig_path.to_str().unwrap(),
+        "--pubkey",
+        prover_pub_path.to_str().unwrap(),
+        "--replay",
+        "--scope-token",
+        scope_token_path.to_str().unwrap(),
+    ]);
+    let replay_stdout = String::from_utf8_lossy(&replay_out.stdout);
+    assert!(
+        !replay_out.status.success(),
+        "colonia-verify --replay must FAIL\nstdout: {replay_stdout}"
+    );
+    assert!(
+        replay_stdout.contains("REPLAY FAIL") || replay_stdout.contains("raw-exchange"),
+        "replay refusal must mention raw-exchange / REPLAY FAIL: {replay_stdout}"
+    );
+
+    std::fs::remove_dir_all(&work_dir).ok();
+}
+
+/// `colonia issue-scope --help` must loudly mark `--allow-active-exploitation`
+/// as an elevated permission, distinct from base domain scope.
+#[test]
+fn issue_scope_help_marks_active_exploitation_as_elevated() {
+    let output = Command::new(env!("CARGO_BIN_EXE_colonia"))
+        .args(["issue-scope", "--help"])
+        .output()
+        .expect("spawn colonia issue-scope --help");
+    assert!(output.status.success());
+    let help = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        help.contains("--allow-active-exploitation"),
+        "help must list the flag: {help}"
+    );
+    assert!(
+        help.contains("ELEVATED"),
+        "help must call out elevated permission loudly: {help}"
+    );
+    assert!(
+        help.to_ascii_lowercase().contains("sqlmap")
+            || help.contains("active_exploitation")
+            || help.contains("SqlInjection"),
+        "help must tie the flag to active exploitation / sqlmap: {help}"
+    );
 }
 
 /// Mirrors exactly what `colonia-verify`'s own CLI does by default (no
