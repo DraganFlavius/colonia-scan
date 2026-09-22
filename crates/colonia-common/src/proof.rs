@@ -87,10 +87,12 @@ impl Proof for HttpReplayProof {
 /// `colonia-verify --replay` can re-check (today: response **bodies**).
 /// DNS TXT lookups (`WeakDnsHygiene`), TLS handshake observations
 /// (`WeakTlsConfiguration`), raw TCP probes (`UnauthenticatedNetworkService`),
-/// and version-banner / CVE-attribution captures (`VulnerableSoftwareVersion`
+/// version-banner / CVE-attribution captures (`VulnerableSoftwareVersion`
 /// — confirming signal is a `Server:` **header**, with CVE IDs as scan-time
-/// attribution) are not a fit. Stuffing those into `HttpReplayProof` would
-/// lie to `--replay`.
+/// attribution), and **sqlmap scan evidence** (`VulnClass::SqlInjection`:
+/// request = `SqlmapScanConfig` JSON, response = `SqlmapScanResult` JSON)
+/// are not a fit. Stuffing those into `HttpReplayProof` would lie to
+/// `--replay`.
 ///
 /// # Framing — length-prefixed, not NUL-delimited
 /// Request and response are opaque byte strings framed as:
