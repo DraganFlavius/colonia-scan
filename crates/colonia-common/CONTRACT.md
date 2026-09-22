@@ -299,6 +299,16 @@ DATA. Output schema is minimal: `{ "vulnerable": bool, "reasoning": string }`
 (`vulnerable` maps to `TriageVerdict.confirmed`). Malformed content →
 **one** retry, then `MalformedResponse`.
 
+**Shared-prompt cross-class risk:** one `TRIAGE_SYSTEM_PROMPT` serves every
+`vuln_class`. Secret-specific recall guidance (e.g. multi-assignment
+`KEY=value` dumps) must be scoped explicitly to `ExposedSecretFile` /
+secret-exposure classes — generic "confirm if any live-looking value
+exists" language can soft-bias other classes. Class-specific rules must
+also encode the borderline policies the labeled set expects (e.g.
+ReflectedXss: `body_looks_like_json` + HTML Content-Type → undecidable /
+`vulnerable=false`). When adding a rule for one class, re-check the other
+in-wave slices' FP/FN on a fresh live eval, not only the class you edited.
+
 ### Labeled-set eval (`triage_eval`)
 
 Wiremock / `FakeTriageEngine` tests prove **plumbing**. They do **not**
