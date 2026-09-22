@@ -162,7 +162,18 @@ Types: `SqlmapScanConfig`, `SqlmapScanResult`, `SqlmapConfigError`,
 `VulnClass::SqlInjection` through `prove_sql_injection` (outer dual guard)
 → `run_sqlmap_scan` (independent second dual guard at the point of danger)
 → sqlmapapi (`/task/new`, `/scan/{id}/start` with `batch: true` + single
-pre-scoped URL/parameter, bounded status poll, `/scan/{id}/data`). Outcomes:
+pre-scoped URL/parameter, **bounded** status poll
+(`DEFAULT_POLL_INTERVAL` × `DEFAULT_MAX_POLL_ATTEMPTS` ≈ 2s × 180 ≈ 6
+minutes; not forever), `/scan/{id}/data`). On **any** poll give-up
+(attempt exhaustion **or** unexpected/malformed status mid-loop) the
+client calls `/scan/{id}/stop` (fallback `/kill`) before returning so the
+server-side engine does not keep probing unsupervised. If both stop and
+kill fail, Colonia still returns `sqlmap unreachable:` (never Ok / never
+hangs) and emits `sqlmap stop/kill unconfirmed:` via `tracing::error!`
+stating the task may still be running unsupervised. The URL handed to
+sqlmap must have an authority **equal** to the finding target that was
+scope-checked (not merely also in-scope under a multi-host token), then
+that authority is `assert_in_scope`'d again. Outcomes:
 injectable → `RawExchangeProof` + `SignedArtifact`; not injectable → clean
 `sqlmap not injectable:` refusal; API failure/timeout → distinct
 `sqlmap unreachable:` refusal. NeedsProof for this class skips TriageEngine

@@ -46,6 +46,12 @@ pub const SQLMAP_NOT_INJECTABLE_PREFIX: &str = "sqlmap not injectable:";
 /// timeout, or task never reaching `terminated`. Distinct from not-injectable.
 pub const SQLMAP_UNREACHABLE_PREFIX: &str = "sqlmap unreachable:";
 
+/// Emitted in `tracing::error!` and attached to the returned error chain when
+/// both `/scan/{id}/stop` and `/scan/{id}/kill` fail after a client-side
+/// give-up. Operator-visible: the sqlmap task may still be probing the target
+/// unsupervised.
+pub const SQLMAP_STOP_UNCONFIRMED_PREFIX: &str = "sqlmap stop/kill unconfirmed:";
+
 /// Default sqlmap `--level` for the production prove path.
 ///
 /// **Hardcoded** to [`SQLMAP_MAX_LEVEL`] (`3`) — the thoroughness ceiling
@@ -64,13 +70,29 @@ pub const SQLMAP_UNREACHABLE_PREFIX: &str = "sqlmap unreachable:";
 /// constant so production confirmation is consistent.
 pub const SQLMAP_PROVE_LEVEL: u8 = SQLMAP_MAX_LEVEL;
 
+/// Default pause between `/scan/{id}/status` polls.
+///
+/// With [`DEFAULT_MAX_POLL_ATTEMPTS`], the client-side wait is bounded at
+/// `2s × 180 ≈ 6 minutes` — enough for a typical `risk=1` / `level=3`
+/// confirmation without polling forever.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Default ceiling on status-poll attempts (Prompt C4: do not poll forever).
+///
+/// Paired with [`DEFAULT_POLL_INTERVAL`] → ~6 minutes wall-clock. Live
+/// fixture E2E may raise this further for slow sqlmapapi runs.
+pub const DEFAULT_MAX_POLL_ATTEMPTS: u32 = 180;
+
 /// sqlmapapi connection settings (fixture: host port 8776 + basic auth).
 #[derive(Debug, Clone)]
 pub struct SqlmapApiConfig {
     pub base_url: String,
     pub username: String,
     pub password: String,
+    /// Sleep between status polls. See [`DEFAULT_POLL_INTERVAL`].
     pub poll_interval: Duration,
+    /// Hard ceiling on status polls. See [`DEFAULT_MAX_POLL_ATTEMPTS`].
+    /// When exhausted, Colonia stops the server-side task then refuses.
     pub max_poll_attempts: u32,
 }
 
@@ -81,8 +103,8 @@ impl SqlmapApiConfig {
             base_url: "http://127.0.0.1:8776".to_string(),
             username: username.into(),
             password: password.into(),
-            poll_interval: Duration::from_secs(2),
-            max_poll_attempts: 90,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            max_poll_attempts: DEFAULT_MAX_POLL_ATTEMPTS,
         }
     }
 
@@ -101,8 +123,8 @@ impl SqlmapApiConfig {
             base_url,
             username,
             password,
-            poll_interval: Duration::from_secs(2),
-            max_poll_attempts: 90,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            max_poll_attempts: DEFAULT_MAX_POLL_ATTEMPTS,
         })
     }
 }
@@ -131,8 +153,12 @@ pub async fn prove_sql_injection(
         .context("sqlmap prove: assert_active_exploitation_authorized")?;
 
     let (target_url, parameter) = extract_target_and_parameter(candidate)?;
-    // Also pin the URL authority to the same scope token — never let
-    // evidence.extra point sqlmap at an out-of-scope host.
+    // Defense in depth against evidence.extra.target_url diverging from the
+    // finding target that was just scope-checked: the URL authority must
+    // *equal* that host (not merely also be in-scope under a broad token).
+    assert_target_url_host_matches_finding_target(host, &target_url)
+        .context("sqlmap prove: target_url host must match finding target")?;
+    // Independently: that same URL authority must still be in-scope.
     let url_host = url_authority_host(&target_url)?;
     assert_in_scope(token, &url_host).context("sqlmap prove: target_url host assert_in_scope")?;
 
@@ -195,6 +221,12 @@ pub async fn run_sqlmap_scan(
     assert_active_exploitation_authorized(token)
         .context("run_sqlmap_scan: assert_active_exploitation_authorized (independent guard)")?;
 
+    // Re-check: config URL authority equals the finding target we scoped,
+    // then that that authority is still in-scope. Equality is the gap that
+    // a second assert_in_scope alone does not close (a multi-host token
+    // could authorize both the finding target and a different URL host).
+    assert_target_url_host_matches_finding_target(target_host, config.target_url())
+        .context("run_sqlmap_scan: target_url host must match finding target")?;
     let url_host = url_authority_host(config.target_url())?;
     assert_in_scope(token, &url_host)
         .context("run_sqlmap_scan: config target_url host assert_in_scope")?;
@@ -207,9 +239,29 @@ pub async fn run_sqlmap_scan(
         .await
         .with_context(|| format!("{SQLMAP_UNREACHABLE_PREFIX} starting sqlmap scan"))?;
 
-    sqlmap_poll_until_terminated(http, api, &task_id)
-        .await
-        .with_context(|| format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"))?;
+    // If the client-side wait gives up for ANY reason (loop exhaustion,
+    // unexpected/malformed status mid-loop, HTTP/JSON failure on status),
+    // stop the server-side engine before returning unreachable — otherwise
+    // sqlmap keeps probing the target unsupervised after Colonia moves on.
+    // Both bail points inside `sqlmap_poll_until_terminated` surface as Err
+    // here, so cleanup is not limited to attempt exhaustion alone.
+    if let Err(err) = sqlmap_poll_until_terminated(http, api, &task_id).await {
+        match sqlmap_stop_scan(http, api, &task_id).await {
+            Ok(()) => {
+                return Err(err)
+                    .context(format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"));
+            }
+            Err(stop_err) => {
+                // stop_err already carried a tracing::error!; keep returning
+                // unreachable (never hang / never Ok) and surface the
+                // unconfirmed-stop marker in the error chain for operators
+                // and tests.
+                return Err(err)
+                    .context(stop_err.to_string())
+                    .context(format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"));
+            }
+        }
+    }
 
     let raw = sqlmap_fetch_data(http, api, &task_id)
         .await
@@ -251,6 +303,34 @@ fn url_authority_host(url: &str) -> Result<String> {
     // Drop userinfo if present (rare); keep host:port for scope matching.
     let host = authority.rsplit('@').next().unwrap_or(authority);
     Ok(host.to_string())
+}
+
+/// Normalize a host/authority the same way scope matching does: ASCII
+/// lowercase, strip a single trailing DNS root dot.
+fn normalize_host_authority(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Refuse when `evidence.extra.target_url`'s authority does not equal the
+/// finding target that was already `assert_in_scope`'d.
+///
+/// This is **not** a second `assert_in_scope` — it closes the gap where a
+/// token covering multiple hosts would let `finding.target=good` pass scope
+/// while `target_url=http://also-in-scope-evil/...` pointed sqlmap elsewhere.
+fn assert_target_url_host_matches_finding_target(
+    finding_target: &str,
+    target_url: &str,
+) -> Result<()> {
+    let url_host = url_authority_host(target_url)?;
+    let left = normalize_host_authority(finding_target);
+    let right = normalize_host_authority(&url_host);
+    if left != right {
+        bail!(
+            "sqlmap target_url host {url_host:?} does not match finding target {finding_target:?} \
+             (refusing to hand a divergent URL to an active exploitation tool)"
+        );
+    }
+    Ok(())
 }
 
 async fn sqlmap_create_task(http: &Client, api: &SqlmapApiConfig) -> Result<String> {
@@ -322,6 +402,8 @@ async fn sqlmap_poll_until_terminated(
         "{}/scan/{task_id}/status",
         api.base_url.trim_end_matches('/')
     );
+    // Bounded loop (Prompt C4): attempt count × poll_interval is the
+    // hard client-side wait. Defaults: 180 × 2s ≈ 6 minutes.
     for attempt in 0..api.max_poll_attempts {
         let resp = http
             .get(&url)
@@ -353,9 +435,81 @@ async fn sqlmap_poll_until_terminated(
         tokio::time::sleep(api.poll_interval).await;
     }
     bail!(
-        "sqlmap task {task_id} did not reach terminated within {} attempts",
-        api.max_poll_attempts
+        "sqlmap task {task_id} did not reach terminated within {} attempts \
+         (poll_interval={:?}; ~{:?} wall-clock bound)",
+        api.max_poll_attempts,
+        api.poll_interval,
+        api.poll_interval * api.max_poll_attempts,
     )
+}
+
+/// Ask sqlmapapi to stop a running scan (`GET /scan/{taskid}/stop`).
+///
+/// If stop fails (network / non-200 / transport error), fall back to
+/// `GET /scan/{taskid}/kill`. Used on every client-side poll give-up so the
+/// target is not left under unsupervised active probing.
+///
+/// Worst case — both stop and kill fail: emits [`SQLMAP_STOP_UNCONFIRMED_PREFIX`]
+/// via `tracing::error!` and returns `Err` carrying the same marker. Callers
+/// must still return the original unreachable refusal (never Ok / never hang).
+async fn sqlmap_stop_scan(http: &Client, api: &SqlmapApiConfig, task_id: &str) -> Result<()> {
+    match sqlmap_control_scan(http, api, task_id, "stop").await {
+        Ok(()) => Ok(()),
+        Err(stop_err) => match sqlmap_control_scan(http, api, task_id, "kill").await {
+            Ok(()) => Ok(()),
+            Err(kill_err) => {
+                tracing::error!(
+                    task_id = %task_id,
+                    stop_error = %stop_err,
+                    kill_error = %kill_err,
+                    "{SQLMAP_STOP_UNCONFIRMED_PREFIX} sqlmap task {task_id} may still be \
+                     running unsupervised against the target; neither /stop nor /kill \
+                     could be confirmed"
+                );
+                Err(anyhow::anyhow!(
+                    "{SQLMAP_STOP_UNCONFIRMED_PREFIX} sqlmap task {task_id} may still be \
+                     running unsupervised against the target; neither /stop nor /kill \
+                     could be confirmed (stop failed: {stop_err:#}; kill failed: {kill_err:#})"
+                ))
+            }
+        },
+    }
+}
+
+async fn sqlmap_control_scan(
+    http: &Client,
+    api: &SqlmapApiConfig,
+    task_id: &str,
+    action: &str,
+) -> Result<()> {
+    let url = format!(
+        "{}/scan/{task_id}/{action}",
+        api.base_url.trim_end_matches('/')
+    );
+    let resp = http
+        .get(&url)
+        .basic_auth(&api.username, Some(&api.password))
+        .send()
+        .await
+        .with_context(|| format!("GET /scan/.../{action}"))?;
+    if !resp.status().is_success() {
+        bail!("GET /scan/.../{action} returned HTTP {}", resp.status());
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .with_context(|| format!("decoding /scan/.../{action} JSON"))?;
+    // sqlmapapi returns success:false for already-terminated / unknown tasks;
+    // that still means the engine is not running — treat as OK for give-up.
+    if body.get("success") == Some(&json!(false)) {
+        tracing::warn!(
+            task_id,
+            action,
+            body = %body,
+            "sqlmap {action} reported success=false (task may already be stopped)"
+        );
+    }
+    Ok(())
 }
 
 async fn sqlmap_fetch_data(http: &Client, api: &SqlmapApiConfig, task_id: &str) -> Result<Value> {
@@ -865,6 +1019,302 @@ mod tests {
         assert!(
             !msg.contains(SQLMAP_NOT_INJECTABLE_PREFIX),
             "must not conflate with not-injectable, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_timeout_stops_server_side_sqlmap_task() {
+        // Prompt C4 + review gap: when the client-side poll bound is hit,
+        // Colonia must GET /scan/{id}/stop so sqlmap does not keep probing.
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "taskid": "task-slow"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/scan/.+/start$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "engineid": 9
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "status": "running"
+            })))
+            .expect(2) // max_poll_attempts below
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/stop$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/kill$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true
+            })))
+            .expect(0) // stop succeeded — kill must not be needed
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/data$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let host = "localhost:8088";
+        let token = token_for(vec![host, "localhost"], true);
+        let http = Client::new();
+        let mut api = api_for(&mock);
+        api.max_poll_attempts = 2;
+        api.poll_interval = Duration::from_millis(1);
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("poll bound must give up");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "timeout must surface as unreachable, got: {msg}"
+        );
+        assert!(
+            msg.contains("did not reach terminated"),
+            "timeout reason must name the poll bound, got: {msg}"
+        );
+        // MockServer drop asserts stop was called exactly once.
+    }
+
+    #[tokio::test]
+    async fn poll_timeout_stop_and_kill_both_fail_still_returns_unreachable() {
+        // Worst case: client give-up, then both /stop and /kill fail.
+        // Must still return unreachable (no hang / no Ok / no panic) and
+        // surface SQLMAP_STOP_UNCONFIRMED_PREFIX (the loud operator path).
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "taskid": "task-orphan"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/scan/.+/start$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "engineid": 11
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "status": "running"
+            })))
+            .expect(2)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/stop$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("stop down"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/kill$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("kill down"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/data$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let host = "localhost:8088";
+        let token = token_for(vec![host, "localhost"], true);
+        let http = Client::new();
+        let mut api = api_for(&mock);
+        api.max_poll_attempts = 2;
+        api.poll_interval = Duration::from_millis(1);
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("double stop/kill failure must still refuse, not Ok");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "must remain an unreachable refusal, got: {msg}"
+        );
+        assert!(
+            msg.contains("did not reach terminated"),
+            "original poll-bound reason must be preserved, got: {msg}"
+        );
+        assert!(
+            msg.contains(SQLMAP_STOP_UNCONFIRMED_PREFIX),
+            "loud unconfirmed-stop marker must be in the error chain, got: {msg}"
+        );
+        assert!(
+            msg.contains("may still be running unsupervised"),
+            "operator text must say the task may still be probing, got: {msg}"
+        );
+        assert!(
+            !msg.contains(SQLMAP_NOT_INJECTABLE_PREFIX),
+            "must not look like a clean not-injectable, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_status_also_stops_server_side_sqlmap_task() {
+        // Mid-loop "else bail" on malformed/unexpected status is the other
+        // give-up path — cleanup must run there too, not only on exhaustion.
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "taskid": "task-weird"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/scan/.+/start$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "engineid": 12
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "status": "exploded"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/stop$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/data$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let host = "localhost:8088";
+        let token = token_for(vec![host, "localhost"], true);
+        let http = Client::new();
+        let mut api = api_for(&mock);
+        api.max_poll_attempts = 5;
+        api.poll_interval = Duration::from_millis(1);
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("unexpected status must give up");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "must surface as unreachable, got: {msg}"
+        );
+        assert!(
+            msg.contains("unexpected sqlmap status"),
+            "must name the malformed-status bail, got: {msg}"
+        );
+        // MockServer drop asserts /stop was called.
+    }
+
+    #[tokio::test]
+    async fn divergent_target_url_host_refuses_even_when_both_hosts_in_scope() {
+        // Second assert_in_scope alone is not enough: a multi-host token
+        // could authorize finding.target=good AND target_url=evil.
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let token = token_for(vec!["good.example.com", "evil.example.com"], true);
+        let http = Client::new();
+        let api = api_for(&mock);
+        let config =
+            SqlmapScanConfig::new("http://evil.example.com/product?id=1", "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, "good.example.com", &config, &http, &api)
+            .await
+            .expect_err("divergent URL host must refuse before any sqlmap call");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("does not match finding target"),
+            "must refuse on URL/finding host mismatch, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prove_refuses_when_evidence_target_url_host_diverges_from_finding_target() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let finding_host = "good.example.com";
+        let token = token_for(vec![finding_host, "evil.example.com"], true);
+        let http = Client::new();
+        let signing_key = generate_dev_keypair();
+        let api = api_for(&mock);
+        // finding.target is good; evidence.extra.target_url points at evil.
+        let candidate = sqli_candidate(finding_host, "http://evil.example.com/product?id=1", "id");
+
+        let err = prove_sql_injection(&token, &candidate, &http, &signing_key, &api)
+            .await
+            .expect_err("outer gate must catch divergent URL host");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("does not match finding target"),
+            "must refuse on URL/finding host mismatch, got: {msg}"
         );
     }
 

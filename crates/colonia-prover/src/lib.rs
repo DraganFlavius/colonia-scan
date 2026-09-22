@@ -50,7 +50,8 @@ pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
 pub use sqlmap_gate::{
-    SQLMAP_NOT_INJECTABLE_PREFIX, SQLMAP_PROVE_LEVEL, SQLMAP_UNREACHABLE_PREFIX, SqlmapApiConfig,
+    DEFAULT_MAX_POLL_ATTEMPTS, DEFAULT_POLL_INTERVAL, SQLMAP_NOT_INJECTABLE_PREFIX,
+    SQLMAP_PROVE_LEVEL, SQLMAP_STOP_UNCONFIRMED_PREFIX, SQLMAP_UNREACHABLE_PREFIX, SqlmapApiConfig,
     prove_sql_injection, run_sqlmap_scan,
 };
 
