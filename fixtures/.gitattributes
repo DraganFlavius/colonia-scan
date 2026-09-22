@@ -74,4 +74,8 @@ xss-json/** text eol=lf
 ssti/** text eol=lf
 version-banner/** text eol=lf
 secret-ambiguous/** text eol=lf
+# sqlmapapi image build context (Dockerfile, entrypoint, canaries).
+sqlmap/** text eol=lf
+# Auth template for sqlmap-api-host (real fixtures/.env is gitignored).
+.env.example text eol=lf
 

@@ -211,3 +211,23 @@ services:
       - ./secret-ambiguous/env-placeholder:/usr/share/nginx/html/env-placeholder:ro
       - ./secret-ambiguous/env-real-shaped:/usr/share/nginx/html/env-real-shaped:ro
     restart: unless-stopped
+
+  # ---- Milestone 3: sqlmap REST API (scanner tool, NOT the vuln under test) ----
+  # Built from official sqlmap @ pinned tag 1.10 — not a Hub third-party image.
+  # Basic auth required (credentials in fixtures/.env, gitignored). Host port
+  # 8776 avoids colliding with a developer sqlmapapi already on 8775.
+  # Local lab only — an open API could be told to attack arbitrary URLs.
+  sqlmap-api-host:
+    build:
+      context: ./sqlmap
+    container_name: colonia-sqlmap-api-host
+    env_file:
+      - .env
+    environment:
+      SQLMAP_API_HOST: "0.0.0.0"
+      SQLMAP_API_PORT: "8775"
+    ports:
+      - "8776:8775"
+    depends_on:
+      - ssti-vulnerable-host
+    restart: unless-stopped
