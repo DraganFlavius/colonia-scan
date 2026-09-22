@@ -13,32 +13,66 @@ Colonia is allowed to touch the network without going through it.
 
 - **`ScopeToken`** — a signed, time-boxed permission slip: "the holder of
   `issuer_pubkey`'s private key authorizes scanning exactly these `domains`,
-  between `issued_at` and `expires_at`." It's just a data shape on its own —
-  anyone can construct the JSON for one — so it must never be trusted until
-  its signature has been checked.
+  between `issued_at` and `expires_at`, and optionally authorizes **active
+  exploitation** via `active_exploitation_authorized`." It's just a data
+  shape on its own — anyone can construct the JSON for one — so it must
+  never be trusted until its signature has been checked.
+- **`active_exploitation_authorized: bool`** — part of the **canonical
+  signed payload** alongside `domains` / `issued_at` / `expires_at` (same
+  Ed25519 discipline since Milestone 1). Default `false` on
+  [`ScopeToken::sign_new`] and on deserialize when the field is absent.
+  Flipping the bit after issuance invalidates the signature — it is not a
+  separate unsigned flag. Passive-issue tokens after this field was added;
+  signatures that did not cover it will not verify against the new
+  canonical bytes.
 - **`ScopeToken::verify_signature()`** — checks the Ed25519 signature is
-  valid for the token's `(domains, issued_at, expires_at)`. Uses "strict"
-  verification, which additionally rejects weak keys and malleable
-  signatures.
+  valid for the token's `(domains, issued_at, expires_at,
+  active_exploitation_authorized)`. Uses "strict" verification, which
+  additionally rejects weak keys and malleable signatures.
 - **`ScopeToken::is_expired(now)`** — true once `now` reaches (not just
   passes) `expires_at`.
-- **`ScopeToken::sign_new(...)`** — builds and signs a token. Meant for
-  tests and local Milestone-1 tooling, not a production issuer.
-- **`assert_in_scope(token, target_host)`** — **the central guard.** Call
-  this immediately before any network action, every time, with no
-  exceptions. It verifies the signature, checks expiry, and checks that
-  `target_host` is covered by the token's domain list (exact match, or a
-  strict subdomain of a `*.example.com` wildcard entry — the wildcard does
-  *not* cover the apex `example.com` itself). Every network-touching helper
-  anywhere in this workspace should take `&ScopeToken` as a mandatory (never
-  `Option`al) first parameter, precisely so that skipping this check is a
-  compile error, not a bug you find in production.
+- **`ScopeToken::sign_new(...)`** — builds and signs a token with
+  `active_exploitation_authorized = false`. Meant for tests and local
+  Milestone-1 tooling, not a production issuer.
+- **`ScopeToken::sign_new_with_active_exploitation(..., bool, ...)`** —
+  same, but sets the active-exploitation bit explicitly. Prefer
+  `sign_new` unless that permission is intentionally granted.
+- **`assert_in_scope(token, target_host)`** — **the central guard for
+  passive scanning.** Call this immediately before any network action,
+  every time, with no exceptions. It verifies the signature, checks
+  expiry, and checks that `target_host` is covered by the token's domain
+  list (exact match, or a strict subdomain of a `*.example.com` wildcard
+  entry — the wildcard does *not* cover the apex `example.com` itself).
+  Every network-touching helper anywhere in this workspace should take
+  `&ScopeToken` as a mandatory (never `Option`al) first parameter,
+  precisely so that skipping this check is a compile error, not a bug you
+  find in production. **This guard does not authorize active exploitation.**
+- **`assert_active_exploitation_authorized(token)`** — **a separate guard**
+  from `assert_in_scope`, not folded into it. Both must be called,
+  independently, before any active exploitation action (today: driving
+  sqlmap for `VulnClass::SqlInjection`). It re-verifies the signature
+  (so a flipped bit cannot pass) and requires
+  `active_exploitation_authorized == true`.
+
+  **Why a separate guard exists:** a real engagement's authorization for
+  "scan my domain" and "actively exploit confirmed SQL injection against
+  my production database" are not the same permission, even when granted
+  by the same client. Colonia models that as two signed facts and two
+  call sites, not one overloaded scope check.
 - **`ScopeError`** — why a scope check failed: bad signature, expired,
-  malformed issuer key, or the target simply isn't authorized. It's a
-  specific enum (not a generic error) so callers can react differently to
-  each case.
+  malformed issuer key, target not authorized, or
+  `ActiveExploitationNotAuthorized`. It's a specific enum (not a generic
+  error) so callers can react differently to each case.
 - **`generate_dev_keypair()`** — makes a throwaway Ed25519 keypair for
   tests/local dev. Never use this for a real issuer key.
+
+### CLI: `colonia issue-scope --allow-active-exploitation`
+
+The local-dev issuer (`colonia issue-scope`) leaves
+`active_exploitation_authorized` **false** unless
+`--allow-active-exploitation` is passed explicitly. There is no default-on
+path and no environment variable that flips it — accidental grants are a
+structural miss, not a documentation miss.
 
 ## `finding` — what was found
 
@@ -91,9 +125,38 @@ enum.
 | `ReflectedXss` | Milestone 3 reflected XSS |
 | `ServerSideTemplateInjection` | Milestone 3 SSTI (CWE-1336-class) |
 | `VulnerableSoftwareVersion` | Milestone 3 version-banner / CVE match |
+| `SqlInjection` | Milestone 3 SQL injection (active exploitation via sqlmap) |
 
 Adding a variant is a deliberate, reviewed change to this enum — not
 something a caller can improvise with a string.
+
+### `sqlmap_contract` — active SQLi confirmation (authorization + risk ceiling)
+
+This is the first time Colonia delegates an **active** action to an external
+tool (sqlmap), not passive observation. That is why SQLi proving is gated
+differently from every prior class:
+
+1. **Two independent scope guards.** Before invoking sqlmap, a caller must
+   pass both `assert_in_scope` (domain allow-list) and
+   `assert_active_exploitation_authorized` (signed
+   `active_exploitation_authorized=true`). Domain scan permission alone is
+   never enough.
+2. **Structural `--risk` ceiling.** `SqlmapScanConfig::new` (and deserialize)
+   refuse `risk > SQLMAP_MAX_RISK` (`1`). Risk is a *safety* dial in sqlmap
+   (higher values enable more aggressive / potentially destructive payloads);
+   Colonia will not construct a config that asks for them. `level` may be
+   `1..=3` (thoroughness, not safety). Private fields + validated
+   constructor — not a comment that callers could ignore.
+3. **Evidence reuse — `RawExchangeProof`.** `SqlmapScanConfig` /
+   `SqlmapScanResult` do **not** get a new `Proof` implementation.
+   Request = config JSON, response = result JSON, framed as
+   `RawExchangeProof` (same type already used for TLS/DNS/version-banner
+   evidence that is not a literal HTTP exchange). `HttpReplayProof` would
+   lie to `colonia-verify --replay` (there is no GET to re-fetch). Kind
+   remains `"raw-exchange"`.
+
+Types: `SqlmapScanConfig`, `SqlmapScanResult`, `SqlmapConfigError`,
+`SQLMAP_MAX_RISK` / `SQLMAP_MIN_LEVEL` / `SQLMAP_MAX_LEVEL`.
 
 ### Milestone 3 — no shared "marker probe" type in colonia-common
 
@@ -423,12 +486,17 @@ not invent a second candidate pipeline.
   paths) reuse this.
 - **`RawExchangeProof`** — the second real `Proof` implementation for
   non-HTTP exchanges (DNS TXT, TLS handshake observation, raw TCP service
-  probes). Evidence is **length-prefixed** opaque bytes:
+  probes) **and** for external-tool evidence that is not a literal HTTP
+  replay — including sqlmap scans (`SqlmapScanConfig` JSON as request,
+  `SqlmapScanResult` JSON as response). Evidence is **length-prefixed**
+  opaque bytes:
   `u32_le(request_len) || request || u32_le(response_len) || response` —
-  not a NUL delimiter, because DER / BSON / RESP legitimately embed
-  `0x00`. Kind is `"raw-exchange"`. Deliberately minimal: no protocol
-  enum beyond what those classes need today. `colonia-verify --replay`
-  refuses this kind cleanly (HTTP GET replay does not apply).
+  not a NUL delimiter, because DER / BSON / RESP / tool JSON all
+  legitimately embed `0x00`. Kind is `"raw-exchange"`. Deliberately
+  minimal: no protocol enum beyond what those classes need today.
+  `colonia-verify --replay` refuses this kind cleanly (HTTP GET replay
+  does not apply). A dedicated `SqlmapProof` type was rejected: it would
+  duplicate framing without changing the trust model.
 
 ## `artifact` — the final, portable output
 

@@ -607,17 +607,29 @@ pub fn load_signing_key(path: &Path) -> anyhow::Result<SigningKey> {
 /// function's `--extra-domain` exist together (a host on a non-standard
 /// port, or one that will never itself be `domain` or a plain subdomain of
 /// it, still needs an exact scope grant to be authorized at all).
+///
+/// `allow_active_exploitation` maps to the signed
+/// `active_exploitation_authorized` field. Pass `true` only via the CLI's
+/// explicit `--allow-active-exploitation` flag (or an equally deliberate
+/// caller); default issuance must leave it `false`.
 pub fn issue_scope(
     domain: &str,
     extra_domains: &[String],
     days: i64,
     signing_key: &SigningKey,
+    allow_active_exploitation: bool,
 ) -> ScopeToken {
     let issued_at = Utc::now();
     let expires_at = issued_at + Duration::days(days);
     let mut domains = vec![domain.to_string(), format!("*.{domain}")];
     domains.extend(extra_domains.iter().cloned());
-    ScopeToken::sign_new(domains, issued_at, expires_at, signing_key)
+    ScopeToken::sign_new_with_active_exploitation(
+        domains,
+        issued_at,
+        expires_at,
+        allow_active_exploitation,
+        signing_key,
+    )
 }
 
 #[cfg(test)]
@@ -746,6 +758,7 @@ mod tests {
             &["localhost:8081".to_string(), "localhost:8082".to_string()],
             1,
             &signing_key,
+            false,
         );
 
         assert!(assert_in_scope(&token, "colonia.test").is_ok());
@@ -759,9 +772,24 @@ mod tests {
     }
 
     #[test]
+    fn issue_scope_active_exploitation_flag_is_off_by_default_and_on_when_requested() {
+        let signing_key = generate_dev_keypair();
+        let passive = issue_scope("example.com", &[], 1, &signing_key, false);
+        assert!(!passive.active_exploitation_authorized);
+        assert!(matches!(
+            colonia_common::scope::assert_active_exploitation_authorized(&passive),
+            Err(colonia_common::scope::ScopeError::ActiveExploitationNotAuthorized)
+        ));
+
+        let active = issue_scope("example.com", &[], 1, &signing_key, true);
+        assert!(active.active_exploitation_authorized);
+        assert!(colonia_common::scope::assert_active_exploitation_authorized(&active).is_ok());
+    }
+
+    #[test]
     fn issue_scope_respects_the_requested_expiry_in_days() {
         let signing_key = generate_dev_keypair();
-        let token = issue_scope("example.com", &[], 7, &signing_key);
+        let token = issue_scope("example.com", &[], 7, &signing_key, false);
         let expected_expiry = token.issued_at + Duration::days(7);
         // Allow a small slop for wall-clock time elapsed during the test.
         let diff = (token.expires_at - expected_expiry).num_seconds().abs();

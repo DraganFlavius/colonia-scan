@@ -155,6 +155,15 @@ pub async fn prove_and_sign(
         | VulnClass::VulnerableSoftwareVersion => {
             single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
         }
+        VulnClass::SqlInjection => {
+            // Active-exploitation proving (sqlmap) is a separate contract
+            // wave — refuse rather than silently routing through HTTP replay.
+            anyhow::bail!(
+                "VulnClass::SqlInjection proving is not wired yet: requires \
+                 assert_active_exploitation_authorized + sqlmap wrapper \
+                 (see colonia_common::sqlmap_contract)"
+            )
+        }
     }
 }
 

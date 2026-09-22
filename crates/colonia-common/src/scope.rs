@@ -7,10 +7,16 @@
 //! missing-argument error, not a runtime oversight discovered in
 //! production.
 //!
+//! Active exploitation (e.g. driving sqlmap against a confirmed SQLi) is a
+//! **separate** permission from "scan my domain." Call
+//! [`assert_active_exploitation_authorized`] in addition to
+//! [`assert_in_scope`] before any such action — never fold the two guards.
+//!
 //! # Threat model
 //! A [`ScopeToken`] is a signed authorization document: "the holder of
 //! `issuer_pubkey`'s private key authorizes scanning `domains` between
-//! `issued_at` and `expires_at`". Anyone can construct the JSON *shape* of a
+//! `issued_at` and `expires_at`, and optionally authorizes active
+//! exploitation." Anyone can construct the JSON *shape* of a
 //! `ScopeToken` (it derives `Deserialize`), so **never treat one as
 //! authoritative without verifying its signature** —
 //! [`ScopeToken::verify_signature`] does that, and [`assert_in_scope`]
@@ -27,10 +33,16 @@ use thiserror::Error;
 /// - `domains` is the exhaustive allow-list for this token; nothing outside
 ///   it (per the exact/wildcard matching rules documented on
 ///   [`assert_in_scope`]) may ever be targeted under it.
+/// - `active_exploitation_authorized` is part of the **signed** payload
+///   (same discipline as `domains` / `issued_at` / `expires_at`). It is
+///   not a free-floating flag — flipping it after issuance invalidates the
+///   signature. Default is `false` on construction and on deserialize when
+///   the field is absent.
 /// - `signature` is an Ed25519 signature by `issuer_pubkey` over the
-///   canonical serialization of `(domains, issued_at, expires_at)` **only**
-///   — see [`ScopeToken::signing_bytes`]. `issuer_pubkey` and `signature`
-///   are deliberately excluded from the signed payload (a field cannot sign
+///   canonical serialization of `(domains, issued_at, expires_at,
+///   active_exploitation_authorized)` **only** — see
+///   [`ScopeToken::signing_bytes`]. `issuer_pubkey` and `signature` are
+///   deliberately excluded from the signed payload (a field cannot sign
 ///   over itself).
 /// - A `ScopeToken` obtained from an untrusted source (deserialized JSON,
 ///   a network request, a file on disk, ...) must never be treated as
@@ -41,6 +53,11 @@ pub struct ScopeToken {
     pub domains: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// When `true`, the issuer explicitly authorized **active exploitation**
+    /// (e.g. sqlmap against a confirmed SQLi), not merely passive scanning.
+    /// Signed. Defaults to `false`.
+    #[serde(default)]
+    pub active_exploitation_authorized: bool,
     #[serde(with = "crate::serde_support")]
     pub issuer_pubkey: [u8; 32],
     #[serde(with = "crate::serde_support")]
@@ -68,55 +85,92 @@ pub enum ScopeError {
         "target host '{target_host}' is not covered by any domain authorized by this scope token"
     )]
     OutOfScope { target_host: String },
+    #[error(
+        "scope token does not authorize active exploitation (active_exploitation_authorized=false); \
+         re-issue with an explicit allow flag — scanning a domain is not the same permission as \
+         actively exploiting a confirmed vulnerability"
+    )]
+    ActiveExploitationNotAuthorized,
 }
 
 impl ScopeToken {
     /// The exact bytes that are signed and verified: a canonical JSON
-    /// encoding of `(domains, issued_at, expires_at)`, in that field order,
-    /// with no other fields present. Both [`ScopeToken::sign_new`] and
+    /// encoding of `(domains, issued_at, expires_at,
+    /// active_exploitation_authorized)`, in that field order, with no other
+    /// fields present. Both [`ScopeToken::sign_new`] /
+    /// [`ScopeToken::sign_new_with_active_exploitation`] and
     /// [`ScopeToken::verify_signature`] must use this same function, or
     /// verification will (correctly) fail.
     fn signing_bytes(
         domains: &[String],
         issued_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
+        active_exploitation_authorized: bool,
     ) -> Vec<u8> {
         #[derive(Serialize)]
         struct SignedPayload<'a> {
             domains: &'a [String],
             issued_at: DateTime<Utc>,
             expires_at: DateTime<Utc>,
+            active_exploitation_authorized: bool,
         }
         serde_json::to_vec(&SignedPayload {
             domains,
             issued_at,
             expires_at,
+            active_exploitation_authorized,
         })
         .expect("serializing a ScopeToken signing payload is infallible")
     }
 
-    /// Builds and signs a new token. Exists mainly for tests and local
-    /// Milestone-1 tooling; a real deployment's issuer is expected to run
-    /// out-of-band from this codebase, not inside it.
+    /// Builds and signs a new token with
+    /// [`active_exploitation_authorized`](Self::active_exploitation_authorized)
+    /// set to **`false`**. Exists mainly for tests and local Milestone-1
+    /// tooling; a real deployment's issuer is expected to run out-of-band
+    /// from this codebase, not inside it.
+    ///
+    /// Call [`Self::sign_new_with_active_exploitation`] only when the issuer
+    /// intentionally grants active-exploitation permission.
     pub fn sign_new(
         domains: Vec<String>,
         issued_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         signing_key: &SigningKey,
     ) -> Self {
-        let message = Self::signing_bytes(&domains, issued_at, expires_at);
+        Self::sign_new_with_active_exploitation(domains, issued_at, expires_at, false, signing_key)
+    }
+
+    /// Builds and signs a new token, setting
+    /// [`active_exploitation_authorized`](Self::active_exploitation_authorized)
+    /// explicitly. Prefer [`Self::sign_new`] unless active exploitation is
+    /// intentionally granted.
+    pub fn sign_new_with_active_exploitation(
+        domains: Vec<String>,
+        issued_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        active_exploitation_authorized: bool,
+        signing_key: &SigningKey,
+    ) -> Self {
+        let message = Self::signing_bytes(
+            &domains,
+            issued_at,
+            expires_at,
+            active_exploitation_authorized,
+        );
         let signature = signing_key.sign(&message);
         Self {
             domains,
             issued_at,
             expires_at,
+            active_exploitation_authorized,
             issuer_pubkey: signing_key.verifying_key().to_bytes(),
             signature: signature.to_bytes(),
         }
     }
 
     /// Verifies that `signature` is a valid Ed25519 signature by
-    /// `issuer_pubkey` over `(domains, issued_at, expires_at)`.
+    /// `issuer_pubkey` over `(domains, issued_at, expires_at,
+    /// active_exploitation_authorized)`.
     ///
     /// Uses **strict** verification ([`VerifyingKey::verify_strict`]), which
     /// additionally rejects weak public keys and malleable signatures —
@@ -127,7 +181,12 @@ impl ScopeToken {
         let verifying_key = VerifyingKey::from_bytes(&self.issuer_pubkey)
             .map_err(|_| ScopeError::MalformedIssuerKey)?;
         let signature = Signature::from_bytes(&self.signature);
-        let message = Self::signing_bytes(&self.domains, self.issued_at, self.expires_at);
+        let message = Self::signing_bytes(
+            &self.domains,
+            self.issued_at,
+            self.expires_at,
+            self.active_exploitation_authorized,
+        );
         verifying_key
             .verify_strict(&message, &signature)
             .map_err(ScopeError::InvalidSignature)
@@ -156,6 +215,10 @@ impl ScopeToken {
 ///    `a.b.example.com`, but **not** `example.com` itself — list the apex
 ///    domain separately if you mean to authorize it too.
 ///
+/// This guard does **not** authorize active exploitation. Call
+/// [`assert_active_exploitation_authorized`] separately before any such
+/// action.
+///
 /// # Why `&ScopeToken`, not `Option<&ScopeToken>`
 /// Every network-touching helper elsewhere in this workspace is expected to
 /// require `&ScopeToken` as a mandatory first parameter, exactly like this
@@ -182,6 +245,27 @@ pub fn assert_in_scope(token: &ScopeToken, target_host: &str) -> Result<(), Scop
         return Err(ScopeError::OutOfScope {
             target_host: normalized_target,
         });
+    }
+    Ok(())
+}
+
+/// Guard for **active exploitation** — a separate permission from
+/// [`assert_in_scope`].
+///
+/// A real engagement's authorization for "scan my domain" and "actively
+/// exploit confirmed SQL injection against my production database" are not
+/// the same permission, even when granted by the same client. Both guards
+/// must be called, independently, before any active exploitation action
+/// (e.g. invoking sqlmap). Do not fold this check into [`assert_in_scope`].
+///
+/// Checks, in order:
+/// 1. The token's signature is valid ([`ScopeToken::verify_signature`]) —
+///    so a flipped `active_exploitation_authorized` bit cannot pass.
+/// 2. [`ScopeToken::active_exploitation_authorized`] is `true`.
+pub fn assert_active_exploitation_authorized(token: &ScopeToken) -> Result<(), ScopeError> {
+    token.verify_signature()?;
+    if !token.active_exploitation_authorized {
+        return Err(ScopeError::ActiveExploitationNotAuthorized);
     }
     Ok(())
 }
@@ -256,6 +340,69 @@ mod tests {
             &signing_key,
         );
         (signing_key, token)
+    }
+
+    #[test]
+    fn sign_new_defaults_active_exploitation_to_false() {
+        let (_key, token) = token_for(vec!["example.com"]);
+        assert!(!token.active_exploitation_authorized);
+        assert!(matches!(
+            assert_active_exploitation_authorized(&token),
+            Err(ScopeError::ActiveExploitationNotAuthorized)
+        ));
+    }
+
+    #[test]
+    fn active_exploitation_authorized_token_passes_separate_guard() {
+        let signing_key = generate_dev_keypair();
+        let issued_at = Utc::now();
+        let expires_at = issued_at + Duration::hours(1);
+        let token = ScopeToken::sign_new_with_active_exploitation(
+            vec!["example.com".to_string()],
+            issued_at,
+            expires_at,
+            true,
+            &signing_key,
+        );
+        assert!(token.active_exploitation_authorized);
+        assert!(assert_active_exploitation_authorized(&token).is_ok());
+        // Domain scope is still independent — both must be called.
+        assert!(assert_in_scope(&token, "example.com").is_ok());
+    }
+
+    #[test]
+    fn flipping_active_exploitation_after_signing_is_rejected() {
+        let (_key, mut token) = token_for(vec!["example.com"]);
+        assert!(!token.active_exploitation_authorized);
+        token.active_exploitation_authorized = true;
+        let err = assert_active_exploitation_authorized(&token).unwrap_err();
+        assert!(matches!(err, ScopeError::InvalidSignature(_)));
+        let err = assert_in_scope(&token, "example.com").unwrap_err();
+        assert!(matches!(err, ScopeError::InvalidSignature(_)));
+    }
+
+    #[test]
+    fn missing_active_exploitation_field_deserializes_as_false() {
+        let signing_key = generate_dev_keypair();
+        let issued_at = Utc::now();
+        let expires_at = issued_at + Duration::hours(1);
+        let token = ScopeToken::sign_new(
+            vec!["example.com".to_string()],
+            issued_at,
+            expires_at,
+            &signing_key,
+        );
+        let mut value = serde_json::to_value(&token).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("active_exploitation_authorized");
+        let round_trip: ScopeToken = serde_json::from_value(value).unwrap();
+        assert!(!round_trip.active_exploitation_authorized);
+        // Freshly signed tokens include the field as false in the signed
+        // payload; stripping it from JSON and defaulting back to false
+        // still verifies.
+        assert!(round_trip.verify_signature().is_ok());
     }
 
     #[test]

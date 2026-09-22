@@ -16,6 +16,11 @@
 //! `Option`al) first parameter, and MUST call `assert_in_scope` on it before
 //! doing any I/O. See the `scope` module docs for the full rationale and the
 //! exact matching rules.
+//!
+//! Active exploitation (e.g. sqlmap for [`finding::VulnClass::SqlInjection`])
+//! additionally requires
+//! [`scope::assert_active_exploitation_authorized`] — a separate, signed
+//! permission, not folded into `assert_in_scope`.
 
 pub mod artifact;
 pub mod finding;
@@ -24,6 +29,7 @@ pub mod openai_triage;
 pub mod proof;
 pub mod recon_contract;
 pub mod scope;
+pub mod sqlmap_contract;
 pub mod triage_contract;
 pub mod triage_eval;
 pub mod validator_contract;

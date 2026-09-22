@@ -116,6 +116,13 @@ struct IssueScopeArgs {
     /// `colonia_cli::issue_scope`'s doc comment for why this exists.
     #[arg(long = "extra-domain")]
     extra_domain: Vec<String>,
+    /// Explicitly set `active_exploitation_authorized=true` on the issued
+    /// token. Required before Colonia may drive active tools (e.g. sqlmap
+    /// for SqlInjection). Off by default — must not be grantable by
+    /// accident. Scanning a domain and actively exploiting a confirmed
+    /// vulnerability are not the same permission.
+    #[arg(long = "allow-active-exploitation")]
+    allow_active_exploitation: bool,
 }
 
 fn init_tracing() {
@@ -274,7 +281,13 @@ fn issue_scope_command(args: IssueScopeArgs) -> ExitCode {
         }
     };
 
-    let token = issue_scope(&args.domain, &args.extra_domain, args.days, &signing_key);
+    let token = issue_scope(
+        &args.domain,
+        &args.extra_domain,
+        args.days,
+        &signing_key,
+        args.allow_active_exploitation,
+    );
     let json = match serde_json::to_string_pretty(&token) {
         Ok(json) => json,
         Err(err) => {
@@ -297,8 +310,13 @@ fn issue_scope_command(args: IssueScopeArgs) -> ExitCode {
             } else {
                 format!(", {extra_domains:?}", extra_domains = args.extra_domain)
             };
+            let active = if args.allow_active_exploitation {
+                ", active_exploitation_authorized=true"
+            } else {
+                ""
+            };
             println!(
-                "PASS: wrote a scope token authorizing {domain:?}, {wildcard:?}{extras} to {out}",
+                "PASS: wrote a scope token authorizing {domain:?}, {wildcard:?}{extras}{active} to {out}",
                 domain = args.domain,
                 out = args.out.display()
             );

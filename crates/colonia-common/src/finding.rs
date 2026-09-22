@@ -102,6 +102,14 @@ pub enum VulnClass {
     /// source label, and the raw banner travel in `evidence.extra` — no
     /// vendor-specific request/response types here.
     VulnerableSoftwareVersion,
+
+    // ---- Milestone 3: SQL injection (active exploitation via sqlmap) ----
+    /// A request parameter is confirmed injectable (SQL injection). Proving
+    /// this class delegates an **active** action to sqlmap and therefore
+    /// requires both [`crate::scope::assert_in_scope`] and
+    /// [`crate::scope::assert_active_exploitation_authorized`] — see
+    /// `sqlmap_contract` and `CONTRACT.md`.
+    SqlInjection,
 }
 
 impl VulnClass {
@@ -126,6 +134,7 @@ impl VulnClass {
             Self::ReflectedXss => "ReflectedXss",
             Self::ServerSideTemplateInjection => "ServerSideTemplateInjection",
             Self::VulnerableSoftwareVersion => "VulnerableSoftwareVersion",
+            Self::SqlInjection => "SqlInjection",
         }
     }
 
@@ -151,6 +160,7 @@ impl VulnClass {
             Self::ReflectedXss => "reflected-xss",
             Self::ServerSideTemplateInjection => "server-side-template-injection",
             Self::VulnerableSoftwareVersion => "vulnerable-software-version",
+            Self::SqlInjection => "sql-injection",
         }
     }
 }
