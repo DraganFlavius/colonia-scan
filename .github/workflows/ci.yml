@@ -279,12 +279,19 @@ jobs:
   triage-eval:
     name: triage labeled-set eval (live OpenAI, path-gated)
     runs-on: ubuntu-latest
+    # dorny/paths-filter calls the GitHub API for the PR changed-file list
+    # on pull_request events. Restrictive default tokens omit
+    # pull-requests:read, which is exactly what failed this job — add the
+    # minimum scopes here only (not repo-wide Workflow permissions).
+    permissions:
+      pull-requests: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
       - name: Detect triage-related path changes
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4.0.3
         with:
           filters: |
             triage:
