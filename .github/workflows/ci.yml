@@ -258,6 +258,14 @@ jobs:
       - name: Bring up and verify the fixture stack
         run: bash fixtures/verify.sh
 
+      # colonia-cli's SqlInjection e2e shells out to the compiled
+      # `colonia-verify` binary (sibling of `colonia` under target/).
+      # `cargo test -p colonia-cli` only builds that package's own bins;
+      # without an explicit workspace bins build, a clean runner has no
+      # colonia-verify.exe/ELF next to colonia and the e2e panics.
+      - name: cargo build --workspace --bins
+        run: cargo build --workspace --bins
+
       - name: cargo test --workspace -- --include-ignored (fixture tests)
         env:
           COLONIA_RECON_FIXTURE_TESTS: "1"
