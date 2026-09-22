@@ -26,9 +26,14 @@
 //! `reasoning` / `model` are tracing-only — never written into `Evidence` or
 //! [`SignedArtifact`].
 //!
+//! **Exception — `VulnClass::SqlInjection`:** NeedsProof is gated by
+//! [`sqlmap_gate`] (sqlmap + `assert_active_exploitation_authorized`), not
+//! by TriageEngine. sqlmap is the authority on injectability.
+//!
 //! Each class-specific entry (`walk_exposed_git`, `prove_takeover`,
-//! `prove_single_exchange` / `_with_dns`) also refuses ungated `NeedsProof`
-//! on its own — defense in depth if someone calls those functions directly.
+//! `prove_single_exchange` / `_with_dns`, [`sqlmap_gate::run_sqlmap_scan`])
+//! also refuses ungated calls on its own — defense in depth if someone
+//! calls those functions directly.
 //!
 //! Milestone 1 paths are otherwise untouched by the M2/M3 extensions.
 //!
@@ -40,9 +45,14 @@
 
 pub mod git_walk;
 pub mod single_exchange;
+pub mod sqlmap_gate;
 pub mod takeover_proof;
 
 pub use single_exchange::{prove_single_exchange, prove_single_exchange_with_dns};
+pub use sqlmap_gate::{
+    SQLMAP_NOT_INJECTABLE_PREFIX, SQLMAP_UNREACHABLE_PREFIX, SqlmapApiConfig, prove_sql_injection,
+    run_sqlmap_scan,
+};
 
 use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
@@ -72,7 +82,14 @@ pub const TRIAGE_ENGINE_REQUIRED_PREFIX: &str = "triage engine required:";
 /// `None`, which falls back to a system [`colonia_recon::HickoryResolve`].
 ///
 /// `triage` is required when `candidate.confidence` is
-/// [`Confidence::NeedsProof`]. `Confirmed` candidates ignore it.
+/// [`Confidence::NeedsProof`] for classes other than
+/// [`VulnClass::SqlInjection`]. SqlInjection NeedsProof is gated by
+/// `sqlmap` + active-exploitation auth instead. `Confirmed` candidates
+/// ignore triage.
+///
+/// `sqlmap` is required for [`VulnClass::SqlInjection`]; other classes
+/// ignore it.
+#[allow(clippy::too_many_arguments)]
 pub async fn prove_and_sign(
     token: &ScopeToken,
     candidate: &Candidate,
@@ -80,6 +97,7 @@ pub async fn prove_and_sign(
     signing_key: &SigningKey,
     dns: Option<&dyn DnsResolve>,
     triage: Option<&dyn TriageEngine>,
+    sqlmap: Option<&SqlmapApiConfig>,
 ) -> Result<SignedArtifact> {
     gate_needs_proof_via_triage(candidate, triage).await?;
 
@@ -87,13 +105,15 @@ pub async fn prove_and_sign(
     // a direct call with NeedsProof on walk_exposed_git / prove_takeover /
     // prove_single_exchange cannot succeed as a back door.
     // Confidence is not part of SignedArtifact — only finding_draft is signed.
+    // SqlInjection keeps NeedsProof through dispatch: sqlmap_gate is the
+    // authority, and forcing Confirmed would only obscure that.
     let candidate = match candidate.confidence {
-        Confidence::NeedsProof => {
+        Confidence::NeedsProof if candidate.finding_draft.vuln_class != VulnClass::SqlInjection => {
             let mut cleared = candidate.clone();
             cleared.confidence = Confidence::Confirmed;
             cleared
         }
-        Confidence::Confirmed => candidate.clone(),
+        _ => candidate.clone(),
     };
     let candidate = &candidate;
 
@@ -156,13 +176,14 @@ pub async fn prove_and_sign(
             single_exchange::prove_single_exchange(candidate, http, token, signing_key).await
         }
         VulnClass::SqlInjection => {
-            // Active-exploitation proving (sqlmap) is a separate contract
-            // wave — refuse rather than silently routing through HTTP replay.
-            anyhow::bail!(
-                "VulnClass::SqlInjection proving is not wired yet: requires \
-                 assert_active_exploitation_authorized + sqlmap wrapper \
-                 (see colonia_common::sqlmap_contract)"
-            )
+            let api = sqlmap.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{SQLMAP_UNREACHABLE_PREFIX} SqlInjection proving requires a \
+                     configured SqlmapApiConfig (SQLMAP_API_USERNAME / \
+                     SQLMAP_API_PASSWORD); refusing to call sqlmap"
+                )
+            })?;
+            sqlmap_gate::prove_sql_injection(token, candidate, http, signing_key, api).await
         }
     }
 }
@@ -174,6 +195,12 @@ async fn gate_needs_proof_via_triage(
     triage: Option<&dyn TriageEngine>,
 ) -> Result<()> {
     if candidate.confidence != Confidence::NeedsProof {
+        return Ok(());
+    }
+
+    // SqlInjection NeedsProof is confirmed by sqlmap under active-exploitation
+    // auth — not by the LLM TriageEngine (candidates have no triage_context).
+    if sqlmap_gate::sql_injection_skips_triage(candidate) {
         return Ok(());
     }
 
@@ -313,7 +340,8 @@ pub fn read_and_verify_artifact_files(json_path: &Path, sig_path: &Path) -> Resu
 /// Convenience wrapper: proves `candidate`, signs it, and writes both
 /// artifact files in one call.
 ///
-/// `dns` and `triage` are forwarded to [`prove_and_sign`].
+/// `dns`, `triage`, and `sqlmap` are forwarded to [`prove_and_sign`].
+#[allow(clippy::too_many_arguments)]
 pub async fn prove_sign_and_write(
     token: &ScopeToken,
     candidate: &Candidate,
@@ -322,8 +350,9 @@ pub async fn prove_sign_and_write(
     output_dir: &Path,
     dns: Option<&dyn DnsResolve>,
     triage: Option<&dyn TriageEngine>,
+    sqlmap: Option<&SqlmapApiConfig>,
 ) -> Result<(SignedArtifact, PathBuf, PathBuf)> {
-    let artifact = prove_and_sign(token, candidate, http, signing_key, dns, triage).await?;
+    let artifact = prove_and_sign(token, candidate, http, signing_key, dns, triage, sqlmap).await?;
     let (json_path, sig_path) = write_artifact_files(&artifact, output_dir, signing_key)?;
     Ok((artifact, json_path, sig_path))
 }
@@ -548,7 +577,8 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let candidate = sample_takeover_candidate("some-host.example.com");
 
-        let result = prove_and_sign(&token, &candidate, &http, &signing_key, None, None).await;
+        let result =
+            prove_and_sign(&token, &candidate, &http, &signing_key, None, None, None).await;
         assert!(
             result.is_err(),
             "prove_and_sign must reject an out-of-scope candidate"
@@ -621,9 +651,17 @@ mod tests {
         let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", body);
         let engine = FakeTriageEngine::new(true, TRIAGE_REASONING).with_model(TRIAGE_MODEL);
 
-        let artifact = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
-            .await
-            .expect("NeedsProof + triage confirmed=true must proceed to live prove-and-sign");
+        let artifact = prove_and_sign(
+            &token,
+            &candidate,
+            &http,
+            &signing_key,
+            None,
+            Some(&engine),
+            None,
+        )
+        .await
+        .expect("NeedsProof + triage confirmed=true must proceed to live prove-and-sign");
         artifact.verify().expect("signed artifact must verify");
         assert_eq!(artifact.finding.vuln_class, VulnClass::ExposedSecretFile);
 
@@ -679,9 +717,17 @@ mod tests {
         let candidate = needs_proof_secret_candidate(&host, "/env-placeholder", detection_body);
         let engine = FakeTriageEngine::always_confirm();
 
-        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
-            .await
-            .expect_err("triage confirm must still fail when live exchange no longer matches");
+        let err = prove_and_sign(
+            &token,
+            &candidate,
+            &http,
+            &signing_key,
+            None,
+            Some(&engine),
+            None,
+        )
+        .await
+        .expect_err("triage confirm must still fail when live exchange no longer matches");
         let msg = err.to_string();
         assert!(
             msg.contains("no longer confirms") || msg.contains("refusing to sign"),
@@ -781,9 +827,17 @@ mod tests {
         let token = token_for(vec!["example.com"]);
         let engine = FakeTriageEngine::always_reject();
 
-        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
-            .await
-            .expect_err("confirmed=false must refuse to sign");
+        let err = prove_and_sign(
+            &token,
+            &candidate,
+            &http,
+            &signing_key,
+            None,
+            Some(&engine),
+            None,
+        )
+        .await
+        .expect_err("confirmed=false must refuse to sign");
         let msg = err.to_string();
         assert!(
             msg.contains(TRIAGE_REJECTED_PREFIX),
@@ -806,9 +860,17 @@ mod tests {
         let engine =
             FakeTriageEngine::failing(TriageError::Network("simulated transport failure".into()));
 
-        let err = prove_and_sign(&token, &candidate, &http, &signing_key, None, Some(&engine))
-            .await
-            .expect_err("triage Err must refuse to sign");
+        let err = prove_and_sign(
+            &token,
+            &candidate,
+            &http,
+            &signing_key,
+            None,
+            Some(&engine),
+            None,
+        )
+        .await
+        .expect_err("triage Err must refuse to sign");
         let msg = err.to_string();
         assert!(
             msg.contains(TRIAGE_UNREACHABLE_PREFIX),

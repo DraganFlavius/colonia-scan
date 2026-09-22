@@ -187,6 +187,8 @@ async fn run_command(args: RunArgs) -> ExitCode {
     // Val B: Prover already gates NeedsProof on TriageEngine regardless of
     // caller. Wire the live OpenAI client when OPENAI_API_KEY is present;
     // otherwise pass None and NeedsProof fails closed (Confirmed unchanged).
+    // SqlInjection NeedsProof skips TriageEngine and uses sqlmap + active
+    // exploitation auth instead.
     let triage_engine = match OpenAiTriageEngine::from_env(http.clone()) {
         Ok(engine) => {
             tracing::info!(
@@ -207,6 +209,21 @@ async fn run_command(args: RunArgs) -> ExitCode {
         .as_ref()
         .map(|engine| engine as &dyn TriageEngine);
 
+    let sqlmap_config = colonia_prover::SqlmapApiConfig::from_env();
+    if let Some(ref cfg) = sqlmap_config {
+        tracing::info!(
+            base_url = %cfg.base_url,
+            "SqlInjection proving: sqlmapapi configured (active-exploitation \
+             auth still required on the scope token)"
+        );
+    } else {
+        tracing::info!(
+            "SqlInjection proving: sqlmapapi not configured \
+             (SQLMAP_API_USERNAME/PASSWORD unset); SQLi candidates fail closed"
+        );
+    }
+    let sqlmap = sqlmap_config.as_ref();
+
     match run_pipeline(
         &token,
         &args.domain,
@@ -219,6 +236,7 @@ async fn run_command(args: RunArgs) -> ExitCode {
         &args.seed_host,
         args.skip_crtsh,
         triage,
+        sqlmap,
     )
     .await
     {
