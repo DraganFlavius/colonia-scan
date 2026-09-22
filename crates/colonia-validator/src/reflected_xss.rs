@@ -25,13 +25,13 @@
 //! # Probe surface (exact)
 //! Every combination of [`REFLECTION_PATHS`] ×
 //! [`crate::injection_params::COMMON_INJECTION_PARAM_NAMES`] is requested —
-//! currently **15** probes per host, in this order:
+//! currently **18** probes per host, in this order:
 //!
 //! | path | params |
 //! |---|---|
-//! | `/` | `q`, `search`, `name`, `message`, `comment` |
-//! | `/search` | `q`, `search`, `name`, `message`, `comment` |
-//! | `/api/search` | `q`, `search`, `name`, `message`, `comment` |
+//! | `/` | `q`, `search`, `name`, `message`, `comment`, `id` |
+//! | `/search` | `q`, `search`, `name`, `message`, `comment`, `id` |
+//! | `/api/search` | `q`, `search`, `name`, `message`, `comment`, `id` |
 //!
 //! `/api/search` covers the Val B JSON-context fixture; HTML fixtures still
 //! confirm on `/search`. Paths are a small fixed list — **not** every

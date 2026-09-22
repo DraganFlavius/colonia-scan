@@ -419,6 +419,12 @@ async fn collect_host_candidates(
             out,
         );
         append_check(
+            "check_sql_injection_candidates",
+            host,
+            colonia_validator::check_sql_injection_candidates(host, http, token).await,
+            out,
+        );
+        append_check(
             "check_version_fingerprint",
             host,
             colonia_validator::check_version_fingerprint(host, http, token, version_cache).await,

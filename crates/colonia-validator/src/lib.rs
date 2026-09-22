@@ -13,6 +13,8 @@
 //! probes — never write commands), Milestone 3 [`check_reflected_xss`]
 //! (inert marker reflection with exact unescaped-angle-bracket confirmation),
 //! and [`check_ssti`] (safe-arithmetic-only template evaluation confirmation),
+//! [`check_sql_injection_candidates`] (structural live-parameter endpoints
+//! only — injectability is Prover/sqlmap's job),
 //! and [`check_version_fingerprint`] (Server: banner extraction + optional
 //! live NVD CPE lookup with curated-table fallback — see `CONTRACT.md`).
 //!
@@ -50,6 +52,7 @@ mod known_paths;
 mod path_fingerprints;
 mod reflected_xss;
 pub mod response_hygiene;
+mod sql_injection;
 mod ssti;
 mod tls_health;
 mod unauth_services;
@@ -71,6 +74,7 @@ pub use response_hygiene::{
     check_open_redirect, check_response_hygiene, check_security_headers,
     cors_reflected_origin_with_credentials, open_redirect_probe_url,
 };
+pub use sql_injection::check_sql_injection_candidates;
 pub use ssti::{
     check_ssti, evaluated_at_injection_point, unevaluated_marker_echoed, wrap_arithmetic_marker,
 };
