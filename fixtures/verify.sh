@@ -59,6 +59,17 @@ headers() {
 
 echo "== colonia fixtures verify =="
 
+# sqlmap-api-host declares env_file: .env — compose config/up fail hard if
+# that path is missing. Generate ephemeral credentials before any compose
+# invocation so CI (no committed secrets) and a fresh local clone both work.
+if [[ ! -f "${FIXTURE_ROOT}/.env" ]]; then
+  python3 -c "import secrets; print('SQLMAP_API_USERNAME=colonia-sqlmap'); print('SQLMAP_API_PASSWORD=' + secrets.token_urlsafe(24))" \
+    >"${FIXTURE_ROOT}/.env"
+  echo "[ok] generated fixtures/.env (sqlmapapi basic auth)"
+else
+  echo "[ok] fixtures/.env present"
+fi
+
 # 1) Compose config must parse
 "${COMPOSE[@]}" config >/dev/null
 echo "[ok] docker compose config"
@@ -96,12 +107,20 @@ assert_git_attr "fixtures/xss-json/__eol_canary.py" text set
 assert_git_attr "fixtures/xss-json/__eol_canary.py" eol lf
 assert_git_attr "fixtures/secret-ambiguous/env-placeholder" text set
 assert_git_attr "fixtures/secret-ambiguous/env-placeholder" eol lf
+assert_git_attr "fixtures/sqlmap/__eol_canary.py" text set
+assert_git_attr "fixtures/sqlmap/__eol_canary.py" eol lf
+assert_git_attr "fixtures/sqlmap/Dockerfile" text set
+assert_git_attr "fixtures/sqlmap/Dockerfile" eol lf
+assert_git_attr "fixtures/sqlmap/entrypoint.sh" text set
+assert_git_attr "fixtures/sqlmap/entrypoint.sh" eol lf
+assert_git_attr "fixtures/.env.example" text set
+assert_git_attr "fixtures/.env.example" eol lf
 # phpMyAdmin capture stays binary even though it lives under known-paths/**
 assert_git_attr "fixtures/known-paths/phpmyadmin-index.html" text unset
 echo "[ok] .gitattributes directory globs apply to new files"
 
 # 2) Ensure stack is up and actually responding (no fixed sleep)
-"${COMPOSE[@]}" up -d
+"${COMPOSE[@]}" up -d --build
 wait_for_http "http://localhost:8081/.git/HEAD" 15
 wait_for_http "http://localhost:8082/" 15
 wait_for_http "http://localhost:8083/" 15
@@ -124,6 +143,8 @@ wait_for_http "http://localhost:8086/search?q=ready" 60
 wait_for_http "http://localhost:8087/search?q=ready" 60
 wait_for_http "http://localhost:8088/greet?name=ready" 90
 wait_for_http "http://localhost:8089/greet?name=ready" 90
+wait_for_http "http://localhost:8088/product?id=1" 90
+wait_for_http "http://localhost:8088/product-safe?id=1" 90
 wait_for_http "http://localhost:8090/" 60
 wait_for_http "http://localhost:8091/" 60
 wait_for_http "http://localhost:8092/api/search?q=ready" 60
@@ -470,6 +491,65 @@ if grep -Fq 'Hello 49' <<<"${ssti_safe}"; then
   exit 1
 fi
 echo "[ok] ssti-safe-host renders {{7*7}} literally"
+
+# 15b) SQLi product routes (same SSTI image; path is the control)
+product="$(curl -sS --fail "http://localhost:8088/product?id=1")"
+if ! grep -Fq 'Widget' <<<"${product}"; then
+  echo "product?id=1 missing seeded Widget row:" >&2
+  echo "${product}" >&2
+  exit 1
+fi
+# Classic injection: OR 1=1 should return multiple rows on the vulnerable path.
+product_inj="$(curl -sS --fail "http://localhost:8088/product?id=1%20OR%201=1")"
+if ! grep -Fq 'Gadget' <<<"${product_inj}"; then
+  echo "product?id=1 OR 1=1 did not dump extra rows (fixture not injectable?):" >&2
+  echo "${product_inj}" >&2
+  exit 1
+fi
+product_safe="$(curl -sS --fail "http://localhost:8088/product-safe?id=1")"
+if ! grep -Fq 'Widget' <<<"${product_safe}"; then
+  echo "product-safe?id=1 missing seeded Widget row:" >&2
+  echo "${product_safe}" >&2
+  exit 1
+fi
+product_safe_inj="$(curl -sS --fail "http://localhost:8088/product-safe?id=1%20OR%201=1")"
+if grep -Fq 'Gadget' <<<"${product_safe_inj}"; then
+  echo "product-safe unexpectedly returned extra rows for injection payload:" >&2
+  echo "${product_safe_inj}" >&2
+  exit 1
+fi
+echo "[ok] /product injectable; /product-safe parameterized"
+
+# 15c) sqlmapapi reachable on :8776 with basic auth; 401 without
+# shellcheck source=/dev/null
+set -a
+# shellcheck disable=SC1091
+source "${FIXTURE_ROOT}/.env"
+set +a
+: "${SQLMAP_API_USERNAME:?}"
+: "${SQLMAP_API_PASSWORD:?}"
+sqlmap_auth_deadline=$((SECONDS + 120))
+until curl -sS -o /dev/null -u "${SQLMAP_API_USERNAME}:${SQLMAP_API_PASSWORD}" \
+  "http://localhost:8776/task/new" 2>/dev/null; do
+  if (( SECONDS >= sqlmap_auth_deadline )); then
+    echo "timed out waiting for sqlmapapi on :8776 with configured auth" >&2
+    exit 1
+  fi
+  sleep 1
+done
+unauth_code="$(curl -sS -o /dev/null -w "%{http_code}" "http://localhost:8776/task/new" || true)"
+if [[ "${unauth_code}" != "401" ]]; then
+  echo "sqlmapapi without credentials expected HTTP 401, got ${unauth_code}" >&2
+  exit 1
+fi
+task_new="$(curl -sS --fail -u "${SQLMAP_API_USERNAME}:${SQLMAP_API_PASSWORD}" \
+  "http://localhost:8776/task/new")"
+if ! grep -Fq '"success": true' <<<"${task_new}" && ! grep -Fq '"success":true' <<<"${task_new}"; then
+  echo "sqlmap /task/new did not succeed:" >&2
+  echo "${task_new}" >&2
+  exit 1
+fi
+echo "[ok] sqlmapapi :8776 requires basic auth; /task/new succeeds with fixtures/.env"
 
 # 16) Version banners — Server: header only (not real Apache)
 old_hdrs="$(headers "http://localhost:8090/")"

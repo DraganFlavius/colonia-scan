@@ -18,12 +18,13 @@ That warning still applies to every Milestone 2 and Milestone 3 service below. T
 | `unauth-mongo-host` | mongo:7 | **27018** | `mongo.colonia.test` | Unauthenticated MongoDB | `mongod --bind_ip_all` with no `--auth` and no `MONGO_INITDB_ROOT_*`. **Intentionally insecure, local-only.** Host port 27018 avoids clashing with a developer mongod on 27017. |
 | `xss-good-host` | python:3.12-alpine | **8086** | `xss-good.colonia.test` | XSS (control) | `/search?q=` HTML-escapes `q` before echoing it (`<` → `&lt;`, etc.) |
 | `xss-bad-host` | python:3.12-alpine | **8087** | `xss-bad.colonia.test` | Reflected XSS | Same page shell; `q` echoed **unescaped** into the HTML body |
-| `ssti-vulnerable-host` | Flask (see `ssti/`) | **8088** | `ssti-vulnerable.colonia.test` | SSTI (CWE-1336) | `/greet?name=` via `render_template_string(f"Hello {name}")` — intentional textbook Jinja2 SSTI. **First fixture with real application logic.** Local-only. Colonia must only send safe arithmetic markers (e.g. `{{7*7}}`), never exploit payloads. |
-| `ssti-safe-host` | Flask (see `ssti/`) | **8089** | `ssti-safe.colonia.test` | SSTI (control) | Same `/greet?name=` shape, parameterized: `render_template_string("Hello {{ name }}", name=name)`. `{{7*7}}` renders literally. |
+| `ssti-vulnerable-host` | Flask (see `ssti/`) | **8088** | `ssti-vulnerable.colonia.test` | SSTI (CWE-1336) + SQLi target | `/greet?name=` via `render_template_string(f"Hello {name}")` — intentional textbook Jinja2 SSTI. Also serves `/product?id=` (INTENTIONAL string-interpolated SQLite SELECT) and `/product-safe?id=` (parameterized control). **First fixture with real application logic.** Local-only. Colonia must only send safe arithmetic markers (e.g. `{{7*7}}`), never exploit payloads. |
+| `ssti-safe-host` | Flask (see `ssti/`) | **8089** | `ssti-safe.colonia.test` | SSTI (control) | Same `/greet?name=` shape, parameterized: `render_template_string("Hello {{ name }}", name=name)`. `{{7*7}}` renders literally. Same `/product` + `/product-safe` routes as the twin (path is the SQLi control). |
 | `version-banner-old-host` | python:3.12-alpine | **8090** | `version-banner-old.colonia.test` | Version banner | Trivial page; `Server: Apache/2.4.49 (Unix)` only (CVE-2021-41773 banner). **Does not run Apache.** |
 | `version-banner-current-host` | python:3.12-alpine | **8091** | `version-banner-current.colonia.test` | Version banner (control) | Same pattern; `Server: Apache/2.4.68 (Unix)` (current, unaffected). **Does not run Apache.** |
 | `xss-json-context-host` | python:3.12-alpine | **8092** | `xss-json-context.colonia.test` | XSS context (**ambiguous**, Val B) | `/api/search?q=` returns `application/json` with `q` embedded as a JSON string. `<`/`>` survive unescaped; exploitability is undecidable from the response alone. |
 | `secret-ambiguous-host` | nginx:alpine | **8093** | `secret-ambiguous.colonia.test` | Secret exposure (**ambiguous**, Val B) | `/env-placeholder` (obvious placeholders) vs `/env-real-shaped` (one fake Stripe-shaped `API_KEY`). Triage targets, not confirmed secrets. |
+| `sqlmap-api-host` | sqlmap **1.10** (pinned; see `sqlmap/`) | **8776** | _(API only)_ | sqlmap REST API | Official `sqlmapapi.py -s` with **basic auth**. Host port 8776 (internal 8775) so a developer sqlmapapi on 8775 does not collide. **Not** the vulnerability under test — scanner tool for later wrappers. Local-only; never leave unauthenticated. |
 
 DNS hygiene (SPF/DMARC) has no Docker service. `colonia-recon`'s `DnsResolve` / `FakeDnsResolve` already supplies canned TXT records for those tests; live DNS infrastructure is out of scope here.
 
@@ -54,12 +55,16 @@ curl --get --data-urlencode 'q=<script>alert(1)</script>' http://localhost:8086/
 curl --get --data-urlencode 'q=<script>alert(1)</script>' http://localhost:8087/search
 curl --get --data-urlencode 'name={{7*7}}' http://localhost:8088/greet
 curl --get --data-urlencode 'name={{7*7}}' http://localhost:8089/greet
+curl "http://localhost:8088/product?id=1"
+curl "http://localhost:8088/product-safe?id=1"
 curl -sSI http://localhost:8090/ | grep -i ^Server
 curl -sSI http://localhost:8091/ | grep -i ^Server
 # Milestone 3 Val B — ambiguous triage targets
 curl --get --data-urlencode 'q=<colonia-xss-probe-demo>' http://localhost:8092/api/search
 curl http://localhost:8093/env-placeholder
 curl http://localhost:8093/env-real-shaped
+# sqlmapapi (requires fixtures/.env — see below)
+# curl -u "$SQLMAP_API_USERNAME:$SQLMAP_API_PASSWORD" http://localhost:8776/task/new
 ```
 
 Expected (Milestone 1):
@@ -73,12 +78,13 @@ Expected (Milestone 3):
 
 - Port 8086: escaped `&lt;script&gt;…` in the body (good)
 - Port 8087: raw `<script>…` in the body (bad)
-- Port 8088: `Hello 49` (SSTI evaluates `{{7*7}}`)
+- Port 8088: `Hello 49` (SSTI evaluates `{{7*7}}`); `/product?id=1` returns seeded Widget row; `/product-safe?id=1` returns the same via parameterized SQL
 - Port 8089: `Hello {{7*7}}` literally (safe)
 - Port 8090: `Server: Apache/2.4.49 (Unix)`
 - Port 8091: `Server: Apache/2.4.68 (Unix)`
 - Port 8092: JSON body containing the raw `q` value (including `<`/`>`) inside a `"query"` string field; `Content-Type: application/json`
 - Port 8093: `/env-placeholder` has `your-key-here` / `CHANGE_ME_IN_PROD`; `/env-real-shaped` has a single fake Stripe-shaped `API_KEY` (see below)
+- Port **8776**: sqlmapapi with basic auth (401 without credentials; `{"success": true, …}` from `/task/new` with auth)
 
 Local verification gate (same checks CI should trust):
 
@@ -145,6 +151,48 @@ render_template_string("Hello {{ name }}", name=name)
 
 Injecting `{{7*7}}` as `name` there must render as the literal string
 `Hello {{7*7}}`, never evaluate to `49`.
+
+### Milestone 3 — SQLi product routes + sqlmapapi
+
+Do not point the pipeline at any domain you do not own or have explicit written authorization to test.
+
+The same Flask image that serves SSTI also seeds a tiny SQLite `products`
+table (id / name / price — throwaway fixture data only) and exposes:
+
+| Path | Intent |
+|------|--------|
+| `GET /product?id=` | **VULNERABLE** — `f"SELECT * FROM products WHERE id = {id}"` (classic string interpolation). |
+| `GET /product-safe?id=` | **SAFE** — `cursor.execute("SELECT * FROM products WHERE id = ?", (id,))`. |
+
+No separate database container. Hit them on **8088** (or **8089** — both MODE
+hosts serve both paths; the path is the control).
+
+`sqlmap-api-host` runs the official [sqlmap](https://github.com/sqlmapproject/sqlmap)
+REST server (`sqlmapapi.py -s -H 0.0.0.0`) from **pinned tag `1.10`**
+(commit `ea8c6bdb63a3b2da1584f328836eb0d28116f7c4`), built under
+`fixtures/sqlmap/` on `python:3-slim` — **not** a random third-party Hub image.
+Host mapping is **8776→8775** so a developer sqlmapapi already on 8775 does not
+collide. Basic auth is **required** (`--username` / `--password`); credentials
+live in `fixtures/.env` (gitignored).
+
+Regenerate credentials (from repo root):
+
+```bash
+python -c "import secrets; print('SQLMAP_API_USERNAME=colonia-sqlmap'); print('SQLMAP_API_PASSWORD=' + secrets.token_urlsafe(24))" > fixtures/.env
+```
+
+Or copy `fixtures/.env.example` and replace the password. Compose loads
+`fixtures/.env` for `sqlmap-api-host`. Without auth, anyone else on the same
+machine could ask the API to attack an arbitrary URL — treat this like the
+Redis/Mongo “intentionally powerful, local-only” fixtures.
+
+sqlmap’s own `--risk` / `--level` / `--batch` (and related) flags will constrain
+actual usage later; they are **not** configured in this fixture. That is the
+wrapper’s job in the next prompt, not the fixture’s.
+
+From inside the compose network, point a task at
+`http://ssti-vulnerable-host:8080/product?id=1` (injectable) vs
+`http://ssti-vulnerable-host:8080/product-safe?id=1` (not injectable).
 
 ### Milestone 3 — version banners (no real old software)
 
@@ -218,6 +266,7 @@ HTTP clients still see `/.git/HEAD`.
 - `unauth-redis-host` and `unauth-mongo-host` are **intentionally unauthenticated**. That is the finding. They listen on non-default host ports (6380, 27018) so they do not collide with a developer’s own Redis/Mongo, and they must not be published beyond localhost / the CI runner network.
 - `response-hygiene-bad-host` **intentionally** open-redirects and reflects CORS origins. Do not point it at the public internet.
 - `xss-bad-host` **intentionally** reflects unescaped HTML. Local / CI only.
-- `ssti-vulnerable-host` **intentionally** implements CWE-1336. Local / CI only. Detectors must use safe arithmetic markers only.
+- `ssti-vulnerable-host` **intentionally** implements CWE-1336 and classic SQLi on `/product`. Local / CI only. Detectors must use safe arithmetic markers only for SSTI; sqlmap usage is constrained by the future wrapper (`--risk` / `--level` / `--batch`), not this fixture.
+- `sqlmap-api-host` is a **scanner tool** (pinned sqlmap 1.10), not a vulnerable app. It requires basic auth and must not be published beyond localhost / the CI runner network.
 - Version-banner hosts advertise CVE-relevant `Server:` strings but **do not run** the corresponding software.
 - `xss-json-context-host` and `secret-ambiguous-host` are **deliberately ambiguous** Val B triage targets, not confirmed vulns/secrets. Local / CI only.

@@ -1,5 +1,5 @@
 # =============================================================================
-# INTENTIONAL LOCAL-ONLY SSTI FIXTURE (CWE-1336)
+# INTENTIONAL LOCAL-ONLY SSTI + SQLi FIXTURE (CWE-1336 / classic SQLi)
 # =============================================================================
 #
 # This image builds TWO Flask apps from the same tree:
@@ -11,6 +11,11 @@
 #                     (no os/popen/config/class/mro/etc.).
 #   MODE=safe        → render_template_string("Hello {{ name }}", name=name)
 #                     (parameterized; {{7*7}} in name renders literally).
+#
+# Same image also always exposes SQLite-backed product routes (path is the
+# control — both MODE hosts serve both endpoints):
+#   /product?id=       → f"SELECT … WHERE id = {id}"  (INTENTIONAL SQLi)
+#   /product-safe?id=  → parameterized ? placeholder   (control)
 #
 # SCOPE: docker-compose ports 8088 / 8089 on localhost / CI runners only.
 # Never publish these ports. Never deploy this image outside the lab.
