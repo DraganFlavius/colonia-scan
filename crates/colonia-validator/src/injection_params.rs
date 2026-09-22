@@ -1,20 +1,22 @@
 //! Shared query-parameter names used as injection points by Milestone 3
-//! reflected XSS and SSTI detectors.
+//! reflected XSS, SSTI, and SQL-injection *candidate* detectors.
 //!
-//! **One list.** [`crate::reflected_xss`] and [`crate::ssti`] both import
-//! this constant — do not fork a second hand-maintained copy in either
-//! module. Probe *markers* (HTML-hostile vs safe arithmetic) stay
-//! mechanism-specific; only the param-name surface is shared.
+//! **One list.** [`crate::reflected_xss`], [`crate::ssti`], and
+//! [`crate::sql_injection`] all import this constant — do not fork a
+//! second hand-maintained copy in any of those modules. Probe *markers*
+//! / payloads stay mechanism-specific; only the param-name surface is
+//! shared. (`id` is included for classic numeric/query-id sinks such as
+//! the local `/product?id=` SQLi fixture.)
 
-/// Common reflection / template-injection query parameter names.
+/// Common reflection / template / query-id injection parameter names.
 pub(crate) const COMMON_INJECTION_PARAM_NAMES: &[&str] =
-    &["q", "search", "name", "message", "comment"];
+    &["q", "search", "name", "message", "comment", "id"];
 
 /// Emptied by accident → compile failure, not a delayed test failure.
 const _: () = assert!(!COMMON_INJECTION_PARAM_NAMES.is_empty());
 
 /// Percent-encode a query component (RFC 3986 unreserved set left as-is).
-/// Shared by XSS/SSTI detectors and the prover so proof re-GETs use the
+/// Shared by XSS/SSTI/SQLi detectors and the prover so proof re-GETs use the
 /// same request URI bytes the detector classified.
 pub fn percent_encode_query_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len() * 3);
