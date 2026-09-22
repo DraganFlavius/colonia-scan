@@ -184,7 +184,11 @@ pub struct RunSummary {
 ///
 /// `triage` is forwarded to [`colonia_prover::prove_sign_and_write`]. Pass
 /// `Some` for a live (or test) [`TriageEngine`]; pass `None` to fail closed
-/// on every `NeedsProof` candidate.
+/// on every `NeedsProof` candidate (except `SqlInjection`, which uses
+/// `sqlmap` + active-exploitation auth instead).
+///
+/// `sqlmap` is forwarded for [`colonia_common::finding::VulnClass::SqlInjection`]
+/// proving. Pass `None` to fail closed on SQLi candidates.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pipeline(
     token: &ScopeToken,
@@ -198,6 +202,7 @@ pub async fn run_pipeline(
     seed_hosts: &[String],
     skip_crtsh: bool,
     triage: Option<&dyn TriageEngine>,
+    sqlmap: Option<&colonia_prover::SqlmapApiConfig>,
 ) -> anyhow::Result<RunSummary> {
     // ---- Stage 1: recon --------------------------------------------
     let mut candidates: Vec<String> = if skip_crtsh {
@@ -276,6 +281,7 @@ pub async fn run_pipeline(
             output_dir,
             Some(recon.dns_resolver()),
             triage,
+            sqlmap,
         )
         .await
         {

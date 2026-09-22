@@ -184,6 +184,7 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         &seed_hosts,
         true, // --skip-crtsh: colonia.test will never have real CT log entries.
         Some(&triage),
+        None, // sqlmap: e2e does not drive active exploitation
     )
     .await
     .expect("the full pipeline must succeed against the real fixture");

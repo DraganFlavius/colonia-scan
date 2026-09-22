@@ -911,6 +911,45 @@ GET http://the-only-real-one/ HTTP/1.1";
         }
     }
 
+    /// SqlInjection evidence is framed as `raw-exchange` (sqlmap config /
+    /// result JSON). `--replay` must refuse it specifically — live-replaying
+    /// would mean re-injecting the same payload into the target later.
+    #[test]
+    fn replay_rejects_sql_injection_raw_exchange_artifact() {
+        use colonia_common::proof::RawExchangeProof;
+        let signing_key = generate_dev_keypair();
+        let proof = RawExchangeProof::from_utf8_exchange(
+            r#"{"target_url":"http://localhost:8088/product?id=1","parameter":"id","risk":1,"level":3}"#,
+            r#"{"injectable":true,"dbms":"SQLite","technique":"boolean-based blind","raw_result_json":{}}"#,
+        );
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            target: "localhost:8088".to_string(),
+            vuln_class: VulnClass::SqlInjection,
+            severity: Severity::High,
+            discovered_at: Utc::now(),
+            evidence: Evidence::default(),
+        };
+        let artifact = SignedArtifact::sign(finding, &proof, &signing_key);
+        assert_eq!(artifact.proof_kind, "raw-exchange");
+        assert_eq!(artifact.finding.vuln_class, VulnClass::SqlInjection);
+
+        let token = token_for(vec!["localhost:8088"]);
+        let http = reqwest::Client::new();
+        let result = tokio_test_block_on(replay(&artifact, &http, &token));
+        match result {
+            Err(ReplayError::UnsupportedProofKind(kind)) => {
+                assert_eq!(
+                    kind, "raw-exchange",
+                    "SqlInjection must never be live-replayable"
+                );
+            }
+            other => panic!(
+                "SqlInjection raw-exchange must be refused with UnsupportedProofKind, got {other:?}"
+            ),
+        }
+    }
+
     /// The required regression test: a validly-self-signed `ScopeToken`
     /// authorizing one domain, an artifact whose evidence URL points at a
     /// *different*, out-of-scope host. `--replay` must refuse the entire

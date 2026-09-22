@@ -158,6 +158,17 @@ differently from every prior class:
 Types: `SqlmapScanConfig`, `SqlmapScanResult`, `SqlmapConfigError`,
 `SQLMAP_MAX_RISK` / `SQLMAP_MIN_LEVEL` / `SQLMAP_MAX_LEVEL`.
 
+**Prover wiring (`colonia-prover::sqlmap_gate`).** `prove_and_sign` routes
+`VulnClass::SqlInjection` through `prove_sql_injection` (outer dual guard)
+→ `run_sqlmap_scan` (independent second dual guard at the point of danger)
+→ sqlmapapi (`/task/new`, `/scan/{id}/start` with `batch: true` + single
+pre-scoped URL/parameter, bounded status poll, `/scan/{id}/data`). Outcomes:
+injectable → `RawExchangeProof` + `SignedArtifact`; not injectable → clean
+`sqlmap not injectable:` refusal; API failure/timeout → distinct
+`sqlmap unreachable:` refusal. NeedsProof for this class skips TriageEngine
+(sqlmap is the authority). `--replay` refuses `raw-exchange` (no live
+re-injection).
+
 ### Milestone 3 — no shared "marker probe" type in colonia-common
 
 **Decision: do not add a shared marker-probe type to colonia-common.**
