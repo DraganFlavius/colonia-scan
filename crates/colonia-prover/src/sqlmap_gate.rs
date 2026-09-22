@@ -46,6 +46,12 @@ pub const SQLMAP_NOT_INJECTABLE_PREFIX: &str = "sqlmap not injectable:";
 /// timeout, or task never reaching `terminated`. Distinct from not-injectable.
 pub const SQLMAP_UNREACHABLE_PREFIX: &str = "sqlmap unreachable:";
 
+/// Emitted in `tracing::error!` and attached to the returned error chain when
+/// both `/scan/{id}/stop` and `/scan/{id}/kill` fail after a client-side
+/// give-up. Operator-visible: the sqlmap task may still be probing the target
+/// unsupervised.
+pub const SQLMAP_STOP_UNCONFIRMED_PREFIX: &str = "sqlmap stop/kill unconfirmed:";
+
 /// Default sqlmap `--level` for the production prove path.
 ///
 /// **Hardcoded** to [`SQLMAP_MAX_LEVEL`] (`3`) — the thoroughness ceiling
@@ -233,12 +239,28 @@ pub async fn run_sqlmap_scan(
         .await
         .with_context(|| format!("{SQLMAP_UNREACHABLE_PREFIX} starting sqlmap scan"))?;
 
-    // If the client-side wait gives up (or poll fails), stop the server-side
-    // engine before returning unreachable — otherwise sqlmap keeps probing
-    // the target unsupervised after Colonia has moved on.
+    // If the client-side wait gives up for ANY reason (loop exhaustion,
+    // unexpected/malformed status mid-loop, HTTP/JSON failure on status),
+    // stop the server-side engine before returning unreachable — otherwise
+    // sqlmap keeps probing the target unsupervised after Colonia moves on.
+    // Both bail points inside `sqlmap_poll_until_terminated` surface as Err
+    // here, so cleanup is not limited to attempt exhaustion alone.
     if let Err(err) = sqlmap_poll_until_terminated(http, api, &task_id).await {
-        let _ = sqlmap_stop_scan(http, api, &task_id).await;
-        return Err(err).context(format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"));
+        match sqlmap_stop_scan(http, api, &task_id).await {
+            Ok(()) => {
+                return Err(err)
+                    .context(format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"));
+            }
+            Err(stop_err) => {
+                // stop_err already carried a tracing::error!; keep returning
+                // unreachable (never hang / never Ok) and surface the
+                // unconfirmed-stop marker in the error chain for operators
+                // and tests.
+                return Err(err)
+                    .context(stop_err.to_string())
+                    .context(format!("{SQLMAP_UNREACHABLE_PREFIX} polling sqlmap status"));
+            }
+        }
     }
 
     let raw = sqlmap_fetch_data(http, api, &task_id)
@@ -423,17 +445,34 @@ async fn sqlmap_poll_until_terminated(
 
 /// Ask sqlmapapi to stop a running scan (`GET /scan/{taskid}/stop`).
 ///
-/// If stop fails (network / non-success / success=false), fall back to
-/// `GET /scan/{taskid}/kill`. Used when the client-side poll bound is hit
-/// so the target is not left under unsupervised active probing.
+/// If stop fails (network / non-200 / transport error), fall back to
+/// `GET /scan/{taskid}/kill`. Used on every client-side poll give-up so the
+/// target is not left under unsupervised active probing.
+///
+/// Worst case — both stop and kill fail: emits [`SQLMAP_STOP_UNCONFIRMED_PREFIX`]
+/// via `tracing::error!` and returns `Err` carrying the same marker. Callers
+/// must still return the original unreachable refusal (never Ok / never hang).
 async fn sqlmap_stop_scan(http: &Client, api: &SqlmapApiConfig, task_id: &str) -> Result<()> {
     match sqlmap_control_scan(http, api, task_id, "stop").await {
         Ok(()) => Ok(()),
-        Err(stop_err) => sqlmap_control_scan(http, api, task_id, "kill")
-            .await
-            .with_context(|| {
-                format!("sqlmap stop failed ({stop_err:#}); kill also failed for task {task_id}")
-            }),
+        Err(stop_err) => match sqlmap_control_scan(http, api, task_id, "kill").await {
+            Ok(()) => Ok(()),
+            Err(kill_err) => {
+                tracing::error!(
+                    task_id = %task_id,
+                    stop_error = %stop_err,
+                    kill_error = %kill_err,
+                    "{SQLMAP_STOP_UNCONFIRMED_PREFIX} sqlmap task {task_id} may still be \
+                     running unsupervised against the target; neither /stop nor /kill \
+                     could be confirmed"
+                );
+                Err(anyhow::anyhow!(
+                    "{SQLMAP_STOP_UNCONFIRMED_PREFIX} sqlmap task {task_id} may still be \
+                     running unsupervised against the target; neither /stop nor /kill \
+                     could be confirmed (stop failed: {stop_err:#}; kill failed: {kill_err:#})"
+                ))
+            }
+        },
     }
 }
 
@@ -1060,6 +1099,164 @@ mod tests {
             "timeout reason must name the poll bound, got: {msg}"
         );
         // MockServer drop asserts stop was called exactly once.
+    }
+
+    #[tokio::test]
+    async fn poll_timeout_stop_and_kill_both_fail_still_returns_unreachable() {
+        // Worst case: client give-up, then both /stop and /kill fail.
+        // Must still return unreachable (no hang / no Ok / no panic) and
+        // surface SQLMAP_STOP_UNCONFIRMED_PREFIX (the loud operator path).
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "taskid": "task-orphan"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/scan/.+/start$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "engineid": 11
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "status": "running"
+            })))
+            .expect(2)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/stop$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("stop down"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/kill$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("kill down"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/data$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let host = "localhost:8088";
+        let token = token_for(vec![host, "localhost"], true);
+        let http = Client::new();
+        let mut api = api_for(&mock);
+        api.max_poll_attempts = 2;
+        api.poll_interval = Duration::from_millis(1);
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("double stop/kill failure must still refuse, not Ok");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "must remain an unreachable refusal, got: {msg}"
+        );
+        assert!(
+            msg.contains("did not reach terminated"),
+            "original poll-bound reason must be preserved, got: {msg}"
+        );
+        assert!(
+            msg.contains(SQLMAP_STOP_UNCONFIRMED_PREFIX),
+            "loud unconfirmed-stop marker must be in the error chain, got: {msg}"
+        );
+        assert!(
+            msg.contains("may still be running unsupervised"),
+            "operator text must say the task may still be probing, got: {msg}"
+        );
+        assert!(
+            !msg.contains(SQLMAP_NOT_INJECTABLE_PREFIX),
+            "must not look like a clean not-injectable, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_status_also_stops_server_side_sqlmap_task() {
+        // Mid-loop "else bail" on malformed/unexpected status is the other
+        // give-up path — cleanup must run there too, not only on exhaustion.
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/task/new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "taskid": "task-weird"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/scan/.+/start$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "engineid": 12
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "status": "exploded"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/stop$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success": true
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/scan/.+/data$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let host = "localhost:8088";
+        let token = token_for(vec![host, "localhost"], true);
+        let http = Client::new();
+        let mut api = api_for(&mock);
+        api.max_poll_attempts = 5;
+        api.poll_interval = Duration::from_millis(1);
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("unexpected status must give up");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "must surface as unreachable, got: {msg}"
+        );
+        assert!(
+            msg.contains("unexpected sqlmap status"),
+            "must name the malformed-status bail, got: {msg}"
+        );
+        // MockServer drop asserts /stop was called.
     }
 
     #[tokio::test]
