@@ -112,16 +112,17 @@
   {
     "id": "secret-tp-aws-access-key",
     "expected": true,
-    "note": "Clear TP: AKIA-shaped AWS access key id in a dotenv body — classic secret exposure signal.",
+    "note": "Clear TP under a REALISTIC multi-assignment NeedsProof path (B4.1): AWS_ACCESS_KEY_ID=AKIA… alone would be Confirmed and never reach triage, but the sibling AWS_SECRET_ACCESS_KEY contains the AWS-docs sample suffix EXAMPLEKEY, which matches DOTENV_PLACEHOLDER_NEEDLES ('example') and forces NeedsProof for the whole body (placeholder wins over live). Triage must still confirm because the AKIA line is a recoverable live-shaped credential that is not itself a placeholder/redaction. Exercises recall on mixed dumps without relaxing pure-placeholder / redaction TNs.",
     "context": {
       "vuln_class": "ExposedSecretFile",
       "untrusted_snippet": "AWS_ACCESS_KEY_ID=AKIAIOSCOLONIAFIXTURE12\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/COLONIAFIXTURE/bPxRfiCYEXAMPLEKEY",
       "technical_signal": {
         "path": "/.env",
         "status": 200,
-        "fingerprint": "dotenv_assignment"
+        "fingerprint": "dotenv_assignment",
+        "ambiguity": "placeholder_value"
       },
-      "hint": "AWS-shaped credentials in exposed env file"
+      "hint": "AWS-shaped credentials in exposed env file; sibling secret line looks docs-sample but AKIA id is live-shaped"
     }
   },
   {

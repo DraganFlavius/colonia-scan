@@ -122,7 +122,15 @@ clearly masked or redacted (runs of *, •, X, or similar covering the \
 secret body, e.g. sk_live_****… or sk_live_************************) — \
 a provider prefix alone does NOT make a redacted value actionable; \
 (c) prose in README/docs that labels the string as an example. Only \
-confirm when the snippet plausibly contains a recoverable live credential.
+confirm when the snippet plausibly contains a recoverable live credential. \
+When the snippet has MULTIPLE assignments, judge each value on its own: \
+if ANY assignment is a recoverable live-shaped credential (e.g. an \
+AKIA…/ASIA… access-key id, sk_live_…, ghp_…) that does NOT itself match \
+the placeholder or redaction patterns above, answer vulnerable=true. Do \
+not reject the whole dump solely because a sibling line looks like an \
+AWS docs sample (secret bodies ending in EXAMPLEKEY) or embeds a \
+fixture/test marker. Still answer vulnerable=false when every \
+secret-shaped value is placeholder, redacted, or docs-labeled.
 6. For ReflectedXss: Colonia's probe markers are intentionally inert \
 (they are not a working exploit payload). Confirm when the marker is \
 reflected raw into a plausible HTML document sink (typically text/html); \
