@@ -116,12 +116,18 @@ struct IssueScopeArgs {
     /// `colonia_cli::issue_scope`'s doc comment for why this exists.
     #[arg(long = "extra-domain")]
     extra_domain: Vec<String>,
-    /// Explicitly set `active_exploitation_authorized=true` on the issued
-    /// token. Required before Colonia may drive active tools (e.g. sqlmap
-    /// for SqlInjection). Off by default — must not be grantable by
-    /// accident. Scanning a domain and actively exploiting a confirmed
-    /// vulnerability are not the same permission.
-    #[arg(long = "allow-active-exploitation")]
+    /// ELEVATED PERMISSION (distinct from authorizing a domain scan): sets
+    /// the signed `active_exploitation_authorized=true` bit on the issued
+    /// token. Required before Colonia may drive active tools such as sqlmap
+    /// for `SqlInjection`. Off by default — must never be grantable by
+    /// accident. Domain scope (`--domain` / `--extra-domain`) alone is not
+    /// enough for active exploitation.
+    #[arg(
+        long = "allow-active-exploitation",
+        help = "ELEVATED PERMISSION: set active_exploitation_authorized=true \
+                (required for sqlmap / SqlInjection). Distinct from --domain \
+                scan scope. Off by default."
+    )]
     allow_active_exploitation: bool,
 }
 
@@ -329,9 +335,11 @@ fn issue_scope_command(args: IssueScopeArgs) -> ExitCode {
                 format!(", {extra_domains:?}", extra_domains = args.extra_domain)
             };
             let active = if args.allow_active_exploitation {
-                ", active_exploitation_authorized=true"
+                ", active_exploitation_authorized=true (ELEVATED: active \
+                 tools such as sqlmap for SqlInjection are authorized)"
             } else {
-                ""
+                ", active_exploitation_authorized=false (domain scan only; \
+                 active exploitation still refused)"
             };
             println!(
                 "PASS: wrote a scope token authorizing {domain:?}, {wildcard:?}{extras}{active} to {out}",
