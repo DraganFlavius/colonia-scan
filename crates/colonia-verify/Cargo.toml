@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "Standalone, minimal-dependency re-verifier for colonia-prover's signed artifacts. Touches only SignedArtifact from colonia-common in its production logic, so a third party auditing the signing scheme has as little else to trust as possible."
 
 [[bin]]

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "Shared types for the Colonia pipeline: scope tokens, findings, proof/artifact types, recon/validator trait contracts, and Val B triage contracts (optional OpenAI client behind feature openai-triage)."
 
 [dependencies]

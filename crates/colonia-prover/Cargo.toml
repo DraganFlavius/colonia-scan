@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, a read-only subdomain-takeover re-confirmation, Milestone 2/3 single-exchange proofs, or an active-exploitation sqlmap gate for SqlInjection."
 
 [dependencies]

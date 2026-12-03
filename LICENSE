@@ -1,0 +1,36 @@
+Colonia — Proprietary License
+
+Copyright (c) 2026 Dragan Flavius. All rights reserved.
+
+This software, including its source code, documentation, test fixtures and
+build tooling (the "Software"), is proprietary and confidential. It is made
+available only to people who have received it directly from the copyright
+holder, and only for the purpose the copyright holder agreed with them in
+writing.
+
+No license is granted, expressly or by implication, except by a separate
+written agreement signed by the copyright holder. Without such an agreement
+you may not:
+
+  1. use, run, or evaluate the Software;
+  2. copy, modify, or create derivative works of the Software;
+  3. distribute, publish, sublicense, sell, lease, or host the Software, or
+     offer it or its output as a service to third parties;
+  4. remove, weaken, or bypass any scope, authorization, or signature check
+     in the Software; or
+  5. remove or alter this notice.
+
+Authorized testing only. The Software performs security testing. Nothing in
+this license, and no copy of the Software, authorizes you to test any system.
+You must only point the Software at systems you own or have documented,
+explicit, written authorization to test.
+
+Third-party components. The Software depends on third-party open-source
+libraries, which remain under their own licenses. This notice does not change
+those licenses.
+
+No warranty. The Software is provided "as is", without warranty of any kind,
+express or implied, including warranties of merchantability, fitness for a
+particular purpose, and non-infringement. In no event is the copyright holder
+liable for any claim, damages, or other liability arising from the Software or
+its use.

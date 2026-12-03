@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "Turns colonia-recon output into candidate findings for Colonia: takeover confirmation, exposed-.git detection, response-hygiene, known-path, DNS-hygiene, TLS-health, unauthenticated-service, reflected-XSS, SSTI, and version-banner fingerprint checks."
 
 [dependencies]
