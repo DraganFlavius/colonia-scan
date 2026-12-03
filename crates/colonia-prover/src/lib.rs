@@ -366,9 +366,9 @@ pub async fn prove_sign_and_write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::{Duration, Timestamp};
     use colonia_common::validator_contract::Confidence;
     use sha2::Digest;
     use std::io::Read;
@@ -376,7 +376,7 @@ mod tests {
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
@@ -397,7 +397,7 @@ mod tests {
                 target: host.to_string(),
                 vuln_class: VulnClass::SubdomainTakeover,
                 severity: Severity::High,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: None,
                     raw_response: None,
@@ -421,7 +421,7 @@ mod tests {
             target: "git-exposed.colonia.test".to_string(),
             vuln_class: VulnClass::ExposedGit,
             severity: Severity::Critical,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence::default(),
         };
         let proof = HttpReplayProof {
@@ -613,7 +613,7 @@ mod tests {
                 target: host.to_string(),
                 vuln_class: VulnClass::ExposedSecretFile,
                 severity: Severity::Critical,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: Some(format!("GET http://{host}{path}")),
                     raw_response: Some(body.to_string()),
@@ -781,7 +781,7 @@ mod tests {
                 target: "example.com".to_string(),
                 vuln_class: VulnClass::ExposedGit,
                 severity: Severity::Critical,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence::default(),
             },
             confidence: Confidence::NeedsProof,
@@ -915,7 +915,7 @@ mod tests {
                 target: "localhost:8081".to_string(),
                 vuln_class: VulnClass::ExposedGit,
                 severity: Severity::Critical,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence::default(),
             },
             confidence: Confidence::Confirmed,
@@ -993,7 +993,7 @@ mod tests {
                 target: "localhost:8081".to_string(),
                 vuln_class: VulnClass::ExposedGit,
                 severity: Severity::Critical,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence::default(),
             },
             &proof,

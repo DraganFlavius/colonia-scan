@@ -34,9 +34,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use regex::Regex;
 use reqwest::Client;
@@ -548,7 +548,7 @@ pub async fn check_version_fingerprint(
             target: host.to_string(),
             vuln_class: VulnClass::VulnerableSoftwareVersion,
             severity,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: Some(format!("GET {request_url}")),
                 raw_response: Some(format!("HTTP {status}\nServer: {banner}")),
@@ -582,8 +582,8 @@ mod tests {
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
-        let expires_at = issued_at + chrono::Duration::hours(1);
+        let issued_at = Timestamp::now();
+        let expires_at = issued_at + colonia_common::timestamp::Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
             issued_at,

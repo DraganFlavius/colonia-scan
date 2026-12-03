@@ -94,10 +94,10 @@ pub use version_fingerprint::{
 use std::sync::LazyLock;
 
 use anyhow::Context;
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::recon_contract::ReconResult;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence, TakeoverFingerprint};
 use regex::Regex;
 use reqwest::StatusCode;
@@ -195,7 +195,7 @@ fn build_takeover_candidate(recon: &ReconResult, fingerprint: &TakeoverFingerpri
         target: recon.host.clone(),
         vuln_class: VulnClass::SubdomainTakeover,
         severity: Severity::High,
-        discovered_at: Utc::now(),
+        discovered_at: Timestamp::now(),
         evidence: Evidence {
             raw_request: None,
             raw_response: None,
@@ -265,7 +265,7 @@ pub async fn check_exposed_git(
         target: host.to_string(),
         vuln_class: VulnClass::ExposedGit,
         severity: Severity::Critical,
-        discovered_at: Utc::now(),
+        discovered_at: Timestamp::now(),
         evidence: Evidence {
             raw_request: Some(format!("GET {head_url}")),
             raw_response: Some(head_body),
@@ -303,15 +303,15 @@ async fn fetch_git_config_signal(host: &str, http: &reqwest::Client) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
     use std::net::IpAddr;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),

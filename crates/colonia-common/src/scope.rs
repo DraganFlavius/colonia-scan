@@ -22,7 +22,7 @@
 //! [`ScopeToken::verify_signature`] does that, and [`assert_in_scope`]
 //! always calls it for you first.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use ed25519_dalek::{Signature, SignatureError, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -51,8 +51,8 @@ use thiserror::Error;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopeToken {
     pub domains: Vec<String>,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     /// When `true`, the issuer explicitly authorized **active exploitation**
     /// (e.g. sqlmap against a confirmed SQLi), not merely passive scanning.
     /// Signed. Defaults to `false`.
@@ -78,8 +78,8 @@ pub enum ScopeError {
     MalformedIssuerKey,
     #[error("scope token expired at {expires_at} (checked at {now})")]
     Expired {
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     },
     #[error(
         "target host '{target_host}' is not covered by any domain authorized by this scope token"
@@ -103,15 +103,15 @@ impl ScopeToken {
     /// verification will (correctly) fail.
     fn signing_bytes(
         domains: &[String],
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
         active_exploitation_authorized: bool,
     ) -> Vec<u8> {
         #[derive(Serialize)]
         struct SignedPayload<'a> {
             domains: &'a [String],
-            issued_at: DateTime<Utc>,
-            expires_at: DateTime<Utc>,
+            issued_at: Timestamp,
+            expires_at: Timestamp,
             active_exploitation_authorized: bool,
         }
         serde_json::to_vec(&SignedPayload {
@@ -133,8 +133,8 @@ impl ScopeToken {
     /// intentionally grants active-exploitation permission.
     pub fn sign_new(
         domains: Vec<String>,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
         signing_key: &SigningKey,
     ) -> Self {
         Self::sign_new_with_active_exploitation(domains, issued_at, expires_at, false, signing_key)
@@ -146,8 +146,8 @@ impl ScopeToken {
     /// intentionally granted.
     pub fn sign_new_with_active_exploitation(
         domains: Vec<String>,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
         active_exploitation_authorized: bool,
         signing_key: &SigningKey,
     ) -> Self {
@@ -195,7 +195,7 @@ impl ScopeToken {
     /// True if `now` is at or after `expires_at`. The boundary instant
     /// itself counts as expired: a token is valid for `now < expires_at`,
     /// not `now <= expires_at`.
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         now >= self.expires_at
     }
 }
@@ -228,7 +228,7 @@ impl ScopeToken {
 pub fn assert_in_scope(token: &ScopeToken, target_host: &str) -> Result<(), ScopeError> {
     token.verify_signature()?;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     if token.is_expired(now) {
         return Err(ScopeError::Expired {
             expires_at: token.expires_at,
@@ -327,11 +327,11 @@ pub fn generate_dev_keypair() -> SigningKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use crate::timestamp::Duration;
 
     fn token_for(domains: Vec<&str>) -> (SigningKey, ScopeToken) {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         let token = ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn active_exploitation_authorized_token_passes_separate_guard() {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         let token = ScopeToken::sign_new_with_active_exploitation(
             vec!["example.com".to_string()],
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn missing_active_exploitation_field_deserializes_as_false() {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         let token = ScopeToken::sign_new(
             vec!["example.com".to_string()],
@@ -438,8 +438,8 @@ mod tests {
     #[test]
     fn expired_token_is_rejected() {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now() - Duration::hours(2);
-        let expires_at = Utc::now() - Duration::hours(1);
+        let issued_at = Timestamp::now() - Duration::hours(2);
+        let expires_at = Timestamp::now() - Duration::hours(1);
         let token = ScopeToken::sign_new(
             vec!["example.com".to_string()],
             issued_at,
@@ -466,5 +466,92 @@ mod tests {
         token.domains.push("evil.com".to_string());
         let err = assert_in_scope(&token, "evil.com").unwrap_err();
         assert!(matches!(err, ScopeError::InvalidSignature(_)));
+    }
+
+    // ---- Wire-format compatibility across the chrono -> time migration ----
+    //
+    // These two tokens were produced by the *pre-migration* implementation
+    // (chrono `DateTime<Utc>`) with a fixed key (seed `[7; 32]`). Ed25519 is
+    // deterministic, so both directions are checkable: the old signatures must
+    // still verify, and signing the same inputs today must reproduce the old
+    // JSON byte for byte. If either test fails, every previously issued
+    // `ScopeToken` has just been invalidated.
+
+    /// Fractional-second timestamps (9 and 3 digits), active exploitation on.
+    const PRE_MIGRATION_TOKEN_FRACTIONAL: &str = r#"{"domains":["example.com","*.example.com"],"issued_at":"2023-11-14T22:13:20.123456789Z","expires_at":"2023-11-14T23:13:20.500Z","active_exploitation_authorized":true,"issuer_pubkey":[234,74,108,99,226,156,82,10,190,245,80,123,19,46,197,249,149,71,118,174,190,190,123,146,66,30,234,105,20,70,210,44],"signature":[102,23,229,36,66,57,51,191,137,120,70,180,141,65,214,87,112,66,129,79,7,161,41,114,67,88,25,10,107,40,124,192,80,95,38,90,128,28,159,224,149,233,204,175,182,16,43,44,5,217,236,197,94,193,177,241,20,230,87,116,210,3,119,5]}"#;
+    /// Whole-second timestamps, active exploitation off.
+    const PRE_MIGRATION_TOKEN_WHOLE: &str = r#"{"domains":["example.org"],"issued_at":"2023-11-14T22:13:20Z","expires_at":"2023-11-14T23:13:20Z","active_exploitation_authorized":false,"issuer_pubkey":[234,74,108,99,226,156,82,10,190,245,80,123,19,46,197,249,149,71,118,174,190,190,123,146,66,30,234,105,20,70,210,44],"signature":[12,142,99,254,195,85,39,76,145,226,236,243,29,89,177,82,87,166,125,54,158,83,138,76,117,26,191,214,114,139,145,144,126,203,2,167,35,76,35,239,55,19,162,55,83,62,221,112,212,50,3,61,2,241,53,90,192,134,108,45,202,177,141,3]}"#;
+
+    fn fixed_key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    fn at(secs: i64, nanos: i64) -> Timestamp {
+        Timestamp::from_unix_timestamp(secs).unwrap() + Duration::nanoseconds(nanos)
+    }
+
+    #[test]
+    fn tokens_signed_before_the_migration_still_verify() {
+        for json in [PRE_MIGRATION_TOKEN_FRACTIONAL, PRE_MIGRATION_TOKEN_WHOLE] {
+            let token: ScopeToken = serde_json::from_str(json).unwrap();
+            token
+                .verify_signature()
+                .expect("a token signed by the chrono-based implementation must still verify");
+        }
+        let t: ScopeToken = serde_json::from_str(PRE_MIGRATION_TOKEN_FRACTIONAL).unwrap();
+        assert_eq!(t.issued_at, at(1_700_000_000, 123_456_789));
+        assert_eq!(t.expires_at, at(1_700_003_600, 500_000_000));
+        assert!(t.active_exploitation_authorized);
+    }
+
+    #[test]
+    fn signing_today_reproduces_pre_migration_tokens_exactly() {
+        let fractional = ScopeToken::sign_new_with_active_exploitation(
+            vec!["example.com".into(), "*.example.com".into()],
+            at(1_700_000_000, 123_456_789),
+            at(1_700_003_600, 500_000_000),
+            true,
+            &fixed_key(),
+        );
+        assert_eq!(
+            serde_json::to_string(&fractional).unwrap(),
+            PRE_MIGRATION_TOKEN_FRACTIONAL
+        );
+        let whole = ScopeToken::sign_new(
+            vec!["example.org".into()],
+            at(1_700_000_000, 0),
+            at(1_700_003_600, 0),
+            &fixed_key(),
+        );
+        assert_eq!(
+            serde_json::to_string(&whole).unwrap(),
+            PRE_MIGRATION_TOKEN_WHOLE
+        );
+    }
+
+    #[test]
+    fn pre_migration_token_is_still_tamper_evident() {
+        // One nanosecond of drift in a signed timestamp must break it.
+        let mut token: ScopeToken = serde_json::from_str(PRE_MIGRATION_TOKEN_FRACTIONAL).unwrap();
+        token.expires_at = token.expires_at + Duration::nanoseconds(1);
+        assert!(matches!(
+            token.verify_signature(),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+        // And so must flipping the signed active-exploitation flag.
+        let mut token: ScopeToken = serde_json::from_str(PRE_MIGRATION_TOKEN_WHOLE).unwrap();
+        token.active_exploitation_authorized = true;
+        assert!(matches!(
+            token.verify_signature(),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn expiry_boundary_is_exclusive_after_migration() {
+        let (_key, token) = token_for(vec!["example.com"]);
+        assert!(!token.is_expired(token.expires_at - Duration::nanoseconds(1)));
+        assert!(token.is_expired(token.expires_at));
+        assert!(token.is_expired(token.expires_at + Duration::nanoseconds(1)));
     }
 }

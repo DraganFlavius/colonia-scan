@@ -12,10 +12,10 @@
 //! transfer is a deliberate future-milestone item, not a silent omission
 //! from this checker.
 
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use uuid::Uuid;
 
@@ -196,7 +196,7 @@ fn dns_candidate(
             target: domain.to_string(),
             vuln_class: VulnClass::WeakDnsHygiene,
             severity,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: Some(format!("TXT lookup for DNS hygiene ({reason})")),
                 raw_response: raw_response.map(str::to_string),
@@ -210,13 +210,13 @@ fn dns_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::recon_contract::FakeDnsResolve;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),

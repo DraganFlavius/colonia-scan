@@ -30,6 +30,7 @@ pub mod proof;
 pub mod recon_contract;
 pub mod scope;
 pub mod sqlmap_contract;
+pub mod timestamp;
 pub mod triage_contract;
 pub mod triage_eval;
 pub mod validator_contract;

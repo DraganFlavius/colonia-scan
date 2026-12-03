@@ -27,9 +27,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -162,7 +162,7 @@ pub async fn check_unauthenticated_service(
             target: format!("{host}:{port}"),
             vuln_class: VulnClass::UnauthenticatedNetworkService,
             severity: Severity::Critical,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: Some(format!(
                     "read-only {} probe to {host}:{port} ({})",
@@ -282,13 +282,13 @@ fn build_mongo_hello_op_msg() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
     use tokio::net::TcpListener;
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),

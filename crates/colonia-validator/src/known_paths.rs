@@ -8,9 +8,9 @@
 //! [`crate::check_takeover`]. A generic 200/404 alone never produces a
 //! candidate.
 
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence, PathFingerprint};
 use reqwest::Client;
 use uuid::Uuid;
@@ -114,7 +114,7 @@ pub async fn check_known_paths(
                 target: host.to_string(),
                 vuln_class: fp.vuln_class,
                 severity: fp.severity,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: Some(format!("GET {url}")),
                     raw_response: Some(truncate_for_evidence(&body_for_evidence)),
@@ -141,15 +141,15 @@ fn truncate_for_evidence(body: &str) -> String {
 mod tests {
     use super::*;
     use crate::path_fingerprints::DEFAULT_PATH_FINGERPRINTS;
-    use chrono::Duration;
     use colonia_common::finding::VulnClass;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),

@@ -51,9 +51,9 @@
 //! [`crate::injection_params::COMMON_INJECTION_PARAM_NAMES`] — shared with
 //! [`crate::ssti`], not duplicated here.
 
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::triage_contract::TriageContext;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use reqwest::Client;
@@ -221,7 +221,7 @@ pub async fn check_reflected_xss(
                     target: host.to_string(),
                     vuln_class: VulnClass::ReflectedXss,
                     severity: Severity::High,
-                    discovered_at: Utc::now(),
+                    discovered_at: Timestamp::now(),
                     evidence: Evidence {
                         raw_request: Some(format!("GET {request_url}")),
                         raw_response: Some(truncate_for_evidence(&body)),
@@ -287,8 +287,8 @@ fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
     use colonia_common::triage_contract::TriageContext;
     use reqwest::header::HeaderValue;
     use wiremock::matchers::{method, path};
@@ -304,7 +304,7 @@ mod tests {
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),

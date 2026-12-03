@@ -21,9 +21,9 @@
 //! SQLi fixture routes from Prompt C1) plus `/` and `/search` for parity
 //! with the other Milestone 3 surfaces — not a crawler.
 
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use reqwest::Client;
 use serde_json::json;
@@ -121,7 +121,7 @@ pub async fn check_sql_injection_candidates(
                     target: host.to_string(),
                     vuln_class: VulnClass::SqlInjection,
                     severity: Severity::High,
-                    discovered_at: Utc::now(),
+                    discovered_at: Timestamp::now(),
                     evidence: Evidence {
                         raw_request: Some(format!("GET {target_url}")),
                         raw_response: None,
@@ -149,12 +149,12 @@ async fn fetch_status_body(http: &Client, url: &str) -> anyhow::Result<(u16, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
     use colonia_common::scope::{ScopeToken, generate_dev_keypair};
+    use colonia_common::timestamp::{Duration, Timestamp};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
