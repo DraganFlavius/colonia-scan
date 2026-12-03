@@ -422,7 +422,9 @@ mod tests {
     fn arithmetic_and_ordering() {
         let t = ts(1_700_000_000, 0);
         let later = t + Duration::hours(1);
-        assert!(later > t && t < later && t <= t);
+        assert!(later > t);
+        assert!(t < later);
+        assert_eq!(t.cmp(&t), std::cmp::Ordering::Equal);
         assert_eq!((later - t).whole_seconds(), 3600);
         assert_eq!(later - Duration::hours(1), t);
         assert_eq!((t + Duration::days(7) - t).whole_days(), 7);
