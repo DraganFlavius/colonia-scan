@@ -160,11 +160,18 @@ async fn run_command(args: RunArgs) -> ExitCode {
         }
     };
 
-    let http = reqwest::Client::builder()
+    // `http` talks to scan targets, so its redirects are held to the scope
+    // token: an in-scope host must not be able to send the scanner to a host
+    // that was never authorized (see colonia_validator::scoped_client).
+    let http = colonia_validator::scoped_client(&token, std::time::Duration::from_secs(10))
+        .expect("reqwest client");
+    // crt.sh and the OpenAI API are fixed third-party services, not scan
+    // targets, so they get an ordinary client.
+    let service_http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .expect("reqwest client");
-    let recon = match colonia_recon::Recon::with_system_resolver(http.clone()) {
+    let recon = match colonia_recon::Recon::with_system_resolver(service_http.clone()) {
         Ok(recon) => recon,
         Err(err) => {
             eprintln!("FAIL: could not construct the system DNS resolver: {err:#}");
@@ -195,7 +202,7 @@ async fn run_command(args: RunArgs) -> ExitCode {
     // otherwise pass None and NeedsProof fails closed (Confirmed unchanged).
     // SqlInjection NeedsProof skips TriageEngine and uses sqlmap + active
     // exploitation auth instead.
-    let triage_engine = match OpenAiTriageEngine::from_env(http.clone()) {
+    let triage_engine = match OpenAiTriageEngine::from_env(service_http.clone()) {
         Ok(engine) => {
             tracing::info!(
                 "Val B TriageEngine: OpenAI ({ENV_OPENAI_API_KEY} present); \

@@ -84,6 +84,22 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
 
 ### Security
 
+- **Scope bypass through HTTP redirects, fixed.** A probe checked the host it
+  was about to contact against the `ScopeToken`, but the HTTP client then
+  followed up to ten redirects on its own, so an in-scope host answering
+  `302 Location: http://elsewhere/` made `colonia run` send a request to a host
+  the token never covered (an out-of-scope third party, or an internal
+  address). Target-facing requests now use `colonia_validator::scoped_client`
+  and `colonia-verify --replay` uses `colonia_verify::replay_client`: every
+  redirect hop is checked against the token (signature, expiry, `host[:port]`),
+  a hop outside it is not followed and the 3xx is returned as it is, and loops
+  stop after 10 hops. Redirects within scope still work. crt.sh and the OpenAI
+  API are fixed third-party services, not scan targets, and keep an ordinary
+  client.
+- `colonia-verify --replay` no longer reports an empty live response body
+  (a 204, a bare redirect) as matching the recorded evidence: an empty string
+  is a substring of everything, so it always counted as a match. It is now
+  reported as drift.
 - Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
   on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
   `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1

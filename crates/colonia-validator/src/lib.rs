@@ -52,6 +52,7 @@ mod known_paths;
 mod path_fingerprints;
 mod reflected_xss;
 pub mod response_hygiene;
+pub mod scoped_client;
 mod sql_injection;
 mod ssti;
 mod tls_health;
@@ -74,6 +75,7 @@ pub use response_hygiene::{
     check_open_redirect, check_response_hygiene, check_security_headers,
     cors_reflected_origin_with_credentials, open_redirect_probe_url,
 };
+pub use scoped_client::{MAX_REDIRECTS, scoped_client, scoped_redirect_policy};
 pub use sql_injection::check_sql_injection_candidates;
 pub use ssti::{
     check_ssti, evaluated_at_injection_point, unevaluated_marker_echoed, wrap_arithmetic_marker,
