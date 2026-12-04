@@ -56,6 +56,13 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   workflow that builds Linux, macOS and Windows binaries and publishes a
   draft release with `SHA256SUMS` and CycloneDX SBOMs, and deterministic
   archive packaging in `scripts/release.py` with its own unit tests.
+- Property tests for the parsers of untrusted input (`proptest`, dev-only,
+  `std` feature only): `ScopeToken` deserialization and verification
+  (including "corrupting a signed token never verifies with different
+  contents"), `SignedArtifact`, `RawExchangeProof` framing, `Timestamp`,
+  the `colonia-verify` loaders and `--replay` evidence parsing, and the
+  `.git` object parsers in `colonia-prover`. These are randomized and
+  shrinking, not coverage-guided fuzzing.
 
 ### Changed
 
@@ -122,3 +129,13 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   commit SHA (the release workflow already was), the workflow token is
   read-only by default, and Dependabot proposes the pin updates weekly so they
   do not go stale.
+- `assert_in_scope` now accepts only a plain hostname (or IPv4 address),
+  optionally with `:port`. Before, a wildcard entry such as `*.example.com`
+  matched any string that ended with `.example.com`, so
+  `attacker.net/.example.com` (or `x@y.example.com`, `%.example.com`, a
+  string with whitespace, an empty label) counted as in scope, and the
+  scanners interpolate the host they were just cleared for into
+  `http://{host}...`. `colonia issue-scope` always issues a wildcard entry, so
+  every token it produces was affected. URL syntax, whitespace, control
+  characters, brackets, non-ASCII text, empty labels and IPv6 literals are now
+  refused as out of scope. Found by the property tests listed under "Added".

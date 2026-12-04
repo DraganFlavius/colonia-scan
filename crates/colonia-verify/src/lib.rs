@@ -1166,4 +1166,159 @@ GET http://the-only-real-one/ HTTP/1.1";
             .unwrap()
             .block_on(fut)
     }
+    // ---- property tests: everything below reads attacker-controlled input ----
+    //
+    // Not coverage-guided fuzzing: many random and structure-aware inputs per
+    // run, shrunk to a minimal case on failure. Each target must never panic,
+    // and the security-relevant ones assert an invariant, not just survival.
+
+    use proptest::prelude::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Arbitrary text never panics the GET-line scan, and every URL it
+        /// yields really sits in a `GET <url> HTTP/1.1` line of the input:
+        /// nothing is invented and no other method is ever extracted.
+        #[test]
+        fn extract_get_urls_never_panics_and_only_returns_real_get_lines(text in any::<String>()) {
+            for url in extract_get_urls(&text) {
+                let needle = format!("GET {url} HTTP/1.1");
+                prop_assert!(text.contains(&needle), "{url:?} is not from a GET line");
+            }
+        }
+
+        /// Structure-aware: request-shaped lines with hostile URLs, mixed with
+        /// other methods that must never be extracted.
+        #[test]
+        fn extract_get_urls_ignores_every_non_get_line(
+            method in "(POST|PUT|DELETE|PATCH|HEAD|OPTIONS|get|Get)",
+            url in "[ -~]{0,40}",
+            prefix in r"(\[[0-9]{1,3}\] )?",
+        ) {
+            let line = format!("{prefix}{method} {url} HTTP/1.1");
+            prop_assert!(extract_get_urls(&line).is_empty(), "extracted from {line:?}");
+        }
+
+        #[test]
+        fn strip_bracketed_index_prefix_never_panics(line in any::<String>()) {
+            let stripped = strip_bracketed_index_prefix(&line);
+            prop_assert!(line.ends_with(stripped));
+        }
+
+        /// Arbitrary text never panics the URL authority extraction.
+        #[test]
+        fn url_authority_never_panics(text in any::<String>()) {
+            let _ = url_authority(&text);
+        }
+
+        /// The authority is exactly `host[:port]` of the URL as the HTTP client
+        /// itself parses it (same `url` crate), lower-cased, with default
+        /// ports dropped: the string handed to the scope check is the host the
+        /// request will really go to.
+        #[test]
+        fn url_authority_is_the_host_the_request_goes_to(
+            host in r"[a-z][a-z0-9-]{0,10}(\.[a-z][a-z0-9-]{0,10}){0,3}",
+            port in proptest::option::of(1u16..=65535),
+            path in r"(/[a-zA-Z0-9._~-]{0,10}){0,3}",
+        ) {
+            prop_assume!(port != Some(80));
+            let url = match port {
+                Some(port) => format!("http://{host}:{port}{path}"),
+                None => format!("http://{host}{path}"),
+            };
+            let expected = match port {
+                Some(port) => format!("{host}:{port}"),
+                None => host.clone(),
+            };
+            prop_assert_eq!(url_authority(&url).unwrap(), expected);
+        }
+
+        /// Userinfo and backslash tricks must not change which host is scoped.
+        /// With userinfo the host is what follows `@`; with a backslash (which
+        /// a special-scheme URL treats as `/`) the host is what precedes it.
+        /// Either way the scoped authority is where the request really goes,
+        /// because this is the same `url` parser the HTTP client uses.
+        #[test]
+        fn url_authority_follows_userinfo_and_backslash_like_the_client(
+            user in "[a-z]{1,8}",
+            real in "[a-z]{1,8}\\.example",
+        ) {
+            prop_assert_eq!(
+                url_authority(&format!("http://{user}@{real}/x")).unwrap(),
+                real.clone()
+            );
+            prop_assert_eq!(
+                url_authority(&format!("http://{user}.attacker\\@{real}/x")).unwrap(),
+                format!("{user}.attacker")
+            );
+        }
+    }
+
+    proptest! {
+        // File-system backed: fewer cases.
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// Arbitrary bytes in a `--scope-token` file never panic the loader.
+        #[test]
+        fn load_scope_token_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
+            let dir = unique_temp_dir("prop-token");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("token.json");
+            std::fs::write(&path, &bytes).unwrap();
+            let _ = load_scope_token(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Arbitrary bytes in any of the three input files never panic the
+        /// verifier, and never produce a verified artifact.
+        #[test]
+        fn verify_artifact_never_panics_and_never_passes_on_garbage(
+            artifact in proptest::collection::vec(any::<u8>(), 0..1024),
+            signature in proptest::collection::vec(any::<u8>(), 0..200),
+            pubkey in proptest::collection::vec(any::<u8>(), 0..100),
+        ) {
+            let dir = unique_temp_dir("prop-verify");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (a, s, k) = (dir.join("a.json"), dir.join("a.sig"), dir.join("k.pub"));
+            std::fs::write(&a, &artifact).unwrap();
+            std::fs::write(&s, &signature).unwrap();
+            std::fs::write(&k, &pubkey).unwrap();
+            let result = verify_artifact(&a, &s, &k);
+            let _ = std::fs::remove_dir_all(&dir);
+            prop_assert!(result.is_err());
+        }
+
+        /// `--replay` on arbitrary evidence, with a token that authorizes
+        /// nothing the evidence can name, never panics and never succeeds:
+        /// hostile evidence cannot make it issue a request or report a pass.
+        #[test]
+        fn replay_refuses_arbitrary_evidence_outside_the_token(
+            request in r"(\[[0-9]{1,3}\] )?GET [ -~]{0,60} HTTP/1\.1(\n(\[[0-9]{1,3}\] )?GET [ -~]{0,60} HTTP/1\.1){0,3}",
+            response in any::<String>(),
+            raw in proptest::collection::vec(any::<u8>(), 0..256),
+            structured in any::<bool>(),
+        ) {
+            let mut artifact =
+                SignedArtifact::sign(sample_finding(), &sample_proof(), &generate_dev_keypair());
+            artifact.proof_evidence = if structured {
+                let mut e = request.into_bytes();
+                e.push(0);
+                e.extend_from_slice(response.as_bytes());
+                e
+            } else {
+                raw
+            };
+            let token = token_for(vec!["authorized.invalid"]);
+            let result = runtime().block_on(replay(&artifact, &reqwest::Client::new(), &token));
+            prop_assert!(result.is_err());
+        }
+    }
 }

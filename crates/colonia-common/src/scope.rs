@@ -215,6 +215,11 @@ impl ScopeToken {
 ///    `a.b.example.com`, but **not** `example.com` itself — list the apex
 ///    domain separately if you mean to authorize it too.
 ///
+/// `target_host` must be a plain hostname or IPv4 address, optionally with
+/// `:port`. Anything else (URL syntax, whitespace, brackets, non-ASCII text,
+/// an IPv6 literal) is refused as out of scope, even if it ends with an
+/// authorized suffix.
+///
 /// This guard does **not** authorize active exploitation. Call
 /// [`assert_active_exploitation_authorized`] separately before any such
 /// action.
@@ -237,6 +242,16 @@ pub fn assert_in_scope(token: &ScopeToken, target_host: &str) -> Result<(), Scop
     }
 
     let normalized_target = normalize_host(target_host);
+    // Fail closed on anything that is not a plain `host` or `host:port`. The
+    // suffix rule below would otherwise accept `attacker.net/.example.com`
+    // against `*.example.com`, and every caller interpolates the host it was
+    // just cleared for straight into `http://{host}...`, so that string would
+    // send the request to `attacker.net`.
+    if !is_plain_authority(&normalized_target) {
+        return Err(ScopeError::OutOfScope {
+            target_host: normalized_target,
+        });
+    }
     let in_scope = token
         .domains
         .iter()
@@ -307,6 +322,33 @@ fn host_matches(domain: &str, target_host: &str) -> bool {
         Some(suffix) => is_strict_subdomain(target_host, suffix),
         None => target_host == domain,
     }
+}
+
+/// True if `authority` is a plain hostname (or IPv4 address), optionally
+/// followed by `:port`: ASCII letters, digits, `.`, `-` and `_` in the name
+/// and 1 to 5 digits in the port, every dot-separated label non-empty. Nothing
+/// else is a host: not URL syntax
+/// (`/ ? # @ \\ %`), not whitespace or control characters, not brackets, not
+/// non-ASCII text. IPv6 literals are refused too (fail closed); no scope entry
+/// in this workspace names one.
+fn is_plain_authority(authority: &str) -> bool {
+    let (name, port) = match authority.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Every label non-empty: no leading dot, no `..`. (A trailing root dot was
+    // already stripped by `normalize_host`.)
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
 }
 
 /// True if `host` is a strict subdomain of `suffix` — i.e. `host` ends with
@@ -435,6 +477,59 @@ mod tests {
         assert!(assert_in_scope(&token, "example.com").is_ok());
         assert!(assert_in_scope(&token, "EXAMPLE.COM").is_ok());
         assert!(assert_in_scope(&token, "example.com.").is_ok());
+    }
+
+    #[test]
+    fn a_suffix_match_cannot_smuggle_url_syntax_past_a_wildcard() {
+        let (_key, token) = token_for(vec!["*.example.com"]);
+        for host in [
+            "attacker.net/.example.com",
+            "attacker.net?.example.com",
+            "attacker.net#.example.com",
+            "user@attacker.net/.example.com",
+            "attacker.net\\.example.com",
+            "attacker.net%2f.example.com",
+            "%.example.com",
+            ".example.com",
+            "a..example.com",
+            "a b.example.com",
+            "a\tb.example.com",
+            "a\nb.example.com",
+            "[::1].example.com",
+            "bücher.example.com",
+        ] {
+            assert!(
+                matches!(
+                    assert_in_scope(&token, host),
+                    Err(ScopeError::OutOfScope { .. })
+                ),
+                "{host:?} must be out of scope"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_hosts_and_host_port_pairs_still_match() {
+        let (_key, token) = token_for(vec!["*.example.com", "127.0.0.1:8081", "localhost"]);
+        for host in [
+            "a.example.com",
+            "A.Example.COM.",
+            "deep.er.example.com",
+            "under_score.example.com",
+            "127.0.0.1:8081",
+            "localhost",
+        ] {
+            assert!(
+                assert_in_scope(&token, host).is_ok(),
+                "{host:?} must be in scope"
+            );
+        }
+        // A port that the token does not list is still out of scope.
+        assert!(assert_in_scope(&token, "127.0.0.1:8082").is_err());
+        // Malformed ports are refused.
+        for host in ["127.0.0.1:", "127.0.0.1:99999999", "127.0.0.1:80a", "a:b:c"] {
+            assert!(assert_in_scope(&token, host).is_err(), "{host:?}");
+        }
     }
 
     #[test]
