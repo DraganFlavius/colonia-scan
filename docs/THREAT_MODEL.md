@@ -1,7 +1,7 @@
 # Colonia threat model
 
 Status: first version, written against `main` after PR #46, with the
-fixes in PRs #47, #48 and #49 noted where they matter. Update it in the same
+fixes in PRs #47, #48, #49 and #51 noted where they matter. Update it in the same
 pull request as any change to a trust boundary, a scope rule, an
 authorization flag, a signed format, or anything that talks to the network.
 
@@ -116,6 +116,7 @@ pins it. *Open* means a gap exists today.
 | T-04 | Active exploitation without explicit permission | Scan permission and active-exploitation permission are separate signed fields. The sqlmap path calls `assert_in_scope` then `assert_active_exploitation_authorized` in both the outer entry and the inner function that talks to sqlmap, and re-checks the host of the target URL. `colonia issue-scope` needs `--allow-active-exploitation`. SQLi proof is `RawExchangeProof`, so `--replay` can never re-inject. | Mitigated |
 | T-05 | **Redirect steers the scanner out of scope.** Scope was checked once for the first request; the HTTP client then followed up to ten redirects on its own, so an in-scope host answering `302 Location: http://elsewhere/` made Colonia contact a host no check had seen (a third party, or an internal address). Proved with a wiremock PoC before the fix. | PR #48: `scoped_client` / `replay_client` check every hop against the same token (signature, expiry, `host[:port]`); an uncovered hop is not followed and the 3xx is returned; loops stop at 10 hops. Six regression tests in `colonia-validator/tests/redirect_scope.rs`, plus tests in `scope.rs` and `colonia-verify`. | Mitigated by #48 (open until merged) |
 | T-06 | **Redirect steers sqlmap out of scope.** Same class, active path: sqlmap runs with `batch`, which answers its "follow this redirect?" prompt with yes, and its HTTP stack is outside Colonia's client. | PR #49: scan-start sets `ignoreRedirects`; a test pins that key and the exact option set. Behavior against a real sqlmapapi is checked by the CI fixture job, not locally. | Mitigated by #49 (open until merged and CI-verified) |
+| T-34 | **A host string that only looks in scope.** A wildcard entry matched any string ending in `.example.com`, so `attacker.net/.example.com`, `x@y.example.com`, `%.example.com`, whitespace or an empty label counted as in scope, and scanners interpolate the host into `http://{host}...`. `colonia issue-scope` always issues a wildcard entry, so every token it produced was affected. Found by the property tests. | PR #51: `assert_in_scope` accepts only a plain hostname or IPv4 address with an optional `:port`, every label non-empty; everything else is `OutOfScope`. Unit tests and a property test pin it. | Mitigated by #51 (open until merged) |
 | T-07 | A new probe is added and forgets the scope check | Convention: every network-touching function calls `assert_in_scope` itself and does not trust its caller (see the module docs in `colonia-validator`, `colonia-prover`, `colonia-recon`). Nothing enforces this mechanically. | **Open (O-05)** |
 
 ### 5.2 Hostile target (A7, availability)
@@ -138,7 +139,7 @@ pins it. *Open* means a gap exists today.
 | T-16 | Verifying against a key that ships inside the artifact | `colonia-verify` requires `--pubkey` from outside the file and says why (`colonia-verify/src/lib.rs`). | Mitigated |
 | T-17 | A third party hand-builds an artifact so `--replay` fetches an arbitrary URL | `replay` needs a scope token and checks every extracted URL up front, all or nothing; only literal `GET <url> HTTP/1.1` lines are ever extracted, so no other method can be constructed. | Mitigated |
 | T-18 | **False `REPLAY PASS`.** An empty live body is a substring of every string, so any empty response (a 204, a bare redirect) counted as matching the recorded evidence. With redirects now stopped, an unfollowed 302 would have turned into a false pass. | PR #48: an empty live body is reported as drift. Test added. | Mitigated by #48 |
-| T-19 | Parsers of artifact and token files mishandle hostile input | `RawExchangeProof` framing checks lengths before slicing; `ScopeToken` and `SignedArtifact` go through serde. Property tests for these parsers are in the AppSec work that follows this document. | Partially mitigated (see section 7) |
+| T-19 | Parsers of artifact and token files mishandle hostile input | `RawExchangeProof` framing checks lengths before slicing; `ScopeToken` and `SignedArtifact` go through serde. PR #51 adds property tests for `ScopeToken`, `SignedArtifact`, `RawExchangeProof`, `Timestamp`, the `colonia-verify` loaders and replay parsing, and the `.git` object parsers (randomized with shrinking, not coverage-guided fuzzing). | Mitigated by #51 for the parsers covered |
 | T-20 | **Signing key exposed on disk.** `keygen` writes `issuer.key` with `std::fs::write`, so permissions follow the umask (typically world-readable on a shared machine); `load_signing_key` accepts any file. | None. Documented as a local dev tool, but `colonia run --signing-key` reads the same file. | **Open (O-06, Low to Medium)** |
 
 ### 5.4 Data handling (A5, A6)
@@ -194,10 +195,10 @@ Also worth stating plainly, with no fix proposed:
 
 ## 7. How the threats map to the next work
 
-- **O-01 and O-02** are hostile-input parsing bugs; they are the first things
-  the fuzzing and property-test work should cover, together with the
-  `ScopeToken`, `SignedArtifact`, `RawExchangeProof` and `colonia-verify`
-  replay parsers.
+- **O-01 and O-02** are hostile-input resource bugs that property tests of
+  parsers cannot find (they are about how much a parser is allowed to
+  consume, not whether it panics); they need size caps, not more tests. The
+  parsers themselves are covered by the property tests in #51.
 - **O-03, O-04, O-07** are design changes that change behavior for users;
   they should be decided, not slipped in.
 - **O-06, O-08, O-09, O-10** are small, mechanical, and safe to batch.
