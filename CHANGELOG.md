@@ -47,6 +47,10 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   into the ordinary scope check, a SQL-injection candidate checker that only
   emits `NeedsProof`, a sqlmap gate with dual guards, and CLI end-to-end
   coverage with an elevated `issue-scope` help text.
+- **Proprietary license** (#44): a `LICENSE` file at the repository root
+  ("Colonia - Proprietary License", all rights reserved, no license granted
+  without a written agreement, with an authorized-testing-only clause) and
+  `license-file` declared for the workspace and all six crates.
 - **Release engineering**: this changelog, the versioning and compatibility
   policy and release procedure in `RELEASING.md`, a tag-triggered release
   workflow that builds Linux, macOS and Windows binaries and publishes a
