@@ -65,6 +65,14 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   verifies; see "Security" below.
 - `Cargo.toml` gains a `[profile.release]` (thin LTO, one codegen unit,
   stripped symbols) used by the release workflow.
+- CI is compatible with Dependabot's action-pin updates. The three
+  `dtolnay/rust-toolchain` steps that tracked the `stable` branch now pin the
+  `master` commit with an explicit `toolchain: stable` input, which is the same
+  toolchain; a bump can no longer silently change what they install. The live
+  triage eval is skipped, with a message, only for pull requests authored by
+  `dependabot[bot]`, because GitHub withholds repository secrets from those
+  runs. Every other author, and every push to `main`, still requires
+  `OPENAI_API_KEY` and still fails without it.
 
 ### Fixed
 
