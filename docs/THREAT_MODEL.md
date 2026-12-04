@@ -1,7 +1,7 @@
 # Colonia threat model
 
 Status: first version, written against `main` after PR #46, with the
-fixes in PRs #47, #48, #49 and #51 noted where they matter. Update it in the same
+fixes in PRs #47, #48, #49, #51 and #52 noted where they matter. Update it in the same
 pull request as any change to a trust boundary, a scope rule, an
 authorization flag, a signed format, or anything that talks to the network.
 
@@ -126,8 +126,8 @@ pins it. *Open* means a gap exists today.
 | T-08 | Over-fetching from an exposed `.git` turns a proof into a repository dump | `MAX_OBJECTS_FETCHED = 20` is enforced inside `fetch_object`, not by the callers (`git_walk.rs`). | Mitigated |
 | T-09 | Raw TCP probes read unbounded data or hang | Fixed read buffer, connect and I/O timeouts, probes are read-only (PING, hello, `GET /`); evidence stores only the boolean, never the banner (`unauth_services.rs`). | Mitigated |
 | T-10 | Slow or stalled responses | One 10 s timeout on the HTTP client. | Mitigated for duration (request rate is a separate gap, see section 6) |
-| T-11 | **Decompression bomb.** `fetch_object` inflates attacker-controlled zlib data with `ZlibDecoder::new(..).read_to_end(..)` and no output cap, so a few KB from the target can allocate gigabytes and kill the scanner. | None today. | **Open (O-01, High)** |
-| T-12 | **Unbounded response bodies.** Validators, prover, recon and `colonia-verify --replay` read bodies with `.text()` / `.bytes()` and no size limit; a target (or crt.sh) can stream until memory runs out. | None today. The 10 s timeout bounds duration, not bytes. | **Open (O-02, Medium)** |
+| T-11 | **Decompression bomb.** `fetch_object` inflates attacker-controlled zlib data with `ZlibDecoder::new(..).read_to_end(..)` and no output cap, so a few KB from the target can allocate gigabytes and kill the scanner. | PR #52: inflation is capped at 4 MiB and a body at 1 MiB (refused, not truncated); tests serve a real zlib bomb and pin the boundary. | Mitigated by #52 (open until merged) |
+| T-12 | **Unbounded response bodies.** Validators, prover, recon and `colonia-verify --replay` read bodies with `.text()` / `.bytes()` and no size limit; a target (or crt.sh) can stream until memory runs out. | PR #52 bounds the `.git` walk only. Everywhere else the 10 s timeout bounds duration, not bytes. | **Partially open (O-02, Medium)** |
 | T-13 | **An in-scope name resolves to an internal address.** Whoever controls DNS for an in-scope host (or a hostile target via DNS rebinding) can make it resolve to loopback, RFC1918, link-local or a cloud metadata address; the scanner, running inside the operator's network or cloud account, then probes it. Applies to HTTP, to redirect hops, and to raw TCP probes (`resolve_socket_addr` in `unauth_services.rs`). | None. "In scope" is decided by name, not by address. | **Open (O-03, Medium)** |
 | T-14 | Hostile bytes end up in signed JSON | Evidence is serialized as bytes inside JSON and covered by a SHA-256 and a signature, never interpolated into code or a shell. There is no subprocess spawn anywhere in `crates/*/src`. | Mitigated |
 
@@ -169,8 +169,8 @@ pins it. *Open* means a gap exists today.
 
 | Rank | ID | Item | Severity | Suggested fix |
 |------|----|------|----------|---------------|
-| 1 | O-01 | Zlib decompression bomb in `git_walk::fetch_object` | **High** | Wrap the decoder in `Read::take(MAX_INFLATED + 1)` and refuse on overflow; test with a real bomb fixture. Small change. |
-| 2 | O-02 | Unbounded response bodies everywhere | Medium | One bounded-body helper (stream with a byte cap, check `Content-Length` first) used by every call site; one test per crate. |
+| 1 | O-01 | Zlib decompression bomb in `git_walk::fetch_object` | **High** | Fixed in #52 (`Read::take` cap, tested with a real bomb). Closed when merged. |
+| 2 | O-02 | Unbounded response bodies outside the `.git` walk (validators, prover, recon, `--replay`) | Medium | One bounded-body helper (stream with a byte cap, check `Content-Length` first) used by every call site; one test per crate. |
 | 3 | O-03 | No address policy: internal IPs reachable through an in-scope name | Medium | Custom resolver for the `reqwest` clients and a post-resolve check in the TCP probes that refuses loopback, private, link-local and metadata ranges unless an explicit `--allow-private-targets` is set (fixtures and local labs use `127.0.0.1`, so the flag is needed). |
 | 4 | O-04 | Scope token has no issuer trust anchor | Medium (design) | Pin an issuer public key (`--issuer-pubkey` or config) and refuse tokens signed by anything else. Decide with the control-plane design. |
 | 5 | O-07 | Triage sends target data to OpenAI whenever the env var exists, and for `.env` hits that data is the live secret values | Medium | Explicit `--triage` opt-in, redact or hash values and send key names and shapes instead of secrets, a log line stating what leaves the machine, and documentation for clients. |
