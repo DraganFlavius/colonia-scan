@@ -115,8 +115,11 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           file "target/$TARGET/release/colonia" "target/$TARGET/release/colonia-verify"
-          file "target/$TARGET/release/colonia" | grep -q "statically linked"
-          file "target/$TARGET/release/colonia-verify" | grep -q "statically linked"
+          # `file` says "statically linked" or, for a position-independent binary
+          # such as these, "static-pie linked". Both mean no dynamic loader.
+          for bin in colonia colonia-verify; do
+            file "target/$TARGET/release/$bin" | grep -Eq "statically linked|static-pie linked"
+          done
 
       - name: Package
         shell: bash
