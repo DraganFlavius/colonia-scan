@@ -86,3 +86,7 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   adding an advisory ignore. Compatibility with tokens signed before the
   change is covered by tests that re-verify those tokens and reproduce their
   JSON byte for byte.
+- CI supply chain: every third-party action in `ci.yml` is pinned to a full
+  commit SHA (the release workflow already was), the workflow token is
+  read-only by default, and Dependabot proposes the pin updates weekly so they
+  do not go stale.
