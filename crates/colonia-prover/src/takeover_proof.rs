@@ -132,9 +132,9 @@ fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::{Duration, Timestamp};
     use colonia_common::validator_contract::Confidence;
     use uuid::Uuid;
     use wiremock::matchers::{method, path};
@@ -142,7 +142,7 @@ mod tests {
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
@@ -159,7 +159,7 @@ mod tests {
                 target: host.to_string(),
                 vuln_class: VulnClass::SubdomainTakeover,
                 severity: Severity::High,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: None,
                     raw_response: None,
@@ -283,7 +283,7 @@ mod tests {
                 target: "example.com".to_string(),
                 vuln_class: VulnClass::SubdomainTakeover,
                 severity: Severity::High,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence::default(),
             },
             confidence: Confidence::Confirmed,

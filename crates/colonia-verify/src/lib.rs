@@ -473,10 +473,10 @@ fn strip_bracketed_index_prefix(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
     use colonia_common::proof::HttpReplayProof;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Timestamp;
     use ed25519_dalek::{Signer, SigningKey};
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -493,7 +493,7 @@ mod tests {
             target: "git-exposed.colonia.test".to_string(),
             vuln_class: VulnClass::ExposedGit,
             severity: Severity::Critical,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence::default(),
         }
     }
@@ -511,8 +511,8 @@ mod tests {
     /// authorizing exactly `domains`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
-        let expires_at = issued_at + chrono::Duration::hours(1);
+        let issued_at = Timestamp::now();
+        let expires_at = issued_at + colonia_common::timestamp::Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
             issued_at,
@@ -927,7 +927,7 @@ GET http://the-only-real-one/ HTTP/1.1";
             target: "localhost:8088".to_string(),
             vuln_class: VulnClass::SqlInjection,
             severity: Severity::High,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence::default(),
         };
         let artifact = SignedArtifact::sign(finding, &proof, &signing_key);

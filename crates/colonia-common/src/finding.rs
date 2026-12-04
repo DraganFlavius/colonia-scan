@@ -3,7 +3,7 @@
 //! carries no logic and makes no trust claims about itself; trust comes from
 //! whatever wraps it (see [`crate::artifact::SignedArtifact`]).
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -192,7 +192,7 @@ pub struct Finding {
     pub target: String,
     pub vuln_class: VulnClass,
     pub severity: Severity,
-    pub discovered_at: DateTime<Utc>,
+    pub discovered_at: Timestamp,
     pub evidence: Evidence,
 }
 

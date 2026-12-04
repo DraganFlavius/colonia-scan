@@ -183,14 +183,14 @@ fn normalize(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration as ChronoDuration, Utc};
     use colonia_common::recon_contract::FakeDnsResolve;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::{Duration as TimeDuration, Timestamp};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
-        let expires_at = issued_at + ChronoDuration::hours(1);
+        let issued_at = Timestamp::now();
+        let expires_at = issued_at + TimeDuration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
             issued_at,

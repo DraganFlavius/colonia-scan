@@ -18,9 +18,9 @@
 //! preferred over flooding findings on every analytics cookie.
 
 use anyhow::Context;
-use chrono::Utc;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use reqwest::header::{CONTENT_SECURITY_POLICY, HeaderMap, SET_COOKIE, STRICT_TRANSPORT_SECURITY};
 use reqwest::{Client, Response};
@@ -327,7 +327,7 @@ fn candidate(
             target: target.to_string(),
             vuln_class,
             severity,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence,
         },
         confidence: Confidence::Confirmed,
@@ -513,14 +513,14 @@ fn urlencoding_minimal(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
