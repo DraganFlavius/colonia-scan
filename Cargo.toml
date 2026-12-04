@@ -82,3 +82,13 @@ base64 = "0.22"
 # rustls/reqwest expose the leaf DER and negotiated protocol version but
 # not certificate calendar dates — this is the only new TLS-related dep.
 x509-parser = "0.18"
+
+# Used only by `cargo build --release`, i.e. by the release workflow (see
+# RELEASING.md); `cargo test` and `cargo clippy` use the dev/test profiles.
+# `panic` is deliberately left at the default (unwind): switching to abort
+# would change failure behavior and is not a release-packaging decision.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false

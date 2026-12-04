@@ -1,0 +1,236 @@
+name: Release
+
+# Builds, checksums and drafts a GitHub release. See RELEASING.md.
+#
+#   tag push vX.Y.Z[-pre]  preflight -> build (3 targets) + sbom -> publish a DRAFT release
+#   pull request           the same preflight / build / sbom as a dry run when release
+#                          machinery changes; nothing is published
+#
+# The release is always created as a draft: a human reviews the notes and the
+# assets and presses "Publish". Actions are pinned to full commit SHAs (the
+# tag each SHA corresponds to is in the trailing comment).
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same exact toolchain as the CI gate (the workspace MSRV), so a release is
+  # built by the compiler the tests ran on.
+  RUST_TOOLCHAIN: "1.88.0"
+
+jobs:
+  preflight:
+    name: release preflight
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Unit-test the release script
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Read the workspace version
+        id: version
+        run: echo "version=$(python3 scripts/release.py version)" >> "$GITHUB_OUTPUT"
+
+      # Only on a real tag: the tag, Cargo.toml and a dated CHANGELOG section
+      # must all agree before anything is built.
+      - name: Tag matches Cargo.toml and CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/release.py check-tag "$GITHUB_REF_NAME"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false # one platform failing must not hide the others
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            exe: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install musl C toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          # Keep build-machine paths out of the binaries (panic messages embed them).
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          cargo build --release --locked --target "$TARGET" -p colonia-cli -p colonia-verify
+
+      - name: Smoke-test the binaries
+        shell: bash
+        run: |
+          bin="target/$TARGET/release"
+          "$bin/colonia$EXE" --version
+          "$bin/colonia-verify$EXE" --help > /dev/null
+
+      - name: Linux binaries are statically linked
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          file "target/$TARGET/release/colonia" "target/$TARGET/release/colonia-verify"
+          # `file` says "statically linked" or, for a position-independent binary
+          # such as these, "static-pie linked". Both mean no dynamic loader.
+          for bin in colonia colonia-verify; do
+            file "target/$TARGET/release/$bin" | grep -Eq "statically linked|static-pie linked"
+          done
+
+      - name: Package
+        shell: bash
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/release.py package --target "$TARGET" --version "$VERSION" \
+            --bin-dir "target/$TARGET/release" --out dist | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  sbom:
+    name: CycloneDX SBOMs
+    needs: preflight
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The SBOM tool is built with the runner's stable toolchain: it does not
+      # compile Colonia, it only reads Cargo.lock / cargo metadata.
+      - name: Install cargo-cyclonedx
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+
+      # `--target all` lists the dependencies of every platform, so one SBOM
+      # per binary covers all three archives. SOURCE_DATE_EPOCH pins the
+      # document timestamp to the commit, so re-running yields the same file.
+      - name: Generate SBOMs
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          for crate in colonia-cli colonia-verify; do
+            cargo cyclonedx --manifest-path "crates/$crate/Cargo.toml" \
+              --format json --spec-version 1.5 --describe binaries --target all
+          done
+          python3 scripts/release.py collect-sbom --version "$VERSION" --out dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sbom
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Runs on pull requests too, so everything except the final `gh release create`
+  # is exercised before the first real tag: collecting the per-platform
+  # artifacts, writing SHA256SUMS, and re-checking it.
+  assemble:
+    name: assemble release assets
+    needs: [preflight, build, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          python3 scripts/release.py checksums dist | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [preflight, assemble]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Release notes from the changelog
+        run: python3 scripts/release.py notes "$VERSION" > notes.md
+
+      - name: Create the draft release
+        run: |
+          flags=(--draft --verify-tag --title "Colonia $GITHUB_REF_NAME" --notes-file notes.md)
+          # A SemVer pre-release (anything after a hyphen) is flagged as such.
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"
