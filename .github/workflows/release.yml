@@ -63,7 +63,7 @@ jobs:
     needs: preflight
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false # one platform failing must not hide the others
       matrix:
         include:
           - os: ubuntu-latest
