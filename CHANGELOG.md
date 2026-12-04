@@ -82,6 +82,14 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   (RUSTSEC-2026-0386), `url` 2.5.9 (RUSTSEC-2026-0592), `curve25519-dalek`
   5.1.0 (RUSTSEC-2026-0620, on the Ed25519 signing path), and updated
   `quinn-proto`, `quinn-udp` and `webpki-root-certs` plus two yanked crates.
+- Active SQL-injection confirmation can no longer be steered off the scoped
+  URL by a redirect. sqlmap runs in `batch` mode, which answers its "follow
+  this redirect?" prompt with yes, and sqlmap's HTTP stack is outside
+  Colonia's own client, so an in-scope host answering
+  `302 Location: http://elsewhere/` made sqlmap run injection tests against a
+  host the `ScopeToken` never covered. The scan-start request now sets
+  `ignoreRedirects`, and a test pins both that key and the exact set of
+  options sent.
 - Removed the unmaintained `chrono` crate (RUSTSEC-2026-0543) rather than
   adding an advisory ignore. Compatibility with tokens signed before the
   change is covered by tests that re-verify those tokens and reproduce their

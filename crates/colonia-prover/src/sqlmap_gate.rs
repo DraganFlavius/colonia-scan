@@ -365,15 +365,7 @@ async fn sqlmap_start_scan(
         "{}/scan/{task_id}/start",
         api.base_url.trim_end_matches('/')
     );
-    // Only the pre-scoped URL + single parameter, plus structural risk/level
-    // and batch. Never widen the attack surface here.
-    let body = json!({
-        "url": config.target_url(),
-        "testParameter": config.parameter(),
-        "risk": config.risk(),
-        "level": config.level(),
-        "batch": true,
-    });
+    let body = scan_start_body(config);
     let resp = http
         .post(&url)
         .basic_auth(&api.username, Some(&api.password))
@@ -441,6 +433,28 @@ async fn sqlmap_poll_until_terminated(
         api.poll_interval,
         api.poll_interval * api.max_poll_attempts,
     )
+}
+
+/// The JSON body for `POST /scan/{taskid}/start`.
+///
+/// Only the pre-scoped URL + single parameter, plus structural risk/level and
+/// batch. Never widen the attack surface here.
+///
+/// `ignoreRedirects` is load-bearing for scope: `batch` makes sqlmap answer
+/// its "follow this redirect?" prompt with the default (yes), and sqlmap's
+/// HTTP stack is outside Colonia's own scoped client, so without it an
+/// in-scope host answering `302 Location: http://elsewhere/` would make sqlmap
+/// run active injection tests against `elsewhere`, a host the `ScopeToken`
+/// never covered. With it, sqlmap never leaves the URL that was scope-checked.
+fn scan_start_body(config: &SqlmapScanConfig) -> Value {
+    json!({
+        "url": config.target_url(),
+        "testParameter": config.parameter(),
+        "risk": config.risk(),
+        "level": config.level(),
+        "batch": true,
+        "ignoreRedirects": true,
+    })
 }
 
 /// Ask sqlmapapi to stop a running scan (`GET /scan/{taskid}/stop`).
@@ -670,6 +684,37 @@ pub(crate) fn sql_injection_skips_triage(candidate: &Candidate) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_start_body_never_lets_sqlmap_follow_redirects_and_adds_nothing_else() {
+        let config = SqlmapScanConfig::new("http://app.example.com/search?q=1", "q", 1, 3).unwrap();
+        let body = scan_start_body(&config);
+
+        assert_eq!(
+            body["ignoreRedirects"],
+            json!(true),
+            "sqlmap must never follow a redirect off the scope-checked URL"
+        );
+        // The attack surface stays exactly this set of keys.
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "batch",
+                "ignoreRedirects",
+                "level",
+                "risk",
+                "testParameter",
+                "url"
+            ]
+        );
+    }
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::timestamp::{Duration as TimeDuration, Timestamp};
