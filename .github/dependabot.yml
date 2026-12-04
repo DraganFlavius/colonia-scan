@@ -1,0 +1,15 @@
+# Keeps the commit-SHA pins in .github/workflows/*.yml current. A pinned action
+# never updates by itself, so without this the pins would silently go stale and
+# stop receiving upstream security fixes. Each update arrives as a reviewable
+# pull request that shows the SHA being moved to.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
