@@ -25,6 +25,18 @@ use std::io::Read;
 /// not by trusting callers to only ever ask for a few objects.
 const MAX_OBJECTS_FETCHED: usize = 20;
 
+/// Hard ceiling on one HTTP response body read during the walk. The target is
+/// untrusted (it may be a honeypot built to hurt scanners), and a body is held
+/// in memory and copied into the evidence, so it is read with a cap instead of
+/// "until the server stops". A loose `.git` object or ref file for a
+/// proof-of-concept is far below this.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Hard ceiling on one object after zlib inflation. zlib compresses runs of
+/// identical bytes about 1000 to 1: without a cap, a few KB from the target
+/// inflate to gigabytes and kill the scanner (a decompression bomb).
+const MAX_INFLATED_BYTES: u64 = 4 * 1024 * 1024;
+
 /// One HTTP request/response pair captured during the walk, in the order
 /// it happened -- including failed attempts (e.g. a loose ref that 404s
 /// before falling back to `packed-refs`), so the resulting evidence is an
@@ -190,6 +202,32 @@ fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
     Ok(())
 }
 
+/// Reads a response body, refusing (rather than truncating) anything over
+/// [`MAX_BODY_BYTES`]. A declared `Content-Length` over the cap is refused
+/// before any byte is read; a body that lies about, or omits, its length is
+/// cut off at the cap as it streams in.
+async fn read_body_capped(mut response: reqwest::Response, url: &str) -> Result<Vec<u8>> {
+    if let Some(declared) = response.content_length()
+        && declared > MAX_BODY_BYTES as u64
+    {
+        bail!(
+            "refusing to read {url}: declared body of {declared} bytes exceeds the {MAX_BODY_BYTES}-byte cap"
+        );
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("failed to read response body from {url}"))?
+    {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            bail!("refusing to read {url}: body exceeds the {MAX_BODY_BYTES}-byte cap");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// One `GET {host}/{path}` request. Records the exchange (request and
 /// response, success or failure) before returning, so a failed attempt
 /// (e.g. a missing loose ref) still ends up in the evidence trail.
@@ -207,11 +245,7 @@ async fn fetch(
         .await
         .with_context(|| format!("GET {url} failed"))?;
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| format!("failed to read response body from {url}"))?
-        .to_vec();
+    let bytes = read_body_capped(response, &url).await?;
     exchanges.push(HttpExchange {
         request_line,
         status: status.as_u16(),
@@ -249,10 +283,19 @@ async fn fetch_object(
     let path = format!(".git/objects/{dir}/{rest}");
     let raw = fetch(http, host, &path, exchanges).await?;
 
+    // `take(cap + 1)` bounds what is ever allocated: reading stops one byte
+    // past the cap, which is enough to know the object is too large.
     let mut inflated = Vec::new();
     ZlibDecoder::new(&raw[..])
+        .take(MAX_INFLATED_BYTES + 1)
         .read_to_end(&mut inflated)
         .with_context(|| format!("failed to zlib-inflate git object at {path}"))?;
+    if inflated.len() as u64 > MAX_INFLATED_BYTES {
+        bail!(
+            "refusing git object at {path}: it inflates to more than {MAX_INFLATED_BYTES} bytes \
+             (decompression bomb, or not a plausible loose object)"
+        );
+    }
     Ok(inflated)
 }
 
@@ -521,5 +564,104 @@ mod tests {
                 prop_assert_eq!(&got.sha, sha);
             }
         }
+    }
+
+    // ---- hostile-size tests: the target is untrusted ----
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn serving_object(body: Vec<u8>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/\.git/objects/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn fetch_it(server: &MockServer) -> Result<Vec<u8>> {
+        let http = reqwest::Client::new();
+        let host = server.address().to_string();
+        let mut exchanges = Vec::new();
+        let mut budget = MAX_OBJECTS_FETCHED;
+        fetch_object(&http, &host, SHA, &mut exchanges, &mut budget).await
+    }
+
+    /// A few KB of zlib that inflates to well over the cap must be refused, not
+    /// inflated into memory.
+    #[tokio::test]
+    async fn a_zlib_bomb_is_refused() {
+        let bomb = zlib(&vec![0u8; MAX_INFLATED_BYTES as usize + 1_000_000]);
+        assert!(
+            bomb.len() < MAX_BODY_BYTES,
+            "the bomb must be small on the wire ({} bytes) or this tests the body cap instead",
+            bomb.len()
+        );
+        let server = serving_object(bomb).await;
+
+        // `.map(len)`: if the cap ever regresses, the failure message must not
+        // print the multi-megabyte inflated object.
+        let err = fetch_it(&server)
+            .await
+            .map(|inflated| inflated.len())
+            .expect_err("a bomb must be refused");
+
+        assert!(
+            format!("{err:#}").contains("inflates to more than"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A legitimate object just under the cap still inflates.
+    #[tokio::test]
+    async fn an_object_under_the_inflate_cap_still_works() {
+        let object = vec![7u8; 1024 * 1024];
+        let server = serving_object(zlib(&object)).await;
+
+        assert!(fetch_it(&server).await.unwrap() == object);
+    }
+
+    /// The boundary is exact: the cap itself is allowed, one byte more is not.
+    #[tokio::test]
+    async fn the_inflate_cap_boundary_is_exact() {
+        let at_cap = vec![1u8; MAX_INFLATED_BYTES as usize];
+        assert_eq!(
+            fetch_it(&serving_object(zlib(&at_cap)).await)
+                .await
+                .unwrap()
+                .len(),
+            at_cap.len()
+        );
+
+        let over = vec![1u8; MAX_INFLATED_BYTES as usize + 1];
+        assert!(fetch_it(&serving_object(zlib(&over)).await).await.is_err());
+    }
+
+    /// A response body over the cap is refused before it is read into memory.
+    #[tokio::test]
+    async fn an_oversized_response_body_is_refused() {
+        let server = serving_object(vec![0u8; MAX_BODY_BYTES + 1]).await;
+
+        let err = fetch_it(&server)
+            .await
+            .expect_err("an oversized body must be refused");
+
+        assert!(
+            format!("{err:#}").contains("-byte cap"),
+            "unexpected error: {err:#}"
+        );
     }
 }
