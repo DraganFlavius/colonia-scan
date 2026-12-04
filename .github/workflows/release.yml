@@ -173,10 +173,40 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Runs on pull requests too, so everything except the final `gh release create`
+  # is exercised before the first real tag: collecting the per-platform
+  # artifacts, writing SHA256SUMS, and re-checking it.
+  assemble:
+    name: assemble release assets
+    needs: [preflight, build, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          python3 scripts/release.py checksums dist | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: draft GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [preflight, build, sbom]
+    needs: [preflight, assemble]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -190,15 +220,11 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: dist-*
-          merge-multiple: true
+          name: release-assets
           path: dist
 
-      - name: Checksums and release notes
-        run: |
-          python3 scripts/release.py checksums dist
-          (cd dist && sha256sum --check SHA256SUMS)
-          python3 scripts/release.py notes "$VERSION" > notes.md
+      - name: Release notes from the changelog
+        run: python3 scripts/release.py notes "$VERSION" > notes.md
 
       - name: Create the draft release
         run: |
