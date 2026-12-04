@@ -1,0 +1,214 @@
+# Colonia threat model
+
+Status: first version, written against `main` after PR #46, with the
+fixes in PRs #47, #48 and #49 noted where they matter. Update it in the same
+pull request as any change to a trust boundary, a scope rule, an
+authorization flag, a signed format, or anything that talks to the network.
+
+This document is about threats to **Colonia itself**: its code, its signing
+and authorization material, its dependencies and its release pipeline. How to
+report a vulnerability is in [SECURITY.md](../SECURITY.md). The rules for what
+Colonia may scan are in `colonia-common` (`ScopeToken`, `assert_in_scope`).
+
+Every claim below points at the code that backs it. Where something is a
+gap, it says so and says how bad it is. A threat model that only lists
+mitigations is marketing.
+
+## 1. What Colonia is, in one paragraph
+
+A scanner for authorized security testing. An operator holds a signed
+`ScopeToken` that lists the domains they may test. `colonia run` enumerates
+subdomains (certificate transparency via crt.sh), runs read-only validators
+against each host, and for a confirmed candidate has the prover reproduce it
+once and write an Ed25519-signed `SignedArtifact`. `colonia-verify` is a
+small standalone tool that re-checks an artifact, and with `--replay`
+re-issues its recorded GET requests. One active capability exists: SQL
+injection confirmation through a local sqlmap REST API, gated by a second,
+separate permission.
+
+```mermaid
+flowchart LR
+    Op([Operator]) -->|scope token, signing key| CLI[colonia run]
+    CLI --> Recon[recon]
+    CLI --> Val[validator]
+    CLI --> Prv[prover]
+    Recon -->|HTTPS| CRT[(crt.sh)]
+    Recon -->|DNS| DNS[(resolver)]
+    Val -->|HTTP, raw TCP, TLS| Tgt[(scan targets)]
+    Prv -->|HTTP| Tgt
+    Prv -->|HTTP, basic auth| Sqlmap[sqlmapapi 127.0.0.1:8776]
+    Sqlmap -->|HTTP, own stack| Tgt
+    Val -.->|ambiguous snippets| OAI[(OpenAI API)]
+    Prv --> Art[signed artifact + .sig]
+    Art --> Ver[colonia-verify]
+    Ver -->|--replay, GET only| Tgt
+```
+
+## 2. Assets
+
+| # | Asset | Why it matters |
+|---|-------|----------------|
+| A1 | **The authorization boundary**: the guarantee that every network-touching action was checked against the `ScopeToken` | The product's central promise. Sending traffic to a host nobody authorized is the worst thing this tool can do: legal exposure for the operator, harm to a third party. |
+| A2 | Issuer / signing key (Ed25519 seed) | Signs scope tokens (`issue-scope`) and artifacts (`colonia run --signing-key`). Whoever holds it can mint authorization or forge findings. |
+| A3 | `ScopeToken` files | Authorization to scan, with an expiry and an optional separate permission for active exploitation. |
+| A4 | Signed artifacts and their evidence | The deliverable a client relies on. Integrity is the point. |
+| A5 | Target data in evidence, logs and triage payloads | Can contain live secrets (an exposed `.env`), client data, internal hostnames. |
+| A6 | `OPENAI_API_KEY` and the sqlmapapi credentials | Spend and access. |
+| A7 | The operator's machine and network position | A scanner runs from inside someone's network or cloud account and can reach whatever that position reaches. |
+| A8 | The build, release and CI pipeline | A compromised release is a compromised tool run with the operator's authority. |
+
+## 3. Actors
+
+**In scope for this model**
+
+- **Hostile or compromised target** (the primary adversary). The thing being
+  scanned is untrusted by definition, and the scanner reads its bytes. It may
+  also be a honeypot built to hurt scanners.
+- **Network attacker** between the scanner and a target or crt.sh.
+- **Third party handed an artifact** who verifies or replays it. They may be
+  a client's security team, or someone who built their own self-consistent
+  artifact to see what `--replay` will do.
+- **Operator error**: wrong domain, expired token, wrong flag. Common, and the
+  reason the scope check exists.
+- **Supply-chain attacker**: a dependency, a GitHub Action, the release
+  pipeline.
+- **Malicious or compromised contributor** with push access, for the CI
+  secrets question.
+
+**Explicitly out of scope**
+
+- **A malicious operator.** Today a scope token is accepted on its own
+  internal consistency (valid signature, unexpired); there is no trust anchor
+  naming who may issue tokens (see O-04). Anyone can mint a token for any
+  domain with `colonia issue-scope`. The scope check therefore protects
+  against bugs, hostile targets steering the scanner, and honest mistakes.
+  It does not stop someone who means to scan what they have no right to.
+  Authorization in the legal sense is the operator's responsibility, and a
+  real issuer-trust model belongs with a future control plane.
+- Compromise of the operator's own machine (it already holds the keys).
+- Vulnerabilities in the targets themselves. That is what the tool reports.
+
+## 4. Trust boundaries
+
+| ID | Boundary | Data crossing | Trust |
+|----|----------|---------------|-------|
+| TB1 | Target to scanner | HTTP responses, raw TCP banners, TLS certificates, zlib-compressed git objects, DNS answers | **Untrusted.** Parsed by validators and the prover. |
+| TB2 | crt.sh to recon | Certificate-transparency JSON | Untrusted. Filtered to the requested domain and its subdomains, then each candidate goes through `assert_in_scope` before any I/O (`colonia-recon`). |
+| TB3 | Scanner to OpenAI | Target-derived snippets out, a structured verdict back | Third party. The response is a gate, never evidence. |
+| TB4 | Scanner to sqlmapapi | Scan config out, results back | Local service, basic auth. Its own HTTP stack then talks to the target, outside Colonia's client. |
+| TB5 | Operator files to scanner | Scope token, signing key | Trusted input, but self-consistency is all that is checked. |
+| TB6 | Artifact file to `colonia-verify` | `SignedArtifact` JSON plus detached `.sig` | Untrusted until verified against an externally supplied public key. |
+| TB7 | Repository to CI to release | Source, secrets, built binaries | Controlled by GitHub permissions and workflow design. |
+
+## 5. Threats
+
+Severity is the damage if it happens, judged for the case it applies to, not
+the likelihood. **Status**: *Mitigated* means the code enforces it and a test
+pins it. *Open* means a gap exists today.
+
+### 5.1 Authorization boundary (A1)
+
+| ID | Threat | Mitigation and evidence | Status |
+|----|--------|-------------------------|--------|
+| T-01 | Forged or edited scope token | Ed25519 over a canonical JSON encoding of `(domains, issued_at, expires_at, active_exploitation_authorized)`; `assert_in_scope` verifies the signature on every call. Tests tamper with the domain list, the signature and the active flag and expect rejection. Tokens signed before the `chrono`-to-`time` migration still verify and re-sign byte for byte (`scope.rs`, `timestamp.rs`). | Mitigated |
+| T-02 | Expired token used | Expiry is checked in `assert_in_scope`; boundary behavior is tested. | Mitigated |
+| T-03 | Wildcard or lookalike confusion (`evilexample.com` against `*.example.com`, the apex against a wildcard) | Suffix match is on a `.`-prefixed boundary and the wildcard does not cover the apex; both are tested. | Mitigated |
+| T-04 | Active exploitation without explicit permission | Scan permission and active-exploitation permission are separate signed fields. The sqlmap path calls `assert_in_scope` then `assert_active_exploitation_authorized` in both the outer entry and the inner function that talks to sqlmap, and re-checks the host of the target URL. `colonia issue-scope` needs `--allow-active-exploitation`. SQLi proof is `RawExchangeProof`, so `--replay` can never re-inject. | Mitigated |
+| T-05 | **Redirect steers the scanner out of scope.** Scope was checked once for the first request; the HTTP client then followed up to ten redirects on its own, so an in-scope host answering `302 Location: http://elsewhere/` made Colonia contact a host no check had seen (a third party, or an internal address). Proved with a wiremock PoC before the fix. | PR #48: `scoped_client` / `replay_client` check every hop against the same token (signature, expiry, `host[:port]`); an uncovered hop is not followed and the 3xx is returned; loops stop at 10 hops. Six regression tests in `colonia-validator/tests/redirect_scope.rs`, plus tests in `scope.rs` and `colonia-verify`. | Mitigated by #48 (open until merged) |
+| T-06 | **Redirect steers sqlmap out of scope.** Same class, active path: sqlmap runs with `batch`, which answers its "follow this redirect?" prompt with yes, and its HTTP stack is outside Colonia's client. | PR #49: scan-start sets `ignoreRedirects`; a test pins that key and the exact option set. Behavior against a real sqlmapapi is checked by the CI fixture job, not locally. | Mitigated by #49 (open until merged and CI-verified) |
+| T-07 | A new probe is added and forgets the scope check | Convention: every network-touching function calls `assert_in_scope` itself and does not trust its caller (see the module docs in `colonia-validator`, `colonia-prover`, `colonia-recon`). Nothing enforces this mechanically. | **Open (O-05)** |
+
+### 5.2 Hostile target (A7, availability)
+
+| ID | Threat | Mitigation and evidence | Status |
+|----|--------|-------------------------|--------|
+| T-08 | Over-fetching from an exposed `.git` turns a proof into a repository dump | `MAX_OBJECTS_FETCHED = 20` is enforced inside `fetch_object`, not by the callers (`git_walk.rs`). | Mitigated |
+| T-09 | Raw TCP probes read unbounded data or hang | Fixed read buffer, connect and I/O timeouts, probes are read-only (PING, hello, `GET /`); evidence stores only the boolean, never the banner (`unauth_services.rs`). | Mitigated |
+| T-10 | Slow or stalled responses | One 10 s timeout on the HTTP client. | Mitigated for duration (request rate is a separate gap, see section 6) |
+| T-11 | **Decompression bomb.** `fetch_object` inflates attacker-controlled zlib data with `ZlibDecoder::new(..).read_to_end(..)` and no output cap, so a few KB from the target can allocate gigabytes and kill the scanner. | None today. | **Open (O-01, High)** |
+| T-12 | **Unbounded response bodies.** Validators, prover, recon and `colonia-verify --replay` read bodies with `.text()` / `.bytes()` and no size limit; a target (or crt.sh) can stream until memory runs out. | None today. The 10 s timeout bounds duration, not bytes. | **Open (O-02, Medium)** |
+| T-13 | **An in-scope name resolves to an internal address.** Whoever controls DNS for an in-scope host (or a hostile target via DNS rebinding) can make it resolve to loopback, RFC1918, link-local or a cloud metadata address; the scanner, running inside the operator's network or cloud account, then probes it. Applies to HTTP, to redirect hops, and to raw TCP probes (`resolve_socket_addr` in `unauth_services.rs`). | None. "In scope" is decided by name, not by address. | **Open (O-03, Medium)** |
+| T-14 | Hostile bytes end up in signed JSON | Evidence is serialized as bytes inside JSON and covered by a SHA-256 and a signature, never interpolated into code or a shell. There is no subprocess spawn anywhere in `crates/*/src`. | Mitigated |
+
+### 5.3 Signing and verification (A2, A4)
+
+| ID | Threat | Mitigation and evidence | Status |
+|----|--------|-------------------------|--------|
+| T-15 | Evidence edited after signing | `evidence_sha256 = SHA-256(proof_evidence)` and an Ed25519 signature over it; `verify` checks both with `verify_strict`. A detached `.sig` covers the whole JSON file, so `finding`, `proof_kind` and `signer_pubkey` are covered too (the table in `artifact.rs` spells out exactly what each signature proves). | Mitigated |
+| T-16 | Verifying against a key that ships inside the artifact | `colonia-verify` requires `--pubkey` from outside the file and says why (`colonia-verify/src/lib.rs`). | Mitigated |
+| T-17 | A third party hand-builds an artifact so `--replay` fetches an arbitrary URL | `replay` needs a scope token and checks every extracted URL up front, all or nothing; only literal `GET <url> HTTP/1.1` lines are ever extracted, so no other method can be constructed. | Mitigated |
+| T-18 | **False `REPLAY PASS`.** An empty live body is a substring of every string, so any empty response (a 204, a bare redirect) counted as matching the recorded evidence. With redirects now stopped, an unfollowed 302 would have turned into a false pass. | PR #48: an empty live body is reported as drift. Test added. | Mitigated by #48 |
+| T-19 | Parsers of artifact and token files mishandle hostile input | `RawExchangeProof` framing checks lengths before slicing; `ScopeToken` and `SignedArtifact` go through serde. Property tests for these parsers are in the AppSec work that follows this document. | Partially mitigated (see section 7) |
+| T-20 | **Signing key exposed on disk.** `keygen` writes `issuer.key` with `std::fs::write`, so permissions follow the umask (typically world-readable on a shared machine); `load_signing_key` accepts any file. | None. Documented as a local dev tool, but `colonia run --signing-key` reads the same file. | **Open (O-06, Low to Medium)** |
+
+### 5.4 Data handling (A5, A6)
+
+| ID | Threat | Mitigation and evidence | Status |
+|----|--------|-------------------------|--------|
+| T-21 | Prompt injection through target content reaches the triage model | Snippet is wrapped in per-call randomized delimiters, the system prompt declares it data, output is a strict JSON schema, and a verdict is only a gate (proceed to prove, or drop); the model's reasoning is never copied into evidence (`triage_contract.rs`, `openai_triage.rs`). A fooled model can change whether one candidate is proven, not what gets scanned. | Mitigated, residual accepted |
+| T-22 | **Target data leaves the operator's environment.** Snippets of scraped content (which can be a live secret from an exposed `.env`) are sent to OpenAI. The engine is enabled just by `OPENAI_API_KEY` being present in the environment (`colonia-cli/src/main.rs`). Client confidentiality terms may forbid this. | None. For an ambiguous `.env` hit, `dotenv_triage_context` sends the captured `KEY=value` assignments **in full**, secret values included; only the fallback when nothing was captured is cut to 400 characters. No per-run opt-in, no consent record. | **Open (O-07, Medium)** |
+| T-23 | Secrets in artifacts and logs | Raw TCP probes store no banner (T-09); triage reasoning is not stored. An exposed secret that is itself the finding is still recorded as evidence, by design. | Partially mitigated, accepted |
+| T-24 | **Fixtures expose deliberately insecure services to the LAN.** `fixtures/docker-compose.yml` publishes ports as `"6380:6379"` and similar, which binds all host interfaces, including an unauthenticated Redis, an unauthenticated MongoDB and sqlmapapi (basic auth) while the stack is up. | README says local-only; nothing enforces it. | **Open (O-08, Low)** |
+| T-25 | sqlmapapi credentials sent in clear | Fail closed when credentials are missing; default base URL is loopback. `SQLMAP_API_BASE_URL` can point anywhere over plain HTTP. | **Open (O-09, Low)** |
+| T-26 | Plain-HTTP probes (`http://{host}`) can be altered on the path | The artifact proves what the scanner saw, unchanged since capture. It does not prove what the target served. | Accepted, documented here |
+
+### 5.5 Supply chain and CI (A8)
+
+| ID | Threat | Mitigation and evidence | Status |
+|----|--------|-------------------------|--------|
+| T-27 | Vulnerable dependency | `cargo audit` and `cargo deny` on every PR; PR #45 cleared every advisory open at the time and removed unmaintained `chrono` instead of ignoring it. | Mitigated |
+| T-28 | Compromised or retagged GitHub Action | PR #47 pins every `uses:` in `ci.yml` to a commit SHA, sets `permissions: contents: read` at the top, and adds Dependabot for `github-actions`. `release.yml` is already pinned and publishes drafts only. | Mitigated by #47 (open until merged) |
+| T-29 | `cargo install cargo-audit` / `cargo-deny` in CI are unpinned | `--locked` is used, versions float. A compromised release of those tools runs in CI. | **Open (O-10, Low)** |
+| T-30 | CI secret reachable from PR code. The `triage-eval` job puts `OPENAI_API_KEY` in the environment on pull requests; the workflow file itself comes from the PR branch, so anyone who can push a branch can change it to leak the key. Fork PRs do not receive secrets. | Job is path-gated and has minimal `permissions`. | **Open (O-11, Low today, Medium with a team)** |
+| T-31 | Release artifacts cannot be traced to a build | SHA-256 checksums and CycloneDX SBOMs ship with each release and the workflow is draft-only (one local experiment produced byte-identical binaries; `RELEASING.md` records it as evidence, not a guarantee). There is no signature or build-provenance attestation. | **Open (O-12), owner decision pending** |
+| T-32 | Someone pushes a `v*` tag and triggers a release | Needs a GitHub repository ruleset; it cannot be done from a PR. | **Open (O-13), owner decision pending** |
+| T-33 | The "minimal-dependency" re-verifier is not minimal | `colonia-verify` pulls about 175 crates because it depends on `colonia-common` and `reqwest`. A third-party auditor reading "small enough to read in full" gets a long tree. | **Open (O-14, Low)** |
+
+## 6. Open items, ranked
+
+| Rank | ID | Item | Severity | Suggested fix |
+|------|----|------|----------|---------------|
+| 1 | O-01 | Zlib decompression bomb in `git_walk::fetch_object` | **High** | Wrap the decoder in `Read::take(MAX_INFLATED + 1)` and refuse on overflow; test with a real bomb fixture. Small change. |
+| 2 | O-02 | Unbounded response bodies everywhere | Medium | One bounded-body helper (stream with a byte cap, check `Content-Length` first) used by every call site; one test per crate. |
+| 3 | O-03 | No address policy: internal IPs reachable through an in-scope name | Medium | Custom resolver for the `reqwest` clients and a post-resolve check in the TCP probes that refuses loopback, private, link-local and metadata ranges unless an explicit `--allow-private-targets` is set (fixtures and local labs use `127.0.0.1`, so the flag is needed). |
+| 4 | O-04 | Scope token has no issuer trust anchor | Medium (design) | Pin an issuer public key (`--issuer-pubkey` or config) and refuse tokens signed by anything else. Decide with the control-plane design. |
+| 5 | O-07 | Triage sends target data to OpenAI whenever the env var exists, and for `.env` hits that data is the live secret values | Medium | Explicit `--triage` opt-in, redact or hash values and send key names and shapes instead of secrets, a log line stating what leaves the machine, and documentation for clients. |
+| 6 | O-05 | Scope check is a convention, not enforced | Medium | A test that scans the source tree and fails when a `pub` function taking a `&Client` or `&ScopeToken` lacks an `assert_in_scope` call or an allow-listed reason; or a wrapper type that cannot be constructed without a check. |
+| 7 | O-06 | Signing key written world-readable | Low to Medium | Create with mode `0600`, and refuse to load a key readable by group or others (as `ssh` does). |
+| 8 | O-08 | Fixtures bind all interfaces | Low | `"127.0.0.1:6380:6379"` in `docker-compose.yml`; the CI `/etc/hosts` mapping already points at `127.0.0.1`, and the CI fixture job verifies it. |
+| 9 | O-09 | sqlmapapi basic auth over plain HTTP to a non-loopback URL | Low | Refuse a non-loopback `http://` base URL. |
+| 10 | O-10 | Unpinned `cargo-audit` / `cargo-deny` installs | Low | Pin versions, bump through Dependabot or a scheduled job. |
+| 11 | O-11 | `OPENAI_API_KEY` reachable from PR branch workflow edits | Low now | Move the key to a GitHub environment with a required reviewer. |
+| 12 | O-12 | No signed releases or provenance | Medium for external consumers | Owner decision (Sigstore or GitHub artifact attestations). |
+| 13 | O-13 | No `v*` tag protection | Medium for external consumers | Owner action in repository settings. |
+| 14 | O-14 | `colonia-verify` dependency footprint | Low | Gate `--replay` and `reqwest` behind a feature, or split a tiny artifact crate. |
+
+Also worth stating plainly, with no fix proposed:
+
+- **No rate limiter.** `crates/*/src` contains no semaphore, rate limit or
+  back-off. Probes are bounded by a 10 s timeout, not by request rate. On a
+  small target the scanner can be a nuisance; that matters for the authorized
+  target and for client agreements.
+- **Everything runs with the operator's authority.** A bug in a parser
+  (T-11, T-12) is a bug in a process that holds the signing key.
+
+## 7. How the threats map to the next work
+
+- **O-01 and O-02** are hostile-input parsing bugs; they are the first things
+  the fuzzing and property-test work should cover, together with the
+  `ScopeToken`, `SignedArtifact`, `RawExchangeProof` and `colonia-verify`
+  replay parsers.
+- **O-03, O-04, O-07** are design changes that change behavior for users;
+  they should be decided, not slipped in.
+- **O-06, O-08, O-09, O-10** are small, mechanical, and safe to batch.
+
+## 8. Assumptions this model depends on
+
+- The operator is the party responsible for having authorization to test the
+  domains in the token.
+- The scope-token and artifact formats are stable wire formats; a change to
+  what is signed or hashed is a breaking change (see `RELEASING.md`).
+- Colonia is run by a person on a workstation or a CI runner, not as a
+  multi-tenant service. A hosted control plane would need its own model.
+- Fixtures are local, deliberately insecure test targets and are never an
+  internet scan target.
