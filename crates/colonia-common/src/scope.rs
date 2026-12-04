@@ -270,6 +270,28 @@ pub fn assert_active_exploitation_authorized(token: &ScopeToken) -> Result<(), S
     Ok(())
 }
 
+/// [`assert_in_scope`] for a target given as parsed URL parts, using the same
+/// `host[:port]` convention every other scope check in this workspace uses:
+/// the bare host when the URL carries no explicit port, `host:port` when it
+/// does. A token that lists `example.com` therefore does **not** cover
+/// `example.com:8443` (a different service), so a redirect to an unlisted port
+/// fails closed.
+///
+/// Used by HTTP clients to decide whether a **redirect hop** may be followed:
+/// [`assert_in_scope`] is called before the first request, but a server can
+/// answer that request with a redirect to any host, and following it would
+/// send a request that was never checked.
+pub fn assert_url_authority_in_scope(
+    token: &ScopeToken,
+    host: &str,
+    port: Option<u16>,
+) -> Result<(), ScopeError> {
+    match port {
+        Some(port) => assert_in_scope(token, &format!("{host}:{port}")),
+        None => assert_in_scope(token, host),
+    }
+}
+
 /// Lowercases and strips a single trailing DNS root dot, so `"Example.com."`
 /// and `"example.com"` are treated identically everywhere in this module.
 fn normalize_host(host: &str) -> String {
@@ -553,5 +575,54 @@ mod tests {
         assert!(!token.is_expired(token.expires_at - Duration::nanoseconds(1)));
         assert!(token.is_expired(token.expires_at));
         assert!(token.is_expired(token.expires_at + Duration::nanoseconds(1)));
+    }
+
+    #[test]
+    fn url_authority_without_port_uses_the_bare_host() {
+        let (_key, token) = token_for(vec!["example.com", "*.example.com"]);
+        assert!(assert_url_authority_in_scope(&token, "example.com", None).is_ok());
+        assert!(assert_url_authority_in_scope(&token, "www.example.com", None).is_ok());
+        assert!(matches!(
+            assert_url_authority_in_scope(&token, "evil.test", None),
+            Err(ScopeError::OutOfScope { .. })
+        ));
+    }
+
+    #[test]
+    fn url_authority_with_port_must_be_listed_with_that_port() {
+        let (_key, token) = token_for(vec!["example.com", "localhost:8081"]);
+        // Listed with its port: covered.
+        assert!(assert_url_authority_in_scope(&token, "localhost", Some(8081)).is_ok());
+        // Same host, a port the token does not list: a different service.
+        assert!(matches!(
+            assert_url_authority_in_scope(&token, "localhost", Some(9999)),
+            Err(ScopeError::OutOfScope { .. })
+        ));
+        // Listed bare host does not silently cover an explicit non-default port.
+        assert!(matches!(
+            assert_url_authority_in_scope(&token, "example.com", Some(8443)),
+            Err(ScopeError::OutOfScope { .. })
+        ));
+    }
+
+    #[test]
+    fn url_authority_still_verifies_signature_and_expiry() {
+        let (_key, mut token) = token_for(vec!["example.com"]);
+        token.domains.push("evil.test".to_string());
+        assert!(matches!(
+            assert_url_authority_in_scope(&token, "evil.test", None),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+        let key = generate_dev_keypair();
+        let expired = ScopeToken::sign_new(
+            vec!["example.com".to_string()],
+            Timestamp::now() - Duration::hours(2),
+            Timestamp::now() - Duration::hours(1),
+            &key,
+        );
+        assert!(matches!(
+            assert_url_authority_in_scope(&expired, "example.com", None),
+            Err(ScopeError::Expired { .. })
+        ));
     }
 }

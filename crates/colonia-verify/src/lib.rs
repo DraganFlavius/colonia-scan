@@ -57,7 +57,7 @@
 //! artifact to do.
 
 use colonia_common::artifact::SignedArtifact;
-use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::scope::{ScopeToken, assert_in_scope, assert_url_authority_in_scope};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -299,6 +299,43 @@ fn url_authority(url_str: &str) -> Result<String, ReplayError> {
     })
 }
 
+/// Most redirect hops [`replay_client`] follows for one request (reqwest's
+/// own default).
+pub const MAX_REPLAY_REDIRECTS: usize = 10;
+
+/// Builds the HTTP client `--replay` must use.
+///
+/// [`replay`] checks every URL taken from the evidence against the scope
+/// token before issuing any of them, but a plain `reqwest::Client` then
+/// follows redirects on its own, so a host in scope could answer
+/// `302 Location: http://elsewhere/` and make `--replay` contact `elsewhere`,
+/// a host the token never covered. This client holds every redirect hop to the
+/// same token: a hop whose `host[:port]` is not covered is not followed, and
+/// the 3xx response is returned as it is (reported as drift, since its body
+/// will not match the recorded evidence).
+pub fn replay_client(token: &ScopeToken) -> reqwest::Result<reqwest::Client> {
+    let token = token.clone();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            // `previous()` includes the initial URL, so `len() == n` means
+            // `n - 1` hops were followed (same comparison as
+            // `Policy::limited`).
+            if attempt.previous().len() > MAX_REPLAY_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            let url = attempt.url();
+            let covered = url.host_str().is_some_and(|host| {
+                assert_url_authority_in_scope(&token, host, url.port()).is_ok()
+            });
+            if covered {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+}
+
 /// Re-issues every `GET` request captured in `artifact`'s evidence, live,
 /// and reports whether each live response body still appears in the
 /// recorded evidence.
@@ -399,12 +436,20 @@ pub async fn replay(
                 url: url.clone(),
                 reason: e.to_string(),
             })?;
-        let body_matches_recorded_evidence = match std::str::from_utf8(&body) {
-            Ok(text) => response_text.contains(text),
-            Err(_) => {
-                use base64::Engine as _;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
-                response_text.contains(&encoded)
+        // An empty body is a substring of every string, so `contains` would
+        // report a "match" for any empty response (a redirect that was not
+        // followed, a bare 404/204) no matter what was recorded. A body that
+        // says nothing cannot confirm anything: fail closed and report drift.
+        let body_matches_recorded_evidence = if body.is_empty() {
+            false
+        } else {
+            match std::str::from_utf8(&body) {
+                Ok(text) => response_text.contains(text),
+                Err(_) => {
+                    use base64::Engine as _;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
+                    response_text.contains(&encoded)
+                }
             }
         };
         results.push(ReplayedRequest {
@@ -869,6 +914,107 @@ GET http://the-only-real-one/ HTTP/1.1";
             !results[1].body_matches_recorded_evidence,
             "a body that has since changed must be reported as drift"
         );
+    }
+
+    /// Builds an `http-replay` artifact whose evidence records one GET of `url`
+    /// and whose recorded response body is `recorded_body`.
+    fn replay_artifact_for(url: &str, recorded_body: &str) -> SignedArtifact {
+        let mut evidence = format!("[1] GET {url} HTTP/1.1").into_bytes();
+        evidence.push(0);
+        evidence.extend_from_slice(format!("[1] HTTP/1.1 200\n\n{recorded_body}").as_bytes());
+        let mut artifact =
+            SignedArtifact::sign(sample_finding(), &sample_proof(), &generate_dev_keypair());
+        artifact.proof_evidence = evidence;
+        artifact
+    }
+
+    #[tokio::test]
+    async fn replay_does_not_follow_a_redirect_out_of_scope() {
+        let out_of_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("SECRET_KEY=abc"))
+            .mount(&out_of_scope)
+            .await;
+        let in_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/", out_of_scope.uri())),
+            )
+            .mount(&in_scope)
+            .await;
+
+        let artifact = replay_artifact_for(&format!("{}/start", in_scope.uri()), "SECRET_KEY=abc");
+        let token = token_for(vec![in_scope.address().to_string().as_str()]);
+        let http = replay_client(&token).unwrap();
+
+        let results = replay(&artifact, &http, &token).await.unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].live_status, 302,
+            "the redirect is reported, not followed"
+        );
+        assert!(
+            !results[0].body_matches_recorded_evidence,
+            "an unfollowed redirect must read as drift, never as a match"
+        );
+        assert!(
+            out_of_scope.received_requests().await.unwrap().is_empty(),
+            "--replay sent a request to a host outside the scope token"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_never_reports_an_empty_live_body_as_a_match() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let artifact =
+            replay_artifact_for(&format!("{}/gone", server.uri()), "whatever was recorded");
+        let host = server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+
+        let results = replay(&artifact, &reqwest::Client::new(), &token)
+            .await
+            .unwrap();
+
+        assert_eq!(results[0].live_status, 204);
+        assert!(
+            !results[0].body_matches_recorded_evidence,
+            "an empty body is a substring of everything and must not count as a match"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_follows_a_redirect_to_an_in_scope_host() {
+        let destination = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("unchanged body"))
+            .mount(&destination)
+            .await;
+        let in_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/", destination.uri())),
+            )
+            .mount(&in_scope)
+            .await;
+
+        let artifact = replay_artifact_for(&format!("{}/start", in_scope.uri()), "unchanged body");
+        let in_scope_host = in_scope.address().to_string();
+        let destination_host = destination.address().to_string();
+        let token = token_for(vec![in_scope_host.as_str(), destination_host.as_str()]);
+        let http = replay_client(&token).unwrap();
+
+        let results = replay(&artifact, &http, &token).await.unwrap();
+
+        assert_eq!(results[0].live_status, 200);
+        assert!(results[0].body_matches_recorded_evidence);
     }
 
     #[test]

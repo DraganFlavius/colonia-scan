@@ -102,7 +102,14 @@ async fn run_replay(
     artifact: &colonia_common::artifact::SignedArtifact,
     token: &ScopeToken,
 ) -> ExitCode {
-    let http = reqwest::Client::new();
+    // Redirects are held to the scope token, like every other request here.
+    let http = match colonia_verify::replay_client(token) {
+        Ok(client) => client,
+        Err(err) => {
+            println!("REPLAY FAIL: could not build the HTTP client: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     match replay(artifact, &http, token).await {
         Ok(results) => {
             let mut all_matched = true;
