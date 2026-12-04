@@ -159,7 +159,7 @@ mod tests {
     use crate::finding::{Evidence, Severity, VulnClass};
     use crate::proof::HttpReplayProof;
     use crate::scope::generate_dev_keypair;
-    use chrono::Utc;
+    use crate::timestamp::Timestamp;
     use uuid::Uuid;
 
     fn sample_finding() -> Finding {
@@ -168,7 +168,7 @@ mod tests {
             target: "git-exposed.colonia.test".to_string(),
             vuln_class: VulnClass::ExposedGit,
             severity: Severity::High,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence::default(),
         }
     }

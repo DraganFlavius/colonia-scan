@@ -20,7 +20,6 @@ hickory-resolver = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-chrono = { workspace = true }
 # Self dev-dependency trick mirrored from colonia-common: turns on
 # colonia-common's `test-support` feature (exposing `FakeDnsResolve`) for
 # this crate's own test binaries only, never for downstream consumers of

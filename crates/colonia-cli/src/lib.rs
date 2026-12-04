@@ -49,8 +49,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
 use colonia_common::scope::{ScopeError, ScopeToken, generate_dev_keypair};
+use colonia_common::timestamp::{Duration, Timestamp};
 use colonia_common::triage_contract::TriageEngine;
 use colonia_common::validator_contract::{Candidate, TakeoverFingerprint};
 use colonia_recon::{CrtShOptions, Recon};
@@ -87,8 +87,8 @@ pub enum ScopeTokenLoadError {
     Invalid(#[source] ScopeError),
     #[error("scope token expired at {expires_at} (checked at {now})")]
     Expired {
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     },
 }
 
@@ -110,7 +110,7 @@ pub fn load_and_verify_scope_token(path: &Path) -> Result<ScopeToken, ScopeToken
     token
         .verify_signature()
         .map_err(ScopeTokenLoadError::Invalid)?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     if token.is_expired(now) {
         return Err(ScopeTokenLoadError::Expired {
             expires_at: token.expires_at,
@@ -156,7 +156,7 @@ pub struct ArtifactSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
     pub target: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub scope_token_id: String,
     pub findings_by_class: BTreeMap<String, usize>,
     pub findings_by_category: BTreeMap<String, usize>,
@@ -319,7 +319,7 @@ pub async fn run_pipeline(
 
     let summary = RunSummary {
         target: domain.to_string(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_token_id: scope_token_id(token),
         findings_by_class,
         findings_by_category,
@@ -631,7 +631,7 @@ pub fn issue_scope(
     signing_key: &SigningKey,
     allow_active_exploitation: bool,
 ) -> ScopeToken {
-    let issued_at = Utc::now();
+    let issued_at = Timestamp::now();
     let expires_at = issued_at + Duration::days(days);
     let mut domains = vec![domain.to_string(), format!("*.{domain}")];
     domains.extend(extra_domains.iter().cloned());
@@ -665,8 +665,8 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let token = ScopeToken::sign_new(
             vec!["example.com".to_string()],
-            Utc::now(),
-            Utc::now() + Duration::hours(1),
+            Timestamp::now(),
+            Timestamp::now() + Duration::hours(1),
             &signing_key,
         );
         let dir = unique_temp_dir("valid-token");
@@ -683,8 +683,8 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let mut token = ScopeToken::sign_new(
             vec!["example.com".to_string()],
-            Utc::now(),
-            Utc::now() + Duration::hours(1),
+            Timestamp::now(),
+            Timestamp::now() + Duration::hours(1),
             &signing_key,
         );
         token.signature[0] ^= 0xFF;
@@ -705,8 +705,8 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let token = ScopeToken::sign_new(
             vec!["example.com".to_string()],
-            Utc::now() - Duration::hours(2),
-            Utc::now() - Duration::hours(1),
+            Timestamp::now() - Duration::hours(2),
+            Timestamp::now() - Duration::hours(1),
             &signing_key,
         );
         let dir = unique_temp_dir("expired-token");
@@ -804,7 +804,7 @@ mod tests {
         let token = issue_scope("example.com", &[], 7, &signing_key, false);
         let expected_expiry = token.issued_at + Duration::days(7);
         // Allow a small slop for wall-clock time elapsed during the test.
-        let diff = (token.expires_at - expected_expiry).num_seconds().abs();
+        let diff = (token.expires_at - expected_expiry).whole_seconds().abs();
         assert!(
             diff < 5,
             "expires_at should be issued_at + 7 days, got a {diff}s difference"
@@ -816,14 +816,14 @@ mod tests {
         let signing_key = generate_dev_keypair();
         let token_a = ScopeToken::sign_new(
             vec!["a.example.com".to_string()],
-            Utc::now(),
-            Utc::now() + Duration::hours(1),
+            Timestamp::now(),
+            Timestamp::now() + Duration::hours(1),
             &signing_key,
         );
         let token_b = ScopeToken::sign_new(
             vec!["b.example.com".to_string()],
-            Utc::now(),
-            Utc::now() + Duration::hours(1),
+            Timestamp::now(),
+            Timestamp::now() + Duration::hours(1),
             &signing_key,
         );
 

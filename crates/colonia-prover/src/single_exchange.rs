@@ -20,12 +20,12 @@
 //!   (see `colonia_common::proof` for why `HttpReplayProof` would be a lie).
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::{Finding, VulnClass};
 use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use colonia_validator::{
     CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL, ServiceKind,
@@ -663,7 +663,7 @@ async fn prove_tls_health(candidate: &Candidate, token: &ScopeToken) -> Result<R
     // leaf material (issuer/subject/notAfter/protocol + PEM) so a client
     // can re-check with openssl without trusting Colonia's `reason`.
     let observation = observe_tls_handshake(host, token).await?;
-    let live = evaluate_tls_health(host, &observation, Utc::now());
+    let live = evaluate_tls_health(host, &observation, Timestamp::now());
     let still = live.iter().any(|c| {
         c.finding_draft
             .evidence
@@ -798,10 +798,10 @@ fn truncate_body(body: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::{Duration, Timestamp};
     use colonia_common::validator_contract::Confidence;
     use colonia_validator::{
         CORS_PROBE_ORIGIN, DEFAULT_PATH_FINGERPRINTS, OPEN_REDIRECT_PROBE_URL,
@@ -816,7 +816,7 @@ mod tests {
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
@@ -1059,7 +1059,7 @@ mod tests {
                 target: "out-of-scope.example.com".to_string(),
                 vuln_class: VulnClass::MissingSecurityHeaders,
                 severity: Severity::Medium,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence::default(),
             },
             confidence: Confidence::Confirmed,
@@ -1081,7 +1081,7 @@ mod tests {
                 target: "example.com".to_string(),
                 vuln_class: VulnClass::WeakDnsHygiene,
                 severity: Severity::Medium,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: None,
                     raw_response: None,
@@ -1136,7 +1136,7 @@ mod tests {
             target: "host".into(),
             vuln_class: VulnClass::CorsMisconfiguration,
             severity: Severity::High,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: None,
                 raw_response: None,
@@ -1178,7 +1178,7 @@ mod tests {
             target: "host".into(),
             vuln_class: VulnClass::ReflectedXss,
             severity: Severity::High,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: None,
                 raw_response: None,
@@ -1223,7 +1223,7 @@ mod tests {
             target: "host".into(),
             vuln_class: VulnClass::ServerSideTemplateInjection,
             severity: Severity::High,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: None,
                 raw_response: None,
@@ -1262,7 +1262,7 @@ mod tests {
             target: "host".into(),
             vuln_class: VulnClass::VulnerableSoftwareVersion,
             severity: Severity::Critical,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: Some("GET http://host/".into()),
                 raw_response: Some(format!("HTTP 200\nServer: {banner}")),

@@ -36,9 +36,9 @@ use std::error::Error;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use chrono::{DateTime, Utc};
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
+use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
 use reqwest::Client;
 use reqwest::redirect::Policy;
@@ -102,7 +102,7 @@ impl ObservedTlsVersion {
 #[derive(Debug, Clone)]
 pub struct TlsHandshakeObservation {
     pub negotiated_version: ObservedTlsVersion,
-    pub not_after: DateTime<Utc>,
+    pub not_after: Timestamp,
     /// `true` when a validating TLS client accepted the chain.
     pub chain_validated: bool,
     /// `true` when leaf issuer DN equals subject DN.
@@ -139,7 +139,7 @@ fn der_to_pem(der: &[u8]) -> String {
 /// (default port 443). Findings come from [`evaluate_tls_health`].
 pub async fn check_tls_health(host: &str, token: &ScopeToken) -> anyhow::Result<Vec<Candidate>> {
     let observation = observe_tls_handshake(host, token).await?;
-    Ok(evaluate_tls_health(host, &observation, Utc::now()))
+    Ok(evaluate_tls_health(host, &observation, Timestamp::now()))
 }
 
 /// Scoped live handshake capture for provers that need the raw leaf
@@ -158,10 +158,10 @@ pub async fn observe_tls_handshake(
 pub fn evaluate_tls_health(
     host: &str,
     observation: &TlsHandshakeObservation,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let warn_deadline = now + chrono::Duration::days(EXPIRY_WARN_WITHIN_DAYS);
+    let warn_deadline = now + colonia_common::timestamp::Duration::days(EXPIRY_WARN_WITHIN_DAYS);
     let raw = raw_handshake_extra(observation);
 
     if observation.not_after < now {
@@ -349,7 +349,7 @@ fn observation_from_response(
 }
 
 struct LeafCertFacts {
-    not_after: DateTime<Utc>,
+    not_after: Timestamp,
     self_signed: bool,
     issuer: String,
     subject: String,
@@ -370,10 +370,11 @@ fn parse_leaf_certificate(der: &[u8]) -> anyhow::Result<LeafCertFacts> {
     })
 }
 
-fn asn1_time_to_utc(t: &ASN1Time) -> anyhow::Result<DateTime<Utc>> {
+fn asn1_time_to_utc(t: &ASN1Time) -> anyhow::Result<Timestamp> {
     // x509-parser 0.18: ASN1Time::timestamp() is seconds since Unix epoch.
     let secs = t.timestamp();
-    DateTime::from_timestamp(secs, 0).ok_or_else(|| anyhow!("notAfter out of chrono range: {secs}"))
+    Timestamp::from_unix_timestamp(secs)
+        .map_err(|e| anyhow!("notAfter ({secs} s since epoch) is not representable: {e}"))
 }
 
 fn split_host_port(host: &str) -> (&str, u16) {
@@ -422,7 +423,7 @@ fn tls_candidate(
             target: host.to_string(),
             vuln_class: VulnClass::WeakTlsConfiguration,
             severity,
-            discovered_at: Utc::now(),
+            discovered_at: Timestamp::now(),
             evidence: Evidence {
                 raw_request: Some(format!("TLS handshake inspection ({reason})")),
                 raw_response: None,
@@ -436,12 +437,12 @@ fn tls_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::Duration;
 
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         let expires_at = issued_at + Duration::hours(1);
         ScopeToken::sign_new(
             domains.into_iter().map(String::from).collect(),
@@ -465,7 +466,7 @@ mod tests {
             .collect()
     }
 
-    fn modern_valid_observation(now: DateTime<Utc>) -> TlsHandshakeObservation {
+    fn modern_valid_observation(now: Timestamp) -> TlsHandshakeObservation {
         TlsHandshakeObservation {
             negotiated_version: ObservedTlsVersion::Tls13,
             not_after: now + Duration::days(365),
@@ -479,7 +480,7 @@ mod tests {
 
     fn obs(
         version: ObservedTlsVersion,
-        not_after: DateTime<Utc>,
+        not_after: Timestamp,
         chain_validated: bool,
         self_signed: bool,
     ) -> TlsHandshakeObservation {
@@ -505,7 +506,7 @@ mod tests {
 
     #[test]
     fn expired_certificate_case_flags_cert_expired() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let observation = obs(
             ObservedTlsVersion::Tls12,
             now - Duration::days(1),
@@ -546,7 +547,7 @@ mod tests {
 
     #[test]
     fn valid_modern_tls_case_produces_zero_findings() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let obs = modern_valid_observation(now);
         let candidates = evaluate_tls_health("modern.example.com", &obs, now);
         assert!(
@@ -558,7 +559,7 @@ mod tests {
 
     #[test]
     fn tls_1_0_still_enabled_case_flags_deprecated_protocol() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let observation = obs(
             ObservedTlsVersion::Tls10,
             now + Duration::days(365),
@@ -586,7 +587,7 @@ mod tests {
 
     #[test]
     fn tls_1_1_is_also_flagged_as_deprecated() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let observation = obs(
             ObservedTlsVersion::Tls11,
             now + Duration::days(365),
@@ -606,7 +607,7 @@ mod tests {
         // Prompt 2.5 / Val B: expiry-window detection is unit-tested against
         // a constructed observation — never against the live self-signed
         // fixture (that leaf is long-lived so wall-clock drift cannot flake).
-        let now = Utc::now();
+        let now = Timestamp::now();
         let observation = obs(
             ObservedTlsVersion::Tls13,
             now + Duration::days(10),
@@ -619,7 +620,7 @@ mod tests {
 
     #[test]
     fn cert_not_yet_in_warn_window_is_not_flagged_expires_soon() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // Far beyond EXPIRY_WARN_WITHIN_DAYS — mirrors the long-lived live fixture.
         let observation = obs(
             ObservedTlsVersion::Tls13,
@@ -636,7 +637,7 @@ mod tests {
 
     #[test]
     fn self_signed_leaf_is_flagged() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let observation = obs(
             ObservedTlsVersion::Tls13,
             now + Duration::days(365),

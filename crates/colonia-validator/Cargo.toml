@@ -10,7 +10,6 @@ description = "Turns colonia-recon output into candidate findings for Colonia: t
 [dependencies]
 colonia-common = { path = "../colonia-common" }
 anyhow = { workspace = true }
-chrono = { workspace = true }
 reqwest = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }

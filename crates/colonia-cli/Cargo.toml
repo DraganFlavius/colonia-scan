@@ -25,7 +25,6 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }

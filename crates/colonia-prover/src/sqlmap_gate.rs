@@ -670,9 +670,9 @@ pub(crate) fn sql_injection_skips_triage(candidate: &Candidate) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration as ChronoDuration, Utc};
     use colonia_common::finding::{Evidence, Finding, Severity};
     use colonia_common::scope::generate_dev_keypair;
+    use colonia_common::timestamp::{Duration as TimeDuration, Timestamp};
     use colonia_common::validator_contract::Confidence;
     use serde_json::json;
     use uuid::Uuid;
@@ -681,8 +681,8 @@ mod tests {
 
     fn token_for(domains: Vec<&str>, active: bool) -> ScopeToken {
         let signing_key = generate_dev_keypair();
-        let issued_at = Utc::now();
-        let expires_at = issued_at + ChronoDuration::hours(1);
+        let issued_at = Timestamp::now();
+        let expires_at = issued_at + TimeDuration::hours(1);
         ScopeToken::sign_new_with_active_exploitation(
             domains.into_iter().map(String::from).collect(),
             issued_at,
@@ -699,7 +699,7 @@ mod tests {
                 target: host.to_string(),
                 vuln_class: VulnClass::SqlInjection,
                 severity: Severity::High,
-                discovered_at: Utc::now(),
+                discovered_at: Timestamp::now(),
                 evidence: Evidence {
                     raw_request: Some(format!("GET {target_url}")),
                     raw_response: None,
