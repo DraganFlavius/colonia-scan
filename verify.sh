@@ -3,13 +3,11 @@
 # nothing here trusts the artifact file to vouch for itself. Usage:
 #   ./verify.sh <artifact.json> <artifact.sig> <issuer.pub> [--replay]
 #
-# Distribution note (Milestone 1, not a solved story): this still requires
-# a Rust toolchain (cargo/rustc) on PATH to build colonia-verify from
-# source. That is a real barrier for the non-Rust client this comment
-# block claims to be readable by, not a hidden one -- a prebuilt,
-# reproducibly-built release binary is the actual fix, and it is not
-# implemented yet. Accepted as-is for this milestone; don't mistake this
-# for the final design later.
+# Distribution note: this script builds colonia-verify from source, so it
+# requires a Rust toolchain (cargo/rustc) on PATH. That is a real barrier for
+# a non-Rust client. Tagged releases now ship a prebuilt `colonia-verify`
+# with SHA256SUMS (see RELEASING.md); use that when no toolchain is available.
+# This script remains the from-source path.
 set -euo pipefail
 
 [[ $# -ge 3 ]] || { echo "usage: $0 <artifact.json> <artifact.sig> <issuer.pub> [--replay]" >&2; exit 2; }

@@ -1,0 +1,84 @@
+# Changelog
+
+All notable changes to Colonia are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with the
+project-specific compatibility rules in [RELEASING.md](RELEASING.md): a
+change to a **signed or hashed wire format** is always a breaking change.
+
+No version has been tagged yet. Everything below is unreleased and will move
+under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
+
+## [Unreleased]
+
+### Added
+
+- **Workspace and shared types** (#2): six crates (`colonia-common`,
+  `-recon`, `-validator`, `-prover`, `-verify`, `-cli`). `ScopeToken` and
+  `assert_in_scope` are the single authorization primitive for every
+  network-touching action; `Finding`, `Candidate` and `SignedArtifact` are
+  the shared pipeline types.
+- **CI/CD foundation** (#3): `cargo fmt --check`, `cargo clippy -D warnings`,
+  `cargo test`, `cargo audit` and `cargo deny` on every pull request, a
+  `Justfile` that mirrors them locally, plus `SECURITY.md` and
+  `CONTRIBUTING.md`.
+- **Milestone 1** (#1, #4 to #10): local vulnerable fixtures; recon
+  (certificate-transparency enumeration, then CNAME, A and TXT resolution);
+  subdomain-takeover and exposed-`.git` validators; prover with a bounded
+  git-object walk, a read-only takeover re-confirmation and Ed25519-signed
+  artifacts; `colonia-verify`, a standalone re-verifier, and the root
+  `verify.sh`; and the `colonia` CLI (`run`, `keygen`, `issue-scope`).
+- **Milestone 2** (#11 to #20): response-hygiene checks (security headers,
+  cookies, credentialed CORS reflection, clickjacking, open redirects),
+  known-path exposure confirmed by compiled-in fingerprints, DNS hygiene
+  (SPF and DMARC), TLS health, read-only unauthenticated probes for Redis,
+  MongoDB and Elasticsearch, single-exchange proofs (`HttpReplayProof` and
+  `RawExchangeProof`), and the CLI wiring with fixture end-to-end tests.
+- **Milestone 3, Val A** (#21 to #29): reflected XSS confirmed with an inert
+  marker, SSTI confirmed with safe arithmetic only, and version-banner
+  fingerprinting against a curated CVE table with an optional live NVD API
+  lookup, each with its proof and CLI wiring.
+- **Milestone 3, Val B triage** (#30 to #37): ambiguous fixtures, triage
+  contracts and an OpenAI Structured Outputs client, a labeled-set
+  evaluation harness with a path-gated CI job, `NeedsProof` routing that is
+  gated on the triage engine, and CLI triage.
+- **Milestone 3-C, active exploitation** (#38 to #43): a sqlmap API fixture,
+  a separate signed permission for active exploitation that is never folded
+  into the ordinary scope check, a SQL-injection candidate checker that only
+  emits `NeedsProof`, a sqlmap gate with dual guards, and CLI end-to-end
+  coverage with an elevated `issue-scope` help text.
+- **Release engineering**: this changelog, the versioning and compatibility
+  policy and release procedure in `RELEASING.md`, a tag-triggered release
+  workflow that builds Linux, macOS and Windows binaries and publishes a
+  draft release with `SHA256SUMS` and CycloneDX SBOMs, and deterministic
+  archive packaging in `scripts/release.py` with its own unit tests.
+
+### Changed
+
+- Timestamps now use `colonia_common::timestamp::Timestamp`, backed by the
+  `time` crate, instead of `chrono` (#45). The JSON text of a timestamp is
+  unchanged byte for byte, so every previously issued `ScopeToken` still
+  verifies; see "Security" below.
+- `Cargo.toml` gains a `[profile.release]` (thin LTO, one codegen unit,
+  stripped symbols) used by the release workflow.
+
+### Fixed
+
+- Review remediations for Milestone 1, Milestone 2 and Milestone 3 (#8, #9,
+  #19, #27): GET-only replay parsing in `colonia-verify`, a replay scope
+  check, and several proof, SPF and TLS documentation and behavior fixes.
+- sqlmap runs are stopped when polling times out, and the request URL host is
+  pinned to the finding's target (#42).
+
+### Security
+
+- Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
+  on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
+  `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1
+  (RUSTSEC-2026-0386), `url` 2.5.9 (RUSTSEC-2026-0592), `curve25519-dalek`
+  5.1.0 (RUSTSEC-2026-0620, on the Ed25519 signing path), and updated
+  `quinn-proto`, `quinn-udp` and `webpki-root-certs` plus two yanked crates.
+- Removed the unmaintained `chrono` crate (RUSTSEC-2026-0543) rather than
+  adding an advisory ignore. Compatibility with tokens signed before the
+  change is covered by tests that re-verify those tokens and reproduce their
+  JSON byte for byte.

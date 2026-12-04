@@ -63,6 +63,14 @@ class and also rolls those counts into the mechanism families above
 `unauthenticated-network-service`, `reflected-xss`,
 `server-side-template-injection`, `vulnerable-software-version`).
 
+## Releases
+
+Tagged releases ship prebuilt `colonia` and `colonia-verify` binaries for
+Linux (static), macOS (Apple silicon) and Windows, with `SHA256SUMS` and
+CycloneDX SBOMs. See [CHANGELOG.md](CHANGELOG.md) for what changed and
+[RELEASING.md](RELEASING.md) for the versioning and compatibility policy, how
+to verify a download, and what is not promised yet.
+
 ## How it fits together
 
 | Crate | Job |
