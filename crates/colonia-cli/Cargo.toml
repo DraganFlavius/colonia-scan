@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
 description = "Command-line entry point for the Colonia pipeline: ties colonia-recon, colonia-validator, and colonia-prover together into one scope-checked `colonia run`, plus local-dev-only `colonia keygen` / `colonia issue-scope` tooling."
 
 [lib]

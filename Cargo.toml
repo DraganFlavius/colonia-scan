@@ -26,6 +26,8 @@ edition = "2024"
 # lower here would be a promise this workspace can no longer keep.
 rust-version = "1.88"
 publish = false
+# Proprietary, all rights reserved: see the LICENSE file at the repository root.
+license-file = "LICENSE"
 
 # Single source of truth for third-party dependency versions and feature
 # flags. Member crates pull these in with `{ workspace = true }` (optionally
