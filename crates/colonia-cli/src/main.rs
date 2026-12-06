@@ -78,6 +78,18 @@ struct RunArgs {
     /// crt.sh discovers. May be passed more than once.
     #[arg(long = "seed-host")]
     seed_host: Vec<String>,
+    /// Allow scanning loopback, private (RFC 1918), shared (RFC 6598) and
+    /// unique-local addresses. By default the scanner refuses to connect to
+    /// any address that is not globally routable, even when the name is in
+    /// scope: a name under your control, or a hostile DNS answer, could
+    /// otherwise point it at 127.0.0.1, your internal network or a cloud
+    /// metadata service. This is the explicit opt-in for local fixtures and
+    /// for authorized internal testing. Link-local (169.254.0.0/16, fe80::/10),
+    /// cloud-metadata, multicast and reserved ranges stay blocked even with
+    /// this flag. Never read from a scope token: it is your decision, not the
+    /// token issuer's.
+    #[arg(long)]
+    allow_private_targets: bool,
     /// Load an existing prover signing key (see `colonia keygen`) instead
     /// of generating a fresh throwaway one for this run. Either way, this
     /// run's public key is written to --out/prover.pub so artifacts can
@@ -151,6 +163,32 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Scan targets are reached directly: a proxy resolves names itself, which
+/// would bypass the address policy, so proxy settings are ignored for them (the
+/// fixed third-party services, crt.sh and the OpenAI API, still honor them).
+/// Say so, rather than let an operator assume their egress proxy is in the path.
+fn warn_if_proxy_configured() {
+    let set: Vec<&str> = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    .collect();
+    if !set.is_empty() {
+        eprintln!(
+            "WARNING: {} set. Requests to scan targets ignore proxy settings (a proxy resolves \
+             names itself, which would bypass the address policy); crt.sh and the OpenAI API \
+             still use it.",
+            set.join(", ")
+        );
+    }
+}
+
 async fn run_command(args: RunArgs) -> ExitCode {
     let token = match load_and_verify_scope_token(&args.scope_token) {
         Ok(token) => token,
@@ -160,6 +198,20 @@ async fn run_command(args: RunArgs) -> ExitCode {
         }
     };
 
+    let policy = if args.allow_private_targets {
+        eprintln!(
+            "WARNING: --allow-private-targets: loopback, private, shared and unique-local \
+             addresses are permitted as scan targets. Link-local, cloud-metadata, multicast and \
+             reserved ranges stay blocked."
+        );
+        colonia_common::net_policy::AddressPolicy::AllowPrivate
+    } else {
+        tracing::info!("address policy: public addresses only (see --allow-private-targets)");
+        colonia_common::net_policy::AddressPolicy::PublicOnly
+    };
+    let token = token.with_address_policy(policy);
+    warn_if_proxy_configured();
+
     // `http` talks to scan targets, so its redirects are held to the scope
     // token: an in-scope host must not be able to send the scanner to a host
     // that was never authorized (see colonia_validator::scoped_client).
@@ -167,6 +219,7 @@ async fn run_command(args: RunArgs) -> ExitCode {
         .expect("reqwest client");
     // crt.sh and the OpenAI API are fixed third-party services, not scan
     // targets, so they get an ordinary client.
+    #[allow(clippy::disallowed_methods)] // fixed third-party services, not scan targets
     let service_http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()

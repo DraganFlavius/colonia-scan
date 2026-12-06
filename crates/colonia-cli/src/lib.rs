@@ -46,6 +46,8 @@
 //! any other caller that omits an engine). Confirmed candidates never call
 //! triage.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

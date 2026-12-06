@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::net_policy::{AddressPolicy, AddressRefused};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -128,9 +129,19 @@ pub async fn check_unauthenticated_service(
     // Bare host only — scope entries are hostnames/wildcards, not host:port.
     assert_in_scope(token, host)?;
 
-    let addrs = match resolve_socket_addrs(host, port).await {
+    let addrs = match resolve_socket_addrs(host, port, token.address_policy()).await {
         Ok(addrs) => addrs,
-        Err(_) => return Ok(None),
+        // An address the policy refuses is reported, not swallowed: "closed"
+        // would read as a clean result for a host that was never probed.
+        Err(ResolveFailure::Refused(refused)) => {
+            return Err(anyhow::Error::new(refused).context(format!(
+                "not probing {host}:{port}: all its addresses are refused"
+            )));
+        }
+        Err(ResolveFailure::Lookup(why)) => {
+            tracing::debug!(host, port, error = %why, "unauth probe: name did not resolve");
+            return Ok(None);
+        }
     };
 
     let Some(mut stream) = connect_first_reachable(&addrs, CONNECT_TIMEOUT).await else {
@@ -196,18 +207,41 @@ fn probe_label(kind: ServiceKind) -> &'static str {
     }
 }
 
-/// The first [`MAX_ADDRS_TRIED`] addresses `host` resolves to, in resolver
-/// order. Errors when the lookup fails or returns nothing.
-async fn resolve_socket_addrs(host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
-    let addrs = probe_addrs(
-        tokio::net::lookup_host((host, port))
-            .await
-            .with_context(|| format!("DNS lookup for {host}:{port}"))?,
-    );
-    if addrs.is_empty() {
-        anyhow::bail!("no addresses for {host}:{port}");
+/// Why [`resolve_socket_addrs`] produced nothing to dial.
+enum ResolveFailure {
+    /// The name did not resolve (or resolved to nothing).
+    Lookup(anyhow::Error),
+    /// It resolved, but every address is refused by the address policy.
+    Refused(AddressRefused),
+}
+
+/// The addresses `host` resolves to that `policy` permits: refused ones are
+/// dropped, then the first [`MAX_ADDRS_TRIED`] are kept in resolver order.
+/// Applying the policy to the addresses that are then dialed (not to an
+/// earlier lookup) leaves no window for DNS rebinding.
+async fn resolve_socket_addrs(
+    host: &str,
+    port: u16,
+    policy: AddressPolicy,
+) -> Result<Vec<SocketAddr>, ResolveFailure> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup for {host}:{port}"))
+        .map_err(ResolveFailure::Lookup)?
+        .collect();
+    if resolved.is_empty() {
+        return Err(ResolveFailure::Lookup(anyhow::anyhow!(
+            "no addresses for {host}:{port}"
+        )));
     }
-    Ok(addrs)
+    let permitted = policy
+        .filter_resolved(resolved.iter().map(SocketAddr::ip))
+        .map_err(ResolveFailure::Refused)?;
+    let keep: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|addr| permitted.contains(&addr.ip()))
+        .collect();
+    Ok(probe_addrs(keep))
 }
 
 /// The addresses one probe will try: the first [`MAX_ADDRS_TRIED`], in the
@@ -313,6 +347,8 @@ mod tests {
     use colonia_common::timestamp::Duration;
     use tokio::net::TcpListener;
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -323,6 +359,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     /// An address on loopback that nothing listens on: bind to get a free port,

@@ -44,6 +44,8 @@
 //! parameters, checks scope itself, and does not skip that check just
 //! because an upstream caller (in the real pipeline) probably already did.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
+
 mod dns_hygiene;
 mod dotenv_secret;
 mod fingerprints;
@@ -312,6 +314,8 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -322,6 +326,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn recon_for(host: &str, cname_chain: Vec<String>) -> ReconResult {
