@@ -48,6 +48,8 @@
 //! fixture, bounded git walk, single-exchange M2/M3 proofs, Ed25519 signing,
 //! artifacts on disk, and independent `colonia_verify::verify_artifact`.
 
+#![allow(clippy::disallowed_methods)] // tests talk to local mock servers and fixtures
+
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -154,6 +156,10 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
 
     let token = colonia_cli::load_and_verify_scope_token(&scope_token_path)
         .expect("the just-issued scope token must load and verify");
+    // The fixtures are loopback services, so this run opts in to the relaxed
+    // address policy (the operator's `--allow-private-targets`). The default
+    // policy is covered by `colonia_common` and the per-crate tests.
+    let token = token.with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate);
 
     let resolver = FakeDnsResolve::new().with_cname("localhost:8082", "some-user.github.io");
     let recon = colonia_recon::Recon::new(Box::new(resolver), reqwest::Client::new());
@@ -490,6 +496,10 @@ async fn sqlmap_gate_holds_without_active_exploitation_authorization() {
         "localhost:8088",
     ]);
     let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    // The fixtures are loopback services, so this run opts in to the relaxed
+    // address policy (the operator's `--allow-private-targets`). The default
+    // policy is covered by `colonia_common` and the per-crate tests.
+    let token = token.with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate);
     assert!(
         !token.active_exploitation_authorized,
         "issue-scope without the elevated flag must leave active_exploitation_authorized=false"
@@ -599,6 +609,10 @@ async fn sqlmap_active_exploitation_proves_product_and_refuses_product_safe_and_
         "--allow-active-exploitation",
     ]);
     let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    // The fixtures are loopback services, so this run opts in to the relaxed
+    // address policy (the operator's `--allow-private-targets`). The default
+    // policy is covered by `colonia_common` and the per-crate tests.
+    let token = token.with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate);
     assert!(
         token.active_exploitation_authorized,
         "issue-scope --allow-active-exploitation must set the signed elevated bit"
@@ -745,6 +759,7 @@ async fn sqlmap_active_exploitation_proves_product_and_refuses_product_safe_and_
         "--pubkey",
         prover_pub_path.to_str().unwrap(),
         "--replay",
+        "--allow-private-targets",
         "--scope-token",
         scope_token_path.to_str().unwrap(),
     ]);

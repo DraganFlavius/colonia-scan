@@ -21,6 +21,7 @@
 
 use std::time::Duration;
 
+use colonia_common::guarded_net::guarded_client_builder;
 use colonia_common::scope::{ScopeToken, assert_url_authority_in_scope};
 use reqwest::redirect::{Action, Attempt, Policy};
 
@@ -56,8 +57,15 @@ fn decide(token: &ScopeToken, attempt: Attempt<'_>) -> Action {
 }
 
 /// Builds the client used for every request that targets a scanned host.
+///
+/// Two controls are built in. Redirect hops are held to `token`'s scope (this
+/// module). Names resolve through the address policy of `token`
+/// ([`colonia_common::guarded_net`]), so neither the first request nor any hop
+/// can connect to a loopback, private, link-local or cloud-metadata address
+/// unless the operator opted in, and system proxies are ignored because a
+/// proxy would resolve names itself.
 pub fn scoped_client(token: &ScopeToken, timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    guarded_client_builder(token.address_policy())
         .timeout(timeout)
         .redirect(scoped_redirect_policy(token.clone()))
         .build()

@@ -136,6 +136,29 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   commit SHA (the release workflow already was), the workflow token is
   read-only by default, and Dependabot proposes the pin updates weekly so they
   do not go stale.
+- **Address policy: no connections to internal addresses by default (#59,
+  threat model O-03).** Scope was decided by name, so a name in scope that
+  resolved to `127.0.0.1`, a private range or a cloud metadata address (for
+  example by DNS rebinding) made the scanner probe an internal service from
+  inside the operator's network. Every target-facing client is now built by
+  `colonia_common::guarded_net::guarded_client_builder`, whose resolver checks
+  the addresses that are actually dialed, including on every redirect hop; the
+  raw TCP probes check every resolved address; `assert_in_scope` judges IP
+  literals and numeric host spellings (`2130706433`, `0x7f.1`, `127.1`); and a
+  sqlmap scan is not started unless every address of the target is permitted.
+  Loopback, RFC 1918, shared and unique-local addresses are refused by
+  default; link-local, the cloud metadata endpoints and other special ranges
+  are refused always, even with `--allow-private-targets`. System proxy
+  settings are ignored for scan targets. A clippy rule now forbids building a
+  plain `reqwest` client in production code, so a new probe cannot skip the
+  policy. Residuals (sqlmap re-resolves the name itself; no IPv6 test
+  environment) are listed under T-13 in `docs/THREAT_MODEL.md`.
+  **Visible changes:** scanning `localhost`, `127.0.0.1` or any private
+  address now needs `--allow-private-targets` on `colonia run` (and on
+  `colonia-verify --replay` for artifacts recorded against such a host); the
+  flag prints a warning; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are no longer
+  honoured for scan targets (a warning says so if they are set); a sqlmapapi
+  URL given as `http://localhost:...` is refused by default, use `127.0.0.1`.
 - **Signing key permissions (#58, threat model O-06).** `colonia keygen`
   wrote `issuer.key` with the default umask, which on a shared machine is
   usually readable by every local user, and `--signing-key` loaded any file.

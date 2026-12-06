@@ -137,6 +137,10 @@ the fixture-based, full pipeline walkthrough, run the same way in CI:
 COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --include-ignored --nocapture
 ```
 
+Pointing the compiled `colonia run` at the fixture (or any host on loopback or
+a private network) needs `--allow-private-targets`; the end-to-end test sets
+the same opt-in in code.
+
 Against a **real** authorized target (a domain you have documented,
 written authorization to test, reachable on its normal ports), the
 compiled binary needs nothing extra:
@@ -162,6 +166,17 @@ has documented, explicit, written authorization to test.** There is no
   signed `ScopeToken` and calls `assert_in_scope` before doing anything —
   see `crates/colonia-common/src/scope.rs`. An out-of-scope host is
   rejected, not queried.
+- **Internal addresses are refused by default.** A name that is in scope but
+  resolves to loopback, a private (RFC 1918), shared or unique-local address is
+  not connected to, and addresses that are never a legitimate target
+  (link-local, cloud metadata such as `169.254.169.254`, multicast, reserved
+  ranges) are refused even when you opt in. This covers HTTP, redirect hops,
+  the TLS and TCP probes and sqlmap. To scan the local fixture or a lab on a
+  private network, pass `--allow-private-targets` to `colonia run` (and to
+  `colonia-verify --replay` for artifacts recorded against such a host); it
+  opens only the loopback/private class and prints a warning. System proxy
+  settings are ignored for scan targets. See T-13 in
+  [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 - `colonia keygen` and `colonia issue-scope` are **local development
   tools only**, clearly marked as such in their own `--help` text. A
   real deployment's signing identity and scope-token issuance must be

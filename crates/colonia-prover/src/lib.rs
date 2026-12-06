@@ -43,6 +43,8 @@
 //! See `crates/colonia-common/CONTRACT.md`. `EvmForkProof` is a later
 //! milestone and is deliberately not stubbed out here.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
+
 pub mod git_walk;
 pub mod single_exchange;
 pub mod sqlmap_gate;
@@ -374,6 +376,8 @@ mod tests {
     use std::io::Read;
     use uuid::Uuid;
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -384,6 +388,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

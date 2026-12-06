@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
 use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
+use colonia_common::net_policy::AddressPolicy;
 use colonia_common::proof::RawExchangeProof;
 use colonia_common::scope::{ScopeToken, assert_active_exploitation_authorized, assert_in_scope};
 use colonia_common::sqlmap_contract::{
@@ -242,6 +243,76 @@ pub async fn prove_sql_injection(
     ))
 }
 
+/// Refuses the scan unless **every** address the target name resolves to is
+/// permitted by `policy`.
+///
+/// sqlmap resolves the target itself, inside its own process, so Colonia's
+/// address policy cannot be applied to the connection sqlmap makes (every
+/// other client in the workspace resolves through
+/// [`colonia_common::guarded_net`]). This is the strongest control available
+/// from here: resolve the name now and refuse unless all of its addresses are
+/// allowed, because sqlmap may pick any of them. It is weaker than the guarded
+/// resolver in one way that stays open: a name whose answer changes between
+/// this lookup and sqlmap's own (DNS rebinding) is not caught. Run sqlmapapi
+/// in a network that cannot reach internal ranges if that matters.
+async fn ensure_target_addresses_permitted(policy: AddressPolicy, target_url: &str) -> Result<()> {
+    let url = reqwest::Url::parse(target_url)
+        .with_context(|| format!("target URL {target_url:?} is not a valid URL"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("target URL {target_url:?} has no host"))?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let lookup = tokio::net::lookup_host((host, port))
+        .await
+        .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>());
+    require_all_permitted(policy, host, lookup)
+}
+
+/// The decision half of [`ensure_target_addresses_permitted`], without DNS.
+///
+/// A name this machine cannot resolve is refused under the default policy
+/// (nothing can be verified). When the operator has opted in with
+/// `--allow-private-targets` it is passed through with a warning, because
+/// sqlmapapi may run in another network where the name is a container or
+/// service name that only resolves there (the compose fixtures work this way),
+/// and the policy cannot see an address it cannot resolve.
+fn require_all_permitted(
+    policy: AddressPolicy,
+    host: &str,
+    lookup: std::io::Result<Vec<std::net::IpAddr>>,
+) -> Result<()> {
+    let resolved = match lookup {
+        Ok(resolved) => resolved,
+        Err(err) if policy == AddressPolicy::AllowPrivate => {
+            tracing::warn!(
+                host,
+                error = %err,
+                "address policy cannot check {host}: it does not resolve here; sqlmapapi will \
+                 resolve it in its own network"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err)).with_context(|| {
+                format!("could not resolve {host} to verify the address policy; refusing to scan")
+            });
+        }
+    };
+    if resolved.is_empty() {
+        bail!("{host} resolved to no addresses; refusing to scan");
+    }
+    let (_, refused) = policy.partition(resolved.iter().copied());
+    if let Some(first) = refused.into_iter().next() {
+        return Err(anyhow::Error::new(first)).with_context(|| {
+            format!(
+                "{host} resolves to an address the policy refuses; sqlmap resolves the target \
+                 on its own and could connect to it"
+            )
+        });
+    }
+    Ok(())
+}
+
 /// The function that **actually** talks to sqlmapapi.
 ///
 /// Independent second guard (defense in depth): re-checks
@@ -273,6 +344,10 @@ pub async fn run_sqlmap_scan(
 
     api.ensure_credentials_not_sent_in_clear()
         .context("run_sqlmap_scan: sqlmapapi transport")?;
+
+    ensure_target_addresses_permitted(token.address_policy(), config.target_url())
+        .await
+        .context("run_sqlmap_scan: address policy")?;
 
     let task_id = sqlmap_create_task(http, api)
         .await
@@ -773,6 +848,8 @@ mod tests {
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>, active: bool) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -784,6 +861,7 @@ mod tests {
             active,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn sqli_candidate(host: &str, target_url: &str, parameter: &str) -> Candidate {
@@ -1508,6 +1586,96 @@ mod tests {
         assert!(
             !msg.contains(SQLMAP_UNREACHABLE_PREFIX),
             "it must refuse before trying to connect: {msg}"
+        );
+    }
+
+    #[test]
+    fn every_resolved_address_must_be_permitted_because_sqlmap_may_pick_any() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+
+        let ok = |ips: &[IpAddr]| Ok(ips.to_vec());
+
+        assert!(require_all_permitted(AddressPolicy::PublicOnly, "t.test", ok(&[public])).is_ok());
+        // One public address does not excuse an internal one next to it.
+        let err =
+            require_all_permitted(AddressPolicy::PublicOnly, "t.test", ok(&[public, private]))
+                .expect_err("a private address among the answers must refuse the scan");
+        assert!(format!("{err:#}").contains("address policy"), "{err:#}");
+
+        assert!(
+            require_all_permitted(
+                AddressPolicy::AllowPrivate,
+                "t.test",
+                ok(&[public, private])
+            )
+            .is_ok()
+        );
+        // Metadata is refused even when the operator allowed private ranges.
+        assert!(
+            require_all_permitted(
+                AddressPolicy::AllowPrivate,
+                "t.test",
+                ok(&[public, metadata])
+            )
+            .is_err()
+        );
+        assert!(require_all_permitted(AddressPolicy::PublicOnly, "t.test", ok(&[])).is_err());
+    }
+
+    #[test]
+    fn a_name_that_does_not_resolve_here_is_refused_unless_the_operator_opted_in() {
+        let nxdomain = || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such host",
+            ))
+        };
+        // Default policy: nothing can be verified, so nothing is scanned.
+        let err = require_all_permitted(AddressPolicy::PublicOnly, "svc.internal", nxdomain())
+            .expect_err("unverifiable target must be refused");
+        assert!(format!("{err:#}").contains("refusing to scan"), "{err:#}");
+        // Opt-in: a container-internal name (the compose fixtures) goes through.
+        assert!(
+            require_all_permitted(AddressPolicy::AllowPrivate, "svc.internal", nxdomain()).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_of_a_name_that_resolves_to_loopback_is_refused_before_sqlmapapi_is_contacted() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api_server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&api_server)
+            .await;
+        // `localhost` is in scope by name and resolves to loopback; the default
+        // address policy must stop the scan before any sqlmapapi request.
+        let host = "localhost:8088";
+        let token = token_for(vec![host], true).with_address_policy(AddressPolicy::PublicOnly);
+        let api = api_at(&api_server.uri());
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &Client::new(), &api)
+            .await
+            .expect_err("loopback target must be refused under the default policy");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("address policy"), "wrong refusal: {msg}");
+        assert!(
+            !msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "it must refuse before contacting sqlmapapi: {msg}"
+        );
+        assert!(
+            api_server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "sqlmapapi must not have been contacted"
         );
     }
 

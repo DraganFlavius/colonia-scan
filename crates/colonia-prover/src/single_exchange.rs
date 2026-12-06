@@ -273,7 +273,7 @@ async fn prove_cors(
 async fn prove_open_redirect(
     candidate: &Candidate,
     _http: &Client,
-    _token: &ScopeToken,
+    token: &ScopeToken,
 ) -> Result<HttpReplayProof> {
     let host = candidate.finding_draft.target.as_str();
     let param = candidate
@@ -286,7 +286,9 @@ async fn prove_open_redirect(
 
     // Single exchange: classify THIS Location, then sign the same bytes.
     // URL must be byte-identical to check_open_redirect's probe for this param.
-    let no_follow = Client::builder()
+    // Own client (it must not follow redirects), but built from the guarded
+    // constructor so it obeys the same address policy as every scan client.
+    let no_follow = colonia_common::guarded_net::guarded_client_builder(token.address_policy())
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to build no-follow client for open-redirect proof")?;
@@ -811,6 +813,8 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -821,6 +825,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1085,6 +1090,62 @@ mod tests {
             format!("{err:#}").contains("-byte cap"),
             "refused for the wrong reason: {err:#}"
         );
+    }
+
+    /// The open-redirect proof builds its own no-follow client, so it is not
+    /// covered by the caller's client. It must obey the address policy anyway:
+    /// a name in scope that resolves to loopback is not a target under the
+    /// default policy, and nothing may connect to it.
+    #[tokio::test]
+    async fn the_open_redirect_proof_obeys_the_address_policy() {
+        use colonia_common::net_policy::AddressPolicy;
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", OPEN_REDIRECT_PROBE_URL),
+            )
+            .mount(&server)
+            .await;
+        let host = format!("localhost:{}", server.address().port());
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: host.clone(),
+                vuln_class: VulnClass::OpenRedirect,
+                severity: Severity::Medium,
+                discovered_at: Timestamp::now(),
+                evidence: Evidence::default(),
+            },
+            confidence: Confidence::Confirmed,
+        };
+        let signing_key = generate_dev_keypair();
+
+        let strict = token_for(vec![host.as_str()]).with_address_policy(AddressPolicy::PublicOnly);
+        let err = prove_single_exchange(&candidate, &Client::new(), &strict, &signing_key)
+            .await
+            .expect_err("a loopback target must not be proven under the default policy");
+        assert!(
+            format!("{err:#}").contains("address policy"),
+            "refused for the wrong reason: {err:#}"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a refused address must not be connected to"
+        );
+
+        // With the opt-in the very same candidate is proven, so the refusal
+        // above came from the policy and from nothing else.
+        let relaxed = strict.with_address_policy(AddressPolicy::AllowPrivate);
+        prove_single_exchange(&candidate, &Client::new(), &relaxed, &signing_key)
+            .await
+            .expect("with the opt-in the redirect is proven");
     }
 
     #[tokio::test]
