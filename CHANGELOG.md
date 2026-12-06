@@ -139,3 +139,11 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   every token it produces was affected. URL syntax, whitespace, control
   characters, brackets, non-ASCII text, empty labels and IPv6 literals are now
   refused as out of scope. Found by the property tests listed under "Added".
+- The `.git` walk no longer trusts the size of what a target sends. A loose
+  object was zlib-inflated with no output limit, so a few KB from a hostile
+  target (or a honeypot) could inflate to gigabytes and kill the scanner, and
+  response bodies were read and kept in evidence without a cap. Inflation is
+  now capped at 4 MiB (refused, not truncated) and a body at 1 MiB, with
+  tests that serve a real zlib bomb and an oversized body, and pin the cap
+  boundary exactly. Other call sites that read response bodies are listed as
+  open in `docs/THREAT_MODEL.md` (O-02).
