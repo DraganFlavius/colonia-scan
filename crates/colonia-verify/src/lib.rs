@@ -1174,11 +1174,51 @@ GET http://the-only-real-one/ HTTP/1.1";
 
     use proptest::prelude::*;
 
+    /// A DNS label the `url` crate accepts as an ASCII host label: starts with
+    /// a letter, then letters, digits and hyphens, and never begins with the
+    /// reserved `xn--` ACE prefix. A label with that prefix is punycode, and
+    /// the parser refuses it unless the rest decodes and re-encodes to the same
+    /// string, so most random `xn--...` labels are rightly refused. Generating
+    /// them here made a property about valid hosts fail about 7 times in 100
+    /// runs; the refusal is pinned by its own test instead
+    /// (`url_authority_refuses_an_invalid_punycode_label`).
+    fn dns_label() -> impl Strategy<Value = String> {
+        "[a-z][a-z0-9-]{0,10}".prop_filter("reserved xn-- ACE prefix", |label| {
+            !label.starts_with("xn--")
+        })
+    }
+
+    /// One to four such labels joined with dots.
+    fn dns_host() -> impl Strategy<Value = String> {
+        proptest::collection::vec(dns_label(), 1..=4).prop_map(|labels| labels.join("."))
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// A label with the `xn--` ACE prefix that is not valid punycode is
+    /// refused, never passed on as a host. Failing closed is the right
+    /// behavior: the URL comes from recorded evidence, and a host the client
+    /// cannot parse is not one the scope check can vouch for. These are the
+    /// inputs that used to make the host property flaky.
+    #[test]
+    fn url_authority_refuses_an_invalid_punycode_label() {
+        for url in [
+            "http://a.xn--",
+            "http://xn--",
+            "http://uefw3.xn--f--:47839",
+            "http://kefw3.xn--f--",
+        ] {
+            assert!(
+                matches!(url_authority(url), Err(ReplayError::MalformedUrl(_))),
+                "{url} must be refused, got {:?}",
+                url_authority(url)
+            );
+        }
     }
 
     proptest! {
@@ -1225,7 +1265,7 @@ GET http://the-only-real-one/ HTTP/1.1";
         /// request will really go to.
         #[test]
         fn url_authority_is_the_host_the_request_goes_to(
-            host in r"[a-z][a-z0-9-]{0,10}(\.[a-z][a-z0-9-]{0,10}){0,3}",
+            host in dns_host(),
             port in proptest::option::of(1u16..=65535),
             path in r"(/[a-zA-Z0-9._~-]{0,10}){0,3}",
         ) {
