@@ -166,7 +166,10 @@ has documented, explicit, written authorization to test.** There is no
   tools only**, clearly marked as such in their own `--help` text. A
   real deployment's signing identity and scope-token issuance must be
   managed entirely outside this codebase, by a real, out-of-band,
-  authorized process — not a one-line local CLI command.
+  authorized process — not a one-line local CLI command. `keygen` writes
+  `issuer.key` with mode `0600`, and `colonia run` refuses a key file that
+  is readable by group or others on Unix (`chmod 600` it); Windows
+  permissions are not checked.
 - Nothing in this repository is configured to scan, or intended to be
   used against, any domain except the local fixture (`fixtures/`,
   `*.colonia.test` — not a real domain anyone owns) unless you have
