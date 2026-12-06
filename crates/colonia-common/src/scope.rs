@@ -21,9 +21,19 @@
 //! authoritative without verifying its signature** —
 //! [`ScopeToken::verify_signature`] does that, and [`assert_in_scope`]
 //! always calls it for you first.
+//!
+//! A valid signature only shows that the token is self-consistent: the
+//! issuer key travels inside the token, so anyone can sign a token for any
+//! domain with a key they just made. Whether the *issuer* may authorize
+//! anything is a separate question, answered by [`crate::trust::TrustAnchors`]
+//! and [`ScopeToken::verify_trusted`]. A token enters a process through
+//! exactly two loaders (`colonia run` and `colonia-verify --replay`); both take
+//! the anchors as a mandatory argument and refuse a token whose issuer is not
+//! pinned, before anything else runs.
 
 use crate::net_policy::{AddressPolicy, HostForm, host_form};
 use crate::timestamp::Timestamp;
+use crate::trust::{TrustAnchors, UntrustedIssuer, issuer_fingerprint};
 use ed25519_dalek::{Signature, SignatureError, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -86,6 +96,11 @@ pub enum ScopeError {
     InvalidSignature(#[source] SignatureError),
     #[error("scope token's issuer public key bytes are not a valid Ed25519 public key")]
     MalformedIssuerKey,
+    /// The token verifies (or would), but its issuer is not one the operator
+    /// pinned. Distinct from [`Self::InvalidSignature`]: nothing is wrong with
+    /// the token's bytes, the problem is who signed it.
+    #[error(transparent)]
+    UntrustedIssuer(#[from] UntrustedIssuer),
     #[error("scope token expired at {expires_at} (checked at {now})")]
     Expired {
         expires_at: Timestamp,
@@ -216,6 +231,36 @@ impl ScopeToken {
         verifying_key
             .verify_strict(&message, &signature)
             .map_err(ScopeError::InvalidSignature)
+    }
+
+    /// Checks that this token's issuer is one of `anchors`, and nothing else:
+    /// it does not look at the signature, the domains or the expiry.
+    ///
+    /// Compares the raw `issuer_pubkey` bytes, so it is the same key that
+    /// [`Self::verify_signature`] later uses to verify.
+    pub fn check_issuer(&self, anchors: &TrustAnchors) -> Result<(), UntrustedIssuer> {
+        if anchors.contains(&self.issuer_pubkey) {
+            Ok(())
+        } else {
+            Err(UntrustedIssuer {
+                issuer: issuer_fingerprint(&self.issuer_pubkey),
+            })
+        }
+    }
+
+    /// The full check for a token that came from outside the process: the
+    /// issuer must be pinned ([`Self::check_issuer`]) and the signature must
+    /// verify ([`Self::verify_signature`]).
+    ///
+    /// The issuer is checked **first**. A token signed by a stranger's key is
+    /// reported as `UntrustedIssuer` even if its signature is also broken, and
+    /// no signature work is done on a key nobody chose to trust. A token from
+    /// a pinned issuer whose bytes were altered still fails as
+    /// `InvalidSignature`. Expiry is not checked here; see
+    /// [`assert_in_scope`], which checks it at the moment of use.
+    pub fn verify_trusted(&self, anchors: &TrustAnchors) -> Result<(), ScopeError> {
+        self.check_issuer(anchors)?;
+        self.verify_signature()
     }
 
     /// True if `now` is at or after `expires_at`. The boundary instant
@@ -758,6 +803,93 @@ mod tests {
         assert!(matches!(
             assert_url_authority_in_scope(&token, "example.com", Some(8443)),
             Err(ScopeError::OutOfScope { .. })
+        ));
+    }
+
+    fn anchors_of(keys: &[&SigningKey]) -> TrustAnchors {
+        TrustAnchors::from_keys(keys.iter().map(|k| k.verifying_key().to_bytes())).unwrap()
+    }
+
+    #[test]
+    fn a_token_from_a_pinned_issuer_is_trusted() {
+        let (key, token) = token_for(vec!["example.com"]);
+        assert!(token.check_issuer(&anchors_of(&[&key])).is_ok());
+        assert!(token.verify_trusted(&anchors_of(&[&key])).is_ok());
+    }
+
+    #[test]
+    fn a_token_from_a_stranger_is_refused_even_though_it_verifies() {
+        // The attack this exists for: whoever can swap the token file signs a
+        // fresh token for any domain with a key they just made.
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (attacker, forged) = token_for(vec!["victim.example"]);
+        forged
+            .verify_signature()
+            .expect("the forgery is self-consistent");
+
+        let anchors = anchors_of(&[&pinned]);
+        let expected = issuer_fingerprint(&attacker.verifying_key().to_bytes());
+        assert!(matches!(
+            forged.verify_trusted(&anchors),
+            Err(ScopeError::UntrustedIssuer(UntrustedIssuer { issuer })) if issuer == expected
+        ));
+        assert!(matches!(
+            forged.check_issuer(&anchors),
+            Err(UntrustedIssuer { .. })
+        ));
+    }
+
+    #[test]
+    fn the_issuer_is_judged_before_the_signature() {
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (_attacker, mut forged) = token_for(vec!["victim.example"]);
+        forged.signature = [0u8; 64];
+        // Signature also broken: the report is about *who*, not about bytes.
+        assert!(matches!(
+            forged.verify_trusted(&anchors_of(&[&pinned])),
+            Err(ScopeError::UntrustedIssuer(_))
+        ));
+    }
+
+    #[test]
+    fn a_pinned_issuers_token_that_was_altered_fails_the_signature() {
+        let (key, mut token) = token_for(vec!["example.com"]);
+        token.domains.push("victim.example".to_string());
+        let anchors = anchors_of(&[&key]);
+        // The issuer is fine, so the anchor check passes on its own...
+        assert!(token.check_issuer(&anchors).is_ok());
+        // ...and the combined check still refuses it.
+        assert!(matches!(
+            token.verify_trusted(&anchors),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn claiming_a_pinned_key_does_not_borrow_its_trust() {
+        // The attacker signs with their own key but writes the pinned
+        // issuer's public key into the token. The anchor matches; the
+        // signature cannot.
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (_attacker, mut forged) = token_for(vec!["victim.example"]);
+        forged.issuer_pubkey = pinned.verifying_key().to_bytes();
+        assert!(matches!(
+            forged.verify_trusted(&anchors_of(&[&pinned])),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn any_of_several_pinned_issuers_is_accepted_for_rotation() {
+        let (old, old_token) = token_for(vec!["example.com"]);
+        let (new, new_token) = token_for(vec!["example.com"]);
+        let anchors = anchors_of(&[&old, &new]);
+        assert!(old_token.verify_trusted(&anchors).is_ok());
+        assert!(new_token.verify_trusted(&anchors).is_ok());
+        // Retiring the old key refuses the old token.
+        assert!(matches!(
+            old_token.verify_trusted(&anchors_of(&[&new])),
+            Err(ScopeError::UntrustedIssuer(_))
         ));
     }
 

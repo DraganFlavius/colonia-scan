@@ -60,11 +60,30 @@ Colonia is allowed to touch the network without going through it.
   by the same client. Colonia models that as two signed facts and two
   call sites, not one overloaded scope check.
 - **`ScopeError`** — why a scope check failed: bad signature, expired,
-  malformed issuer key, target not authorized, or
-  `ActiveExploitationNotAuthorized`. It's a specific enum (not a generic
+  malformed issuer key, issuer not pinned (`UntrustedIssuer`), target not
+  authorized, or `ActiveExploitationNotAuthorized`. It's a specific enum (not a generic
   error) so callers can react differently to each case.
 - **`generate_dev_keypair()`** — makes a throwaway Ed25519 keypair for
   tests/local dev. Never use this for a real issuer key.
+
+### `trust` — who may issue a scope token
+
+A `ScopeToken` carries its own `issuer_pubkey`, so a valid signature proves
+only that the token is self-consistent, not that anyone with authority
+issued it. **`TrustAnchors`** is the non-empty set of issuer public keys the
+operator chose to trust (`--issuer-pubkey <file>`, repeatable). It can only
+be built from keys that are valid, non-weak Ed25519 points, read from regular
+files under 256 bytes holding one line of hex.
+
+`ScopeToken::check_issuer` tests the issuer alone and returns
+`UntrustedIssuer`; `ScopeToken::verify_trusted` checks the issuer first, then
+the signature. A token enters a process through two loaders
+(`colonia_cli::load_and_verify_scope_token`, `colonia_verify::load_scope_token`)
+and both take `&TrustAnchors` as a mandatory argument. There is no
+environment, config-file or built-in fallback. `issuer_fingerprint` gives the
+`sha256:<hex>` name that appears in errors, the run banner and
+`run-summary.json`. This does not stop an operator who pins their own key; see
+`docs/THREAT_MODEL.md`, T-35.
 
 ### CLI: `colonia issue-scope --allow-active-exploitation`
 

@@ -80,6 +80,16 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   `dependabot[bot]`, because GitHub withholds repository secrets from those
   runs. Every other author, and every push to `main`, still requires
   `OPENAI_API_KEY` and still fails without it.
+- **Breaking: `--issuer-pubkey` is required** on `colonia run` and on
+  `colonia-verify --replay` (#61, threat-model O-04). Name the public key of
+  the issuer you trust: the `issuer.pub` that `colonia keygen` wrote, or your
+  issuer's key obtained out-of-band. Repeat the flag to trust several issuers.
+  A run without it exits with a message before anything is scanned or any
+  directory is created. In the library, `colonia_cli::load_and_verify_scope_token`
+  and `colonia_verify::load_scope_token` take a `&colonia_common::trust::TrustAnchors`
+  as a second argument, and `ScopeError` gains an `UntrustedIssuer` variant.
+  `run-summary.json` gains `scope_issuer_fingerprint`; existing fields are
+  unchanged and the scope-token and artifact wire formats are untouched.
 
 ### Fixed
 
@@ -242,3 +252,16 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   signed. Visible change: a page over 8 MiB is no longer scanned (no finding is
   reported for it), and a crt.sh listing over 64 MiB is an error that names
   the cap.
+
+- **Scope tokens are accepted only from a pinned issuer (#61, O-04).** A
+  `ScopeToken` carries its own issuer key, so its signature proved only that it
+  was self-consistent: anyone who could replace the token file could sign a
+  token for any domain with a key they had just made, and `colonia run` and
+  `colonia-verify --replay` accepted it. Both now require `--issuer-pubkey` and
+  refuse a token from any other issuer, naming both fingerprints. The issuer is
+  judged before the signature and expiry. Pinned keys must be valid, non-weak
+  Ed25519 points in a regular file under 256 bytes; there is no environment,
+  config-file or built-in fallback and no flag that trusts any issuer. The run
+  banner and `run-summary.json` record the issuer's fingerprint. This does not
+  stop an operator who pins their own key: that needs anchors the operator
+  cannot edit (see `docs/THREAT_MODEL.md`, T-35).

@@ -41,6 +41,7 @@ pub mod sqlmap_contract;
 pub mod timestamp;
 pub mod triage_contract;
 pub mod triage_eval;
+pub mod trust;
 pub mod validator_contract;
 
 /// Internal serde helper for fixed-size byte arrays wider than 32 bytes.

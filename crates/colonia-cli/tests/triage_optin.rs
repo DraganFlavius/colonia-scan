@@ -71,6 +71,9 @@ fn run(dir: &Path, token: &Path, out: &Path) -> Command {
         "--scope-token",
     ])
     .arg(token)
+    // The issuer `scope_token` just created: the run must name who it trusts.
+    .arg("--issuer-pubkey")
+    .arg(dir.join("keys").join("issuer.pub"))
     .arg("--out")
     .arg(out)
     .current_dir(dir);

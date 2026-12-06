@@ -61,6 +61,7 @@
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope, assert_url_authority_in_scope};
+use colonia_common::trust::{TrustAnchors, UntrustedIssuer};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -262,27 +263,56 @@ pub enum ScopeTokenLoadError {
     Unreadable { path: String, reason: String },
     #[error("--scope-token file ({path}) is not a valid ScopeToken JSON document: {reason}")]
     Malformed { path: String, reason: String },
+    /// The token's issuer is not one the operator pinned with
+    /// `--issuer-pubkey`. See [`colonia_common::trust`].
+    #[error(
+        "scope token was issued by {issuer}, which is not among the pinned issuer keys ({pinned}); \
+         pass the public key of whoever issued this token with --issuer-pubkey only if you \
+         trust them to authorize this replay",
+        pinned = pinned.join(", ")
+    )]
+    UntrustedIssuer { issuer: String, pinned: Vec<String> },
 }
 
-/// Reads and parses `path` as a [`ScopeToken`] JSON document.
+/// Reads and parses `path` as a [`ScopeToken`] JSON document and requires
+/// its issuer to be one of `anchors`.
+///
+/// The issuer is checked here because the key travels inside the token: a
+/// signature by an unpinned key says nothing about authorization (see
+/// [`colonia_common::trust`]). `anchors` is mandatory; there is no way to
+/// load a token without naming who may have issued it.
 ///
 /// This does **not** independently verify the token's signature or
 /// expiry here -- exactly as everywhere else in this workspace, that
 /// verification happens inside [`assert_in_scope`] (which [`replay`]
 /// calls per-URL below), not as a separate up-front step. A syntactically
-/// well-formed but invalid/expired/tampered token still loads
-/// successfully here; it is rejected later, at the point it's actually
-/// used to authorize a URL, with the same [`colonia_common::scope::ScopeError`]
-/// reasons `assert_in_scope` produces everywhere else in the codebase.
-pub fn load_scope_token(path: &Path) -> Result<ScopeToken, ScopeTokenLoadError> {
+/// well-formed but invalid/expired/tampered token from a pinned issuer
+/// still loads successfully here; it is rejected later, at the point it's
+/// actually used to authorize a URL, with the same
+/// [`colonia_common::scope::ScopeError`] reasons `assert_in_scope`
+/// produces everywhere else in the codebase.
+pub fn load_scope_token(
+    path: &Path,
+    anchors: &TrustAnchors,
+) -> Result<ScopeToken, ScopeTokenLoadError> {
     let text = std::fs::read_to_string(path).map_err(|e| ScopeTokenLoadError::Unreadable {
         path: path.display().to_string(),
         reason: e.to_string(),
     })?;
-    serde_json::from_str(&text).map_err(|e| ScopeTokenLoadError::Malformed {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })
+    let token: ScopeToken =
+        serde_json::from_str(&text).map_err(|e| ScopeTokenLoadError::Malformed {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    token
+        .check_issuer(anchors)
+        .map_err(
+            |UntrustedIssuer { issuer }| ScopeTokenLoadError::UntrustedIssuer {
+                issuer,
+                pinned: anchors.fingerprints(),
+            },
+        )?;
+    Ok(token)
 }
 
 /// Extracts the `host` (or `host:port`, matching the exact
@@ -534,6 +564,96 @@ mod tests {
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("colonia-verify-test-{label}-{}", Uuid::new_v4()))
+    }
+
+    fn anchors_for(key: &SigningKey) -> TrustAnchors {
+        TrustAnchors::from_keys([key.verifying_key().to_bytes()]).unwrap()
+    }
+
+    fn write_token_file(dir: &std::path::Path, token: &ScopeToken) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("scope.json");
+        std::fs::write(&path, serde_json::to_string(token).unwrap()).unwrap();
+        path
+    }
+
+    fn signed_by(key: &SigningKey, domains: &[&str]) -> ScopeToken {
+        ScopeToken::sign_new(
+            domains.iter().map(|d| d.to_string()).collect(),
+            Timestamp::now(),
+            Timestamp::now() + colonia_common::timestamp::Duration::hours(1),
+            key,
+        )
+    }
+
+    #[test]
+    fn load_scope_token_accepts_a_token_from_a_pinned_issuer() {
+        let key = generate_dev_keypair();
+        let dir = unique_temp_dir("load-pinned");
+        let path = write_token_file(&dir, &signed_by(&key, &["example.com"]));
+        let loaded = load_scope_token(&path, &anchors_for(&key)).expect("pinned issuer must load");
+        assert_eq!(loaded.domains, vec!["example.com".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_scope_token_refuses_a_token_from_an_unpinned_issuer() {
+        let pinned = generate_dev_keypair();
+        let stranger = generate_dev_keypair();
+        let dir = unique_temp_dir("load-unpinned");
+        let path = write_token_file(&dir, &signed_by(&stranger, &["example.com"]));
+
+        let err = load_scope_token(&path, &anchors_for(&pinned)).unwrap_err();
+        let stranger_fp =
+            colonia_common::trust::issuer_fingerprint(&stranger.verifying_key().to_bytes());
+        let pinned_fp =
+            colonia_common::trust::issuer_fingerprint(&pinned.verifying_key().to_bytes());
+        match &err {
+            ScopeTokenLoadError::UntrustedIssuer { issuer, pinned } => {
+                assert_eq!(issuer, &stranger_fp);
+                assert_eq!(pinned, &vec![pinned_fp.clone()]);
+            }
+            other => panic!("expected UntrustedIssuer, got {other:?}"),
+        }
+        let message = err.to_string();
+        assert!(message.contains(&stranger_fp) && message.contains(&pinned_fp));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The documented behaviour is kept: a tampered token from a *pinned*
+    /// issuer still loads, and is refused per URL by `assert_in_scope`.
+    #[test]
+    fn a_tampered_token_from_a_pinned_issuer_still_fails_per_url_not_at_load() {
+        let key = generate_dev_keypair();
+        let mut token = signed_by(&key, &["example.com"]);
+        token.domains.push("victim.example".to_string());
+        let dir = unique_temp_dir("load-tampered");
+        let path = write_token_file(&dir, &token);
+
+        let loaded = load_scope_token(&path, &anchors_for(&key)).expect("loads");
+        assert!(matches!(
+            assert_in_scope(&loaded, "victim.example"),
+            Err(colonia_common::scope::ScopeError::InvalidSignature(_))
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_scope_token_checks_the_file_before_the_issuer() {
+        let anchors = anchors_for(&generate_dev_keypair());
+        let dir = unique_temp_dir("load-missing");
+        assert!(matches!(
+            load_scope_token(&dir.join("nope.json"), &anchors),
+            Err(ScopeTokenLoadError::Unreadable { .. })
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.json");
+        std::fs::write(&junk, "{}").unwrap();
+        assert!(matches!(
+            load_scope_token(&junk, &anchors),
+            Err(ScopeTokenLoadError::Malformed { .. })
+        ));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn sample_finding() -> Finding {
@@ -1402,7 +1522,9 @@ GET http://the-only-real-one/ HTTP/1.1";
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("token.json");
             std::fs::write(&path, &bytes).unwrap();
-            let _ = load_scope_token(&path);
+            let anchors = TrustAnchors::from_keys([generate_dev_keypair().verifying_key().to_bytes()])
+                .unwrap();
+            let _ = load_scope_token(&path, &anchors);
             let _ = std::fs::remove_dir_all(&dir);
         }
 

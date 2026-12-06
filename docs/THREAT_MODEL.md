@@ -78,14 +78,16 @@ flowchart LR
 
 **Explicitly out of scope**
 
-- **A malicious operator.** Today a scope token is accepted on its own
-  internal consistency (valid signature, unexpired); there is no trust anchor
-  naming who may issue tokens (see O-04). Anyone can mint a token for any
-  domain with `colonia issue-scope`. The scope check therefore protects
-  against bugs, hostile targets steering the scanner, and honest mistakes.
-  It does not stop someone who means to scan what they have no right to.
-  Authorization in the legal sense is the operator's responsibility, and a
-  real issuer-trust model belongs with a future control plane.
+- **A malicious operator.** A scope token is accepted only if it was signed
+  by an issuer key the operator pinned with `--issuer-pubkey` (O-04, T-35),
+  but the operator chooses what to pin. Someone who means to scan what they
+  have no right to can pin their own key, sign their own token with
+  `colonia issue-scope`, and run. The check therefore protects against bugs,
+  hostile targets steering the scanner, honest mistakes, and a token that
+  was swapped or forged on its way to the run. It does not stop the person
+  holding the command line. Authorization in the legal sense is the
+  operator's responsibility; keeping anchors on machines the operator cannot
+  edit is what a future control plane is for.
 - Compromise of the operator's own machine (it already holds the keys).
 - Vulnerabilities in the targets themselves. That is what the tool reports.
 
@@ -97,7 +99,7 @@ flowchart LR
 | TB2 | crt.sh to recon | Certificate-transparency JSON | Untrusted. Filtered to the requested domain and its subdomains, then each candidate goes through `assert_in_scope` before any I/O (`colonia-recon`). |
 | TB3 | Scanner to OpenAI | Target-derived snippets out, a structured verdict back | Third party. The response is a gate, never evidence. |
 | TB4 | Scanner to sqlmapapi | Scan config out, results back | Local service, basic auth. Its own HTTP stack then talks to the target, outside Colonia's client. |
-| TB5 | Operator files to scanner | Scope token, signing key | Trusted input, but self-consistency is all that is checked. |
+| TB5 | Operator files to scanner | Scope token, signing key, issuer public keys | The token is checked against the issuer keys pinned with `--issuer-pubkey` (T-35). The pinned keys and the signing key are trusted as given. |
 | TB6 | Artifact file to `colonia-verify` | `SignedArtifact` JSON plus detached `.sig` | Untrusted until verified against an externally supplied public key. |
 | TB7 | Repository to CI to release | Source, secrets, built binaries | Controlled by GitHub permissions and workflow design. |
 
@@ -119,6 +121,7 @@ pins it. *Open* means a gap exists today.
 | T-06 | **Redirect steers sqlmap out of scope.** Same class, active path: sqlmap runs with `batch`, which answers its "follow this redirect?" prompt with yes, and its HTTP stack is outside Colonia's client. | PR #49: scan-start sets `ignoreRedirects`; a test pins that key and the exact option set. Behavior against a real sqlmapapi is checked by the CI fixture job, not locally. | Mitigated by #49 (merged) |
 | T-34 | **A host string that only looks in scope.** A wildcard entry matched any string ending in `.example.com`, so `attacker.net/.example.com`, `x@y.example.com`, `%.example.com`, whitespace or an empty label counted as in scope, and scanners interpolate the host into `http://{host}...`. `colonia issue-scope` always issues a wildcard entry, so every token it produced was affected. Found by the property tests. | PR #51: `assert_in_scope` accepts only a plain hostname or IPv4 address with an optional `:port`, every label non-empty; everything else is `OutOfScope`. Unit tests and a property test pin it. | Mitigated by #51 (merged) |
 | T-07 | A new probe is added and forgets the scope check | Convention: every network-touching function calls `assert_in_scope` itself and does not trust its caller (see the module docs in `colonia-validator`, `colonia-prover`, `colonia-recon`). Nothing enforces this mechanically. | **Open (O-05)** |
+| T-35 | **A token signed by a stranger.** A token carries its own `issuer_pubkey`, so the signature only showed it was self-consistent: anyone who could replace the token file (a CI artifact, a shared drive, a ticket attachment) could sign a token for any domain with a key they had just made, and it verified. | PR #61 (O-04): `--issuer-pubkey <file>` is required on `colonia run` and on `colonia-verify --replay`, repeatable for rotation. The issuer is checked first, then the signature, then expiry, and an unpinned issuer is its own error that names both fingerprints. The loaders take the trust set as a mandatory argument, so omitting it does not compile. There is no environment, config-file or built-in fallback and no "trust any issuer" flag. The run banner and `run-summary.json` (`scope_issuer_fingerprint`) record who authorized the run. Pinned keys are checked to be valid, non-weak Ed25519 points and read only from regular files under 256 bytes. Unit, property and binary tests pin each of these. **Residual:** the operator chooses the anchors, so this does not stop a malicious operator (section 3); a pinned key has no expiry or revocation beyond removing the flag; a key file that arrives through an untrusted channel is trusted as given. | Mitigated by #61 (O-04); residuals listed |
 
 ### 5.2 Hostile target (A7, availability)
 
@@ -173,7 +176,7 @@ pins it. *Open* means a gap exists today.
 | 1 | O-01 | Zlib decompression bomb in `git_walk::fetch_object` | **High** | Fixed in #52 (`Read::take` cap, tested with a real bomb); merged. |
 | 2 | O-02 | Unbounded response bodies outside the `.git` walk (validators, prover, recon, `--replay`) | Medium | Fixed in #57: one bounded reader, `colonia_common::http_body`, used by every call site (T-12). |
 | 3 | O-03 | No address policy: internal IPs reachable through an in-scope name | Medium | Fixed in #59: default `PublicOnly` policy enforced in the DNS resolver of every target client, in the TCP probes, in `assert_in_scope` for literals and in a sqlmap pre-check; `--allow-private-targets` for fixtures and labs (T-13). Closed when merged; residuals in T-13. |
-| 4 | O-04 | Scope token has no issuer trust anchor | Medium (design) | Pin an issuer public key (`--issuer-pubkey` or config) and refuse tokens signed by anything else. Decide with the control-plane design. |
+| 4 | O-04 | Scope token has no issuer trust anchor | Medium (design) | Fixed in #61: `--issuer-pubkey` is required on `colonia run` and `colonia-verify --replay` (T-35). A control plane that distributes anchors the operator cannot edit is still the next step for the malicious-operator case. |
 | 5 | O-07 | Triage sends target data to OpenAI whenever the env var exists, and for `.env` hits that data is the live secret values | Medium | Fixed in #60: `--triage` opt-in, secret values replaced by markers and described by shape, a banner and a record of every message (T-22). Closed when merged; residuals in T-22. |
 | 6 | O-05 | Scope check is a convention, not enforced | Medium | A test that scans the source tree and fails when a `pub` function taking a `&Client` or `&ScopeToken` lacks an `assert_in_scope` call or an allow-listed reason; or a wrapper type that cannot be constructed without a check. |
 | 7 | O-06 | Signing key written world-readable | Low to Medium | Fixed in #58 (mode `0600` on create, refuse a key readable by group or others, as `ssh` does). Unix only. Closed when merged. |
@@ -200,15 +203,19 @@ Also worth stating plainly, with no fix proposed:
   parsers cannot find (they are about how much a parser is allowed to
   consume, not whether it panics); they need size caps, not more tests. The
   parsers themselves are covered by the property tests in #51.
-- **O-03** changed what the scanner may connect to and is now enforced by the
-  address policy (T-13); **O-04 and O-07** are design changes that change
-  behavior for users and should be decided, not slipped in.
+- **O-03, O-04 and O-07** were design changes that change behavior for users.
+  O-03 changed what the scanner may connect to and is enforced by the address
+  policy (T-13); O-07 made triage opt-in and redacts what it sends (T-22);
+  O-04 requires the operator to name the issuer they trust (T-35).
 - **O-06, O-08, O-09, O-10** were small, mechanical, and batched in #58.
 
 ## 8. Assumptions this model depends on
 
 - The operator is the party responsible for having authorization to test the
   domains in the token.
+- The issuer public key given to `--issuer-pubkey` reached the operator
+  intact and from the party they mean to trust. The anchor is only as good as
+  the channel it came through; Colonia cannot check that.
 - The scope-token and artifact formats are stable wire formats; a change to
   what is signed or hashed is a breaking change (see `RELEASING.md`).
 - Colonia is run by a person on a workstation or a CI runner, not as a

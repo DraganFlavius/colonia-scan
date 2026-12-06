@@ -80,6 +80,13 @@ fn run_colonia_cli(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+/// The trust anchors a run pins: the issuer public key `colonia keygen` wrote
+/// to `keys_dir`, which is what `--issuer-pubkey` names on the command line.
+fn pinned_issuer(keys_dir: &std::path::Path) -> colonia_common::trust::TrustAnchors {
+    colonia_common::trust::TrustAnchors::from_files(&[keys_dir.join("issuer.pub")])
+        .expect("the issuer.pub that keygen just wrote must be a usable trust anchor")
+}
+
 /// Full extended fixture stack: M1 git + takeover, one representative
 /// proven artifact for each Milestone 2 mechanism, plus each Milestone 3
 /// Val A class (reflected XSS, SSTI, vulnerable software version), plus
@@ -154,8 +161,9 @@ async fn full_pipeline_proves_m1_m2_and_m3_val_a_and_all_artifacts_verify() {
         "issue-scope must write the scope token file"
     );
 
-    let token = colonia_cli::load_and_verify_scope_token(&scope_token_path)
-        .expect("the just-issued scope token must load and verify");
+    let token =
+        colonia_cli::load_and_verify_scope_token(&scope_token_path, &pinned_issuer(&keys_dir))
+            .expect("the just-issued scope token must load and verify");
     // The fixtures are loopback services, so this run opts in to the relaxed
     // address policy (the operator's `--allow-private-targets`). The default
     // policy is covered by `colonia_common` and the per-crate tests.
@@ -495,7 +503,9 @@ async fn sqlmap_gate_holds_without_active_exploitation_authorization() {
         "--extra-domain",
         "localhost:8088",
     ]);
-    let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    let token =
+        colonia_cli::load_and_verify_scope_token(&scope_token_path, &pinned_issuer(&keys_dir))
+            .unwrap();
     // The fixtures are loopback services, so this run opts in to the relaxed
     // address policy (the operator's `--allow-private-targets`). The default
     // policy is covered by `colonia_common` and the per-crate tests.
@@ -608,7 +618,9 @@ async fn sqlmap_active_exploitation_proves_product_and_refuses_product_safe_and_
         "ssti-vulnerable-host:8080",
         "--allow-active-exploitation",
     ]);
-    let token = colonia_cli::load_and_verify_scope_token(&scope_token_path).unwrap();
+    let token =
+        colonia_cli::load_and_verify_scope_token(&scope_token_path, &pinned_issuer(&keys_dir))
+            .unwrap();
     // The fixtures are loopback services, so this run opts in to the relaxed
     // address policy (the operator's `--allow-private-targets`). The default
     // policy is covered by `colonia_common` and the per-crate tests.
@@ -762,6 +774,8 @@ async fn sqlmap_active_exploitation_proves_product_and_refuses_product_safe_and_
         "--allow-private-targets",
         "--scope-token",
         scope_token_path.to_str().unwrap(),
+        "--issuer-pubkey",
+        keys_dir.join("issuer.pub").to_str().unwrap(),
     ]);
     let replay_stdout = String::from_utf8_lossy(&replay_out.stdout);
     assert!(

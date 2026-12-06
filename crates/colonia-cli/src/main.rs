@@ -21,6 +21,7 @@ use colonia_common::egress::MAX_SNIPPET_CHARS;
 use colonia_common::openai_triage::{DEFAULT_TRIAGE_MODEL, ENV_OPENAI_API_KEY, OpenAiTriageEngine};
 use colonia_common::scope::generate_dev_keypair;
 use colonia_common::triage_contract::TriageEngine;
+use colonia_common::trust::{TrustAnchors, issuer_fingerprint};
 
 #[derive(Parser)]
 #[command(
@@ -59,11 +60,21 @@ struct RunArgs {
     #[arg(long)]
     domain: String,
     /// Path to a signed ScopeToken JSON file authorizing this run. Loaded
-    /// and verified (signature, then expiry) before any pipeline stage
-    /// runs -- an invalid or expired token is rejected immediately, with
-    /// a specific reason, and nothing is scanned.
+    /// and verified (issuer, then signature, then expiry) before any
+    /// pipeline stage runs -- a token from an unpinned issuer, an invalid
+    /// one or an expired one is rejected immediately, with a specific
+    /// reason, and nothing is scanned.
     #[arg(long)]
     scope_token: PathBuf,
+    /// Public key of an issuer you trust to authorize scans: a file holding
+    /// one line of hex-encoded, 32 raw Ed25519 public-key bytes (what
+    /// `colonia keygen` writes to `issuer.pub`), obtained out-of-band from
+    /// the issuer -- never taken from the scope token itself. Required.
+    /// Pass it more than once to trust several issuers (for example while
+    /// rotating a key). A token signed by any other key is refused, however
+    /// valid its signature.
+    #[arg(long = "issuer-pubkey", value_name = "FILE")]
+    issuer_pubkey: Vec<PathBuf>,
     /// Directory to write signed artifacts, run-summary.json, and
     /// prover.pub (this run's prover public key) to.
     #[arg(long)]
@@ -213,13 +224,36 @@ async fn run_command(args: RunArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let token = match load_and_verify_scope_token(&args.scope_token) {
+    // The trust anchors come first, before the token is even read: with
+    // nothing pinned there is no token that could be accepted.
+    if args.issuer_pubkey.is_empty() {
+        eprintln!(
+            "FAIL: --issuer-pubkey <FILE> is required, nothing was scanned. A scope token's \
+             signature only proves it is self-consistent, because the issuer's key is inside \
+             the token; you must name the issuer you trust, obtained out-of-band. \
+             `colonia keygen` writes the public half to issuer.pub."
+        );
+        return ExitCode::FAILURE;
+    }
+    let anchors = match TrustAnchors::from_files(&args.issuer_pubkey) {
+        Ok(anchors) => anchors,
+        Err(err) => {
+            eprintln!("FAIL: --issuer-pubkey rejected, nothing was scanned: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let token = match load_and_verify_scope_token(&args.scope_token, &anchors) {
         Ok(token) => token,
         Err(err) => {
             print_scope_token_load_failure(&err);
             return ExitCode::FAILURE;
         }
     };
+    eprintln!(
+        "scope token issued by {} (one of {} pinned issuer key(s))",
+        issuer_fingerprint(&token.issuer_pubkey),
+        anchors.len()
+    );
 
     let policy = if args.allow_private_targets {
         eprintln!(

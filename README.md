@@ -149,7 +149,7 @@ compiled binary needs nothing extra:
 ./target/debug/colonia issue-scope --domain your-authorized-domain.com \
   --days 1 --key ./keys/issuer.key --out ./scope.json
 ./target/debug/colonia run --domain your-authorized-domain.com \
-  --scope-token ./scope.json --out ./out
+  --scope-token ./scope.json --issuer-pubkey ./keys/issuer.pub --out ./out
 ./verify.sh ./out/artifact-<finding-id>.json ./out/artifact-<finding-id>.sig ./out/prover.pub
 ```
 
@@ -185,6 +185,14 @@ has documented, explicit, written authorization to test.** There is no
   never sent, and every message is recorded in `OUT/triage-egress.json`.
   Detection is pattern based, so check your client's terms first. See T-22 in
   [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+- A scope token is accepted only from an issuer you name. `colonia run` and
+  `colonia-verify --replay` require `--issuer-pubkey <file>` (repeat it to
+  trust several issuers): the public key of whoever issued the token,
+  obtained out-of-band, never taken from the token itself, whose signature
+  alone proves only that it is self-consistent. A token from any other issuer
+  is refused before anything is scanned. This keeps a swapped or forged token
+  from being used; it does not stop an operator who pins their own key. See
+  `docs/THREAT_MODEL.md` (T-35).
 - `colonia keygen` and `colonia issue-scope` are **local development
   tools only**, clearly marked as such in their own `--help` text. A
   real deployment's signing identity and scope-token issuance must be
