@@ -21,8 +21,19 @@
 //! authoritative without verifying its signature** —
 //! [`ScopeToken::verify_signature`] does that, and [`assert_in_scope`]
 //! always calls it for you first.
+//!
+//! A valid signature only shows that the token is self-consistent: the
+//! issuer key travels inside the token, so anyone can sign a token for any
+//! domain with a key they just made. Whether the *issuer* may authorize
+//! anything is a separate question, answered by [`crate::trust::TrustAnchors`]
+//! and [`ScopeToken::verify_trusted`]. A token enters a process through
+//! exactly two loaders (`colonia run` and `colonia-verify --replay`); both take
+//! the anchors as a mandatory argument and refuse a token whose issuer is not
+//! pinned, before anything else runs.
 
+use crate::net_policy::{AddressPolicy, HostForm, host_form};
 use crate::timestamp::Timestamp;
+use crate::trust::{TrustAnchors, UntrustedIssuer, issuer_fingerprint};
 use ed25519_dalek::{Signature, SignatureError, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -62,6 +73,15 @@ pub struct ScopeToken {
     pub issuer_pubkey: [u8; 32],
     #[serde(with = "crate::serde_support")]
     pub signature: [u8; 64],
+    /// Which addresses the scanner may connect to under this token. **Not
+    /// signed, not serialized, never read from a token file**: a token file
+    /// must not be able to grant itself access to the operator's internal
+    /// network, so every token that is built or deserialized starts at
+    /// [`AddressPolicy::PublicOnly`] and only the operator's own code
+    /// ([`ScopeToken::with_address_policy`], driven by the CLI flag
+    /// `--allow-private-targets`) can relax it. See [`crate::net_policy`].
+    #[serde(skip)]
+    address_policy: AddressPolicy,
 }
 
 /// Everything that can go wrong verifying or applying a [`ScopeToken`].
@@ -76,6 +96,11 @@ pub enum ScopeError {
     InvalidSignature(#[source] SignatureError),
     #[error("scope token's issuer public key bytes are not a valid Ed25519 public key")]
     MalformedIssuerKey,
+    /// The token verifies (or would), but its issuer is not one the operator
+    /// pinned. Distinct from [`Self::InvalidSignature`]: nothing is wrong with
+    /// the token's bytes, the problem is who signed it.
+    #[error(transparent)]
+    UntrustedIssuer(#[from] UntrustedIssuer),
     #[error("scope token expired at {expires_at} (checked at {now})")]
     Expired {
         expires_at: Timestamp,
@@ -85,6 +110,8 @@ pub enum ScopeError {
         "target host '{target_host}' is not covered by any domain authorized by this scope token"
     )]
     OutOfScope { target_host: String },
+    #[error("target host '{target_host}' is refused by the address policy: {reason}")]
+    AddressNotPermitted { target_host: String, reason: String },
     #[error(
         "scope token does not authorize active exploitation (active_exploitation_authorized=false); \
          re-issue with an explicit allow flag — scanning a domain is not the same permission as \
@@ -165,7 +192,21 @@ impl ScopeToken {
             active_exploitation_authorized,
             issuer_pubkey: signing_key.verifying_key().to_bytes(),
             signature: signature.to_bytes(),
+            address_policy: AddressPolicy::default(),
         }
+    }
+
+    /// The same token under a different [`AddressPolicy`]. The policy is the
+    /// operator's runtime choice and is not part of what the issuer signed.
+    #[must_use]
+    pub fn with_address_policy(mut self, policy: AddressPolicy) -> Self {
+        self.address_policy = policy;
+        self
+    }
+
+    /// The address policy every network call made under this token must obey.
+    pub fn address_policy(&self) -> AddressPolicy {
+        self.address_policy
     }
 
     /// Verifies that `signature` is a valid Ed25519 signature by
@@ -190,6 +231,36 @@ impl ScopeToken {
         verifying_key
             .verify_strict(&message, &signature)
             .map_err(ScopeError::InvalidSignature)
+    }
+
+    /// Checks that this token's issuer is one of `anchors`, and nothing else:
+    /// it does not look at the signature, the domains or the expiry.
+    ///
+    /// Compares the raw `issuer_pubkey` bytes, so it is the same key that
+    /// [`Self::verify_signature`] later uses to verify.
+    pub fn check_issuer(&self, anchors: &TrustAnchors) -> Result<(), UntrustedIssuer> {
+        if anchors.contains(&self.issuer_pubkey) {
+            Ok(())
+        } else {
+            Err(UntrustedIssuer {
+                issuer: issuer_fingerprint(&self.issuer_pubkey),
+            })
+        }
+    }
+
+    /// The full check for a token that came from outside the process: the
+    /// issuer must be pinned ([`Self::check_issuer`]) and the signature must
+    /// verify ([`Self::verify_signature`]).
+    ///
+    /// The issuer is checked **first**. A token signed by a stranger's key is
+    /// reported as `UntrustedIssuer` even if its signature is also broken, and
+    /// no signature work is done on a key nobody chose to trust. A token from
+    /// a pinned issuer whose bytes were altered still fails as
+    /// `InvalidSignature`. Expiry is not checked here; see
+    /// [`assert_in_scope`], which checks it at the moment of use.
+    pub fn verify_trusted(&self, anchors: &TrustAnchors) -> Result<(), ScopeError> {
+        self.check_issuer(anchors)?;
+        self.verify_signature()
     }
 
     /// True if `now` is at or after `expires_at`. The boundary instant
@@ -261,7 +332,37 @@ pub fn assert_in_scope(token: &ScopeToken, target_host: &str) -> Result<(), Scop
             target_host: normalized_target,
         });
     }
-    Ok(())
+    // In scope by name. A host that is itself an address is never resolved,
+    // so the address policy (which the DNS-level guard enforces for names)
+    // has to be applied here, where every probe already passes through.
+    assert_literal_address_permitted(token.address_policy(), &normalized_target)
+}
+
+/// Applies `policy` to a host that is written as an address. Names return
+/// `Ok`: their addresses are checked when they are resolved.
+fn assert_literal_address_permitted(
+    policy: AddressPolicy,
+    normalized_target: &str,
+) -> Result<(), ScopeError> {
+    let bare = match normalized_target.rsplit_once(':') {
+        Some((name, _port)) => name,
+        None => normalized_target,
+    };
+    match host_form(bare) {
+        HostForm::Name => Ok(()),
+        HostForm::Ipv4(ip) => policy.check(std::net::IpAddr::V4(ip)).map_err(|refused| {
+            ScopeError::AddressNotPermitted {
+                target_host: normalized_target.to_string(),
+                reason: refused.to_string(),
+            }
+        }),
+        HostForm::AmbiguousNumeric => Err(ScopeError::AddressNotPermitted {
+            target_host: normalized_target.to_string(),
+            reason: "not a hostname or a canonical dotted-decimal IPv4 address; URL parsers \
+                     read forms like `2130706433` or `0x7f.1` as an address"
+                .to_string(),
+        }),
+    }
 }
 
 /// Guard for **active exploitation** — a separate permission from
@@ -510,7 +611,12 @@ mod tests {
 
     #[test]
     fn plain_hosts_and_host_port_pairs_still_match() {
+        // This test is about how host strings match the token's entries, and
+        // its entries are loopback addresses, so it opts in to the relaxed
+        // address policy. What the default policy does with them is pinned
+        // by the `address_policy` tests below.
         let (_key, token) = token_for(vec!["*.example.com", "127.0.0.1:8081", "localhost"]);
+        let token = token.with_address_policy(AddressPolicy::AllowPrivate);
         for host in [
             "a.example.com",
             "A.Example.COM.",
@@ -700,6 +806,93 @@ mod tests {
         ));
     }
 
+    fn anchors_of(keys: &[&SigningKey]) -> TrustAnchors {
+        TrustAnchors::from_keys(keys.iter().map(|k| k.verifying_key().to_bytes())).unwrap()
+    }
+
+    #[test]
+    fn a_token_from_a_pinned_issuer_is_trusted() {
+        let (key, token) = token_for(vec!["example.com"]);
+        assert!(token.check_issuer(&anchors_of(&[&key])).is_ok());
+        assert!(token.verify_trusted(&anchors_of(&[&key])).is_ok());
+    }
+
+    #[test]
+    fn a_token_from_a_stranger_is_refused_even_though_it_verifies() {
+        // The attack this exists for: whoever can swap the token file signs a
+        // fresh token for any domain with a key they just made.
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (attacker, forged) = token_for(vec!["victim.example"]);
+        forged
+            .verify_signature()
+            .expect("the forgery is self-consistent");
+
+        let anchors = anchors_of(&[&pinned]);
+        let expected = issuer_fingerprint(&attacker.verifying_key().to_bytes());
+        assert!(matches!(
+            forged.verify_trusted(&anchors),
+            Err(ScopeError::UntrustedIssuer(UntrustedIssuer { issuer })) if issuer == expected
+        ));
+        assert!(matches!(
+            forged.check_issuer(&anchors),
+            Err(UntrustedIssuer { .. })
+        ));
+    }
+
+    #[test]
+    fn the_issuer_is_judged_before_the_signature() {
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (_attacker, mut forged) = token_for(vec!["victim.example"]);
+        forged.signature = [0u8; 64];
+        // Signature also broken: the report is about *who*, not about bytes.
+        assert!(matches!(
+            forged.verify_trusted(&anchors_of(&[&pinned])),
+            Err(ScopeError::UntrustedIssuer(_))
+        ));
+    }
+
+    #[test]
+    fn a_pinned_issuers_token_that_was_altered_fails_the_signature() {
+        let (key, mut token) = token_for(vec!["example.com"]);
+        token.domains.push("victim.example".to_string());
+        let anchors = anchors_of(&[&key]);
+        // The issuer is fine, so the anchor check passes on its own...
+        assert!(token.check_issuer(&anchors).is_ok());
+        // ...and the combined check still refuses it.
+        assert!(matches!(
+            token.verify_trusted(&anchors),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn claiming_a_pinned_key_does_not_borrow_its_trust() {
+        // The attacker signs with their own key but writes the pinned
+        // issuer's public key into the token. The anchor matches; the
+        // signature cannot.
+        let (pinned, _) = token_for(vec!["example.com"]);
+        let (_attacker, mut forged) = token_for(vec!["victim.example"]);
+        forged.issuer_pubkey = pinned.verifying_key().to_bytes();
+        assert!(matches!(
+            forged.verify_trusted(&anchors_of(&[&pinned])),
+            Err(ScopeError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn any_of_several_pinned_issuers_is_accepted_for_rotation() {
+        let (old, old_token) = token_for(vec!["example.com"]);
+        let (new, new_token) = token_for(vec!["example.com"]);
+        let anchors = anchors_of(&[&old, &new]);
+        assert!(old_token.verify_trusted(&anchors).is_ok());
+        assert!(new_token.verify_trusted(&anchors).is_ok());
+        // Retiring the old key refuses the old token.
+        assert!(matches!(
+            old_token.verify_trusted(&anchors_of(&[&new])),
+            Err(ScopeError::UntrustedIssuer(_))
+        ));
+    }
+
     #[test]
     fn url_authority_still_verifies_signature_and_expiry() {
         let (_key, mut token) = token_for(vec!["example.com"]);
@@ -719,5 +912,152 @@ mod tests {
             assert_url_authority_in_scope(&expired, "example.com", None),
             Err(ScopeError::Expired { .. })
         ));
+    }
+
+    mod address_policy {
+        use super::*;
+
+        fn token_naming(entries: &[&str]) -> ScopeToken {
+            token_for(entries.to_vec()).1
+        }
+
+        #[test]
+        fn a_new_token_is_public_only() {
+            let token = token_naming(&["example.com"]);
+            assert_eq!(token.address_policy(), AddressPolicy::PublicOnly);
+        }
+
+        #[test]
+        fn by_default_an_in_scope_address_literal_in_an_internal_range_is_refused() {
+            let token = token_naming(&[
+                "127.0.0.1",
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "192.168.1.10",
+                "172.16.0.1",
+                "100.64.0.1",
+                "169.254.169.254",
+                "0.0.0.0",
+            ]);
+            for host in [
+                "127.0.0.1",
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "192.168.1.10",
+                "172.16.0.1",
+                "100.64.0.1",
+                "169.254.169.254",
+                "0.0.0.0",
+            ] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host} is in scope by name but must be refused by address"
+                );
+            }
+        }
+
+        #[test]
+        fn a_public_address_literal_and_any_name_pass_the_address_check() {
+            let token = token_naming(&["8.8.8.8", "8.8.8.8:8443", "localhost", "*.example.com"]);
+            for host in ["8.8.8.8", "8.8.8.8:8443", "localhost", "a.example.com"] {
+                assert!(
+                    assert_in_scope(&token, host).is_ok(),
+                    "{host}: names are checked when they resolve, public literals pass"
+                );
+            }
+        }
+
+        #[test]
+        fn allow_private_opens_internal_ranges_but_not_blocked_ones() {
+            let token = token_naming(&[
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "100.64.0.1",
+                "169.254.169.254",
+                "169.254.1.1",
+                "100.100.100.200",
+                "192.0.0.192",
+                "168.63.129.16",
+                "0.0.0.0",
+                "224.0.0.1",
+            ])
+            .with_address_policy(AddressPolicy::AllowPrivate);
+            for host in ["127.0.0.1:8081", "10.0.0.5", "100.64.0.1"] {
+                assert!(assert_in_scope(&token, host).is_ok(), "{host}");
+            }
+            for host in [
+                "169.254.169.254",
+                "169.254.1.1",
+                "100.100.100.200",
+                "192.0.0.192",
+                "168.63.129.16",
+                "0.0.0.0",
+                "224.0.0.1",
+            ] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host} must stay blocked even with --allow-private-targets"
+                );
+            }
+        }
+
+        #[test]
+        fn a_numeric_host_a_url_parser_would_read_as_an_address_is_refused() {
+            // Matches by name, but `http://2130706433/` is 127.0.0.1 to a URL
+            // parser, so it would skip every check meant for addresses.
+            let token = token_naming(&["2130706433", "0x7f.1", "127.1", "010.0.0.1"])
+                .with_address_policy(AddressPolicy::AllowPrivate);
+            for host in ["2130706433", "0x7f.1", "127.1", "010.0.0.1"] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_out_of_scope_address_is_out_of_scope_not_an_address_error() {
+            let token = token_naming(&["example.com"]);
+            assert!(matches!(
+                assert_in_scope(&token, "127.0.0.1"),
+                Err(ScopeError::OutOfScope { .. })
+            ));
+        }
+
+        #[test]
+        fn the_policy_is_not_signed_serialized_or_readable_from_a_token_file() {
+            let token = token_naming(&["8.8.8.8"]).with_address_policy(AddressPolicy::AllowPrivate);
+            // Relaxing the policy does not touch what the issuer signed.
+            assert!(token.verify_signature().is_ok());
+
+            let json = serde_json::to_string(&token).expect("serialize");
+            assert!(!json.contains("address_policy"), "{json}");
+            assert!(!json.contains("AllowPrivate"), "{json}");
+            let back: ScopeToken = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.address_policy(), AddressPolicy::PublicOnly);
+            assert!(back.verify_signature().is_ok());
+
+            // A token file that claims a policy cannot grant itself one.
+            let mut value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            value["address_policy"] = serde_json::json!("AllowPrivate");
+            let forged: ScopeToken = serde_json::from_value(value).expect("extra field ignored");
+            assert_eq!(forged.address_policy(), AddressPolicy::PublicOnly);
+        }
+
+        #[test]
+        fn the_policy_survives_a_clone() {
+            let token =
+                token_naming(&["example.com"]).with_address_policy(AddressPolicy::AllowPrivate);
+            assert_eq!(token.clone().address_policy(), AddressPolicy::AllowPrivate);
+        }
     }
 }

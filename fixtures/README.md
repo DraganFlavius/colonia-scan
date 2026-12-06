@@ -262,6 +262,7 @@ HTTP clients still see `/.git/HEAD`.
 ## Safety
 
 - Every published port in `docker-compose.yml` is bound to `127.0.0.1` (`"127.0.0.1:HOST:CONTAINER"`), so none of these services is reachable from the local network. Keep that prefix on any port you add.
+- Everything here is on loopback, which the scanner refuses by default (address policy, threat model T-13). Scanning the fixture needs `colonia run --allow-private-targets`; the end-to-end tests opt in in code.
 - Dummy credentials only (`API_KEY=dummy-not-real-12345`). Not real secrets.
 - The nginx config under `exposed-git/nginx.conf` **intentionally** serves `.git`. That misconfiguration is the point of the fixture and is scoped to this compose stack.
 - `unauth-redis-host` and `unauth-mongo-host` are **intentionally unauthenticated**. That is the finding. They listen on non-default host ports (6380, 27018) so they do not collide with a developer’s own Redis/Mongo, and they must not be published beyond localhost / the CI runner network.

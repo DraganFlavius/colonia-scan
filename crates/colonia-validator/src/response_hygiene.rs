@@ -269,7 +269,9 @@ pub async fn check_open_redirect(
     // come from defaults; scope was already checked above.
     let _ = http; // caller-supplied client is the scope/auth contract seam;
     // redirect following must be disabled independently.
-    let no_follow = Client::builder()
+    // The guarded constructor keeps this client under the same address policy
+    // as every other scan client.
+    let no_follow = colonia_common::guarded_net::guarded_client_builder(token.address_policy())
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to build no-follow HTTP client for open-redirect probe")?;
@@ -518,6 +520,8 @@ mod tests {
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -528,6 +532,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn classes_of(candidates: &[Candidate]) -> Vec<VulnClass> {

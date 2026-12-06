@@ -37,10 +37,11 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::guarded_net::guarded_client_builder;
+use colonia_common::net_policy::AddressPolicy;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
-use reqwest::Client;
 use reqwest::redirect::Policy;
 use reqwest::tls::{TlsInfo, Version as ReqwestTlsVersion};
 use uuid::Uuid;
@@ -150,7 +151,7 @@ pub async fn observe_tls_handshake(
     token: &ScopeToken,
 ) -> anyhow::Result<TlsHandshakeObservation> {
     assert_in_scope(token, host)?;
-    observe_live_handshake(host).await
+    observe_live_handshake(host, token.address_policy()).await
 }
 
 /// Pure evaluator used by production after a live observe and by unit tests
@@ -265,12 +266,15 @@ fn merge_extra(raw: &serde_json::Value, specific: serde_json::Value) -> serde_js
     serde_json::Value::Object(out)
 }
 
-async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObservation> {
+async fn observe_live_handshake(
+    host: &str,
+    policy: AddressPolicy,
+) -> anyhow::Result<TlsHandshakeObservation> {
     let (name, port) = split_host_port(host);
     let url = format!("https://{name}:{port}/");
 
     // Validating client: platform certificate verification ON (the default).
-    let validating = Client::builder()
+    let validating = guarded_client_builder(policy)
         .tls_info(true)
         .redirect(Policy::none())
         .timeout(Duration::from_secs(15))
@@ -300,7 +304,7 @@ async fn observe_live_handshake(host: &str) -> anyhow::Result<TlsHandshakeObserv
             // bad cert — it is not a silent relaxation of Colonia's scanner
             // security posture for ordinary HTTP.
             // ------------------------------------------------------------------
-            let accepting = Client::builder()
+            let accepting = guarded_client_builder(policy)
                 .tls_info(true)
                 .tls_danger_accept_invalid_certs(true)
                 .tls_danger_accept_invalid_hostnames(true)
@@ -440,6 +444,8 @@ mod tests {
     use colonia_common::scope::generate_dev_keypair;
     use colonia_common::timestamp::Duration;
 
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -450,6 +456,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     fn reasons_of(candidates: &[Candidate]) -> Vec<String> {

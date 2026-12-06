@@ -6,6 +6,7 @@
 
 use clap::Parser;
 use colonia_common::scope::ScopeToken;
+use colonia_common::trust::TrustAnchors;
 use colonia_verify::{VerifyError, load_scope_token, replay, verify_artifact};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,10 +24,11 @@ struct Cli {
     #[arg(long)]
     signature: PathBuf,
 
-    /// Path to the issuer's public key: one line of hex-encoded, 32 raw
-    /// Ed25519 public-key bytes, obtained out-of-band from whoever you
-    /// trust to have signed this artifact -- never read from inside the
-    /// artifact file itself.
+    /// Path to the public key of whoever signed this *artifact*: one line of
+    /// hex-encoded, 32 raw Ed25519 public-key bytes, obtained out-of-band
+    /// from whoever you trust to have signed it -- never read from inside
+    /// the artifact file itself. (Not the issuer of the scope token; that is
+    /// --issuer-pubkey.)
     #[arg(long)]
     pubkey: PathBuf,
 
@@ -47,6 +49,24 @@ struct Cli {
     /// needs no scope token.
     #[arg(long)]
     scope_token: Option<PathBuf>,
+
+    /// With --replay: allow connecting to loopback, private (RFC 1918),
+    /// shared (RFC 6598) and unique-local addresses. By default a replay only
+    /// connects to globally routable addresses, so evidence (or DNS) cannot
+    /// steer it at 127.0.0.1, an internal network or a cloud metadata
+    /// service. Link-local, cloud-metadata, multicast and reserved ranges
+    /// stay blocked even with this flag.
+    #[arg(long, requires = "replay")]
+    allow_private_targets: bool,
+
+    /// Public key of an issuer you trust to authorize replays: a file holding
+    /// one line of hex-encoded, 32 raw Ed25519 public-key bytes (what
+    /// `colonia keygen` writes to `issuer.pub`), obtained out-of-band from
+    /// the issuer -- never taken from the scope token itself. Required with
+    /// --replay; may be passed more than once. A scope token signed by any
+    /// other key is refused, however valid its signature.
+    #[arg(long = "issuer-pubkey", value_name = "FILE", requires = "replay")]
+    issuer_pubkey: Vec<PathBuf>,
 }
 
 #[tokio::main]
@@ -64,8 +84,30 @@ async fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         };
-        match load_scope_token(scope_token_path) {
-            Ok(token) => Some(token),
+        if cli.issuer_pubkey.is_empty() {
+            println!(
+                "FAIL: --replay requires --issuer-pubkey <path> (the public key of the issuer you \
+                 trust to authorize this replay; a scope token's signature alone only proves it \
+                 is self-consistent) -- refusing to make any live request without one"
+            );
+            return ExitCode::FAILURE;
+        }
+        let anchors = match TrustAnchors::from_files(&cli.issuer_pubkey) {
+            Ok(anchors) => anchors,
+            Err(err) => {
+                println!("FAIL: --issuer-pubkey rejected: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match load_scope_token(scope_token_path, &anchors) {
+            Ok(token) => {
+                let policy = if cli.allow_private_targets {
+                    colonia_common::net_policy::AddressPolicy::AllowPrivate
+                } else {
+                    colonia_common::net_policy::AddressPolicy::PublicOnly
+                };
+                Some(token.with_address_policy(policy))
+            }
             Err(err) => {
                 println!("FAIL: {err}");
                 return ExitCode::FAILURE;

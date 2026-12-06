@@ -22,10 +22,16 @@
 //! [`scope::assert_active_exploitation_authorized`] — a separate, signed
 //! permission, not folded into `assert_in_scope`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
+
 pub mod artifact;
+pub mod egress;
 pub mod finding;
+#[cfg(feature = "address-policy")]
+pub mod guarded_net;
 #[cfg(feature = "bounded-body")]
 pub mod http_body;
+pub mod net_policy;
 #[cfg(feature = "openai-triage")]
 pub mod openai_triage;
 pub mod proof;
@@ -35,6 +41,7 @@ pub mod sqlmap_contract;
 pub mod timestamp;
 pub mod triage_contract;
 pub mod triage_eval;
+pub mod trust;
 pub mod validator_contract;
 
 /// Internal serde helper for fixed-size byte arrays wider than 32 bytes.

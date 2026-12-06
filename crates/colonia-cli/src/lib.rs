@@ -15,7 +15,9 @@
 //!
 //! # A deliberate addition beyond the literal `colonia run` command shape
 //! `colonia run --domain <domain> --scope-token <path> --out <dir>` is
-//! exactly the required shape. Two more, *optional* flags are added on
+//! the required shape, plus the mandatory `--issuer-pubkey <file>` that names
+//! the issuer whose tokens are trusted (see [`colonia_common::trust`]). Two
+//! more, *optional* flags are added on
 //! top of it -- `--skip-crtsh` and `--seed-host <HOST>` (repeatable) -- for
 //! a concrete, structural reason: `crt.sh` certificate-transparency
 //! enumeration only discovers real, publicly-issued-certificate hostnames
@@ -41,10 +43,16 @@
 //! # Val B triage
 //! [`run_pipeline`] accepts an optional [`colonia_common::triage_contract::TriageEngine`].
 //! `colonia run` constructs [`colonia_common::openai_triage::OpenAiTriageEngine`]
-//! when `OPENAI_API_KEY` is set and passes it through; otherwise it passes
-//! `None` and NeedsProof candidates fail closed at the prover gate (same as
-//! any other caller that omits an engine). Confirmed candidates never call
-//! triage.
+//! **only when the operator passes `--triage`** (and `OPENAI_API_KEY` is set;
+//! `--triage` without a key is an error, not a silent no-op) and passes it
+//! through; otherwise it passes `None` and NeedsProof candidates fail closed
+//! at the prover gate (same as any other caller that omits an engine). A key
+//! in the environment is not consent: nothing is sent without the flag.
+//! Confirmed candidates never call triage. What is sent is redacted first
+//! (see [`colonia_common::egress`]) and every message is recorded in
+//! `triage-egress.json` next to the artifacts ([`write_triage_egress_ledger`]).
+
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,6 +60,7 @@ use std::path::{Path, PathBuf};
 use colonia_common::scope::{ScopeError, ScopeToken, generate_dev_keypair};
 use colonia_common::timestamp::{Duration, Timestamp};
 use colonia_common::triage_contract::TriageEngine;
+use colonia_common::trust::{TrustAnchors, UntrustedIssuer, issuer_fingerprint};
 use colonia_common::validator_contract::{Candidate, TakeoverFingerprint};
 use colonia_recon::{CrtShOptions, Recon};
 use colonia_validator::{ServiceKind, VersionLookupCache};
@@ -83,6 +92,17 @@ pub enum ScopeTokenLoadError {
     Unreadable { path: String, reason: String },
     #[error("--scope-token file ({path}) is not a valid ScopeToken JSON document: {reason}")]
     Malformed { path: String, reason: String },
+    /// The token verifies (or would), but its issuer is not one the operator
+    /// pinned with `--issuer-pubkey`. Reported on its own because the fix is
+    /// different from a bad signature: the operator has to decide whether to
+    /// trust this issuer, not regenerate the token.
+    #[error(
+        "scope token was issued by {issuer}, which is not among the pinned issuer keys ({pinned}); \
+         pass the public key of whoever issued this token with --issuer-pubkey only if you \
+         trust them to authorize this scan",
+        pinned = pinned.join(", ")
+    )]
+    UntrustedIssuer { issuer: String, pinned: Vec<String> },
     #[error("scope token is invalid: {0}")]
     Invalid(#[source] ScopeError),
     #[error("scope token expired at {expires_at} (checked at {now})")]
@@ -92,12 +112,21 @@ pub enum ScopeTokenLoadError {
     },
 }
 
-/// Loads `path` as a [`ScopeToken`] and eagerly verifies it: signature
-/// first, then expiry. Returns a specific, distinct error for each way
-/// this can fail -- never a single generic "token rejected" message --
-/// and rejects immediately, before `colonia run` starts any pipeline
-/// stage, exactly as required.
-pub fn load_and_verify_scope_token(path: &Path) -> Result<ScopeToken, ScopeTokenLoadError> {
+/// Loads `path` as a [`ScopeToken`] and eagerly verifies it: issuer first
+/// (the token's `issuer_pubkey` must be one of `anchors`), then signature,
+/// then expiry. Returns a specific, distinct error for each way this can
+/// fail -- never a single generic "token rejected" message -- and rejects
+/// immediately, before `colonia run` starts any pipeline stage, exactly as
+/// required.
+///
+/// `anchors` is a mandatory argument, not an `Option`: there is no way to
+/// ask this function for "any issuer". A token's signature alone proves only
+/// that it is self-consistent, since the issuer key travels inside it (see
+/// [`colonia_common::trust`]).
+pub fn load_and_verify_scope_token(
+    path: &Path,
+    anchors: &TrustAnchors,
+) -> Result<ScopeToken, ScopeTokenLoadError> {
     let text = std::fs::read_to_string(path).map_err(|e| ScopeTokenLoadError::Unreadable {
         path: path.display().to_string(),
         reason: e.to_string(),
@@ -107,9 +136,15 @@ pub fn load_and_verify_scope_token(path: &Path) -> Result<ScopeToken, ScopeToken
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-    token
-        .verify_signature()
-        .map_err(ScopeTokenLoadError::Invalid)?;
+    token.verify_trusted(anchors).map_err(|err| match err {
+        ScopeError::UntrustedIssuer(UntrustedIssuer { issuer }) => {
+            ScopeTokenLoadError::UntrustedIssuer {
+                issuer,
+                pinned: anchors.fingerprints(),
+            }
+        }
+        other => ScopeTokenLoadError::Invalid(other),
+    })?;
     let now = Timestamp::now();
     if token.is_expired(now) {
         return Err(ScopeTokenLoadError::Expired {
@@ -158,6 +193,11 @@ pub struct RunSummary {
     pub target: String,
     pub timestamp: Timestamp,
     pub scope_token_id: String,
+    /// Fingerprint (`sha256:<hex>`) of the issuer key that signed the scope
+    /// token this run was authorized by -- the key the operator pinned with
+    /// `--issuer-pubkey`. Lets an artifact consumer see who authorized the
+    /// scan without opening the token.
+    pub scope_issuer_fingerprint: String,
     pub findings_by_class: BTreeMap<String, usize>,
     pub findings_by_category: BTreeMap<String, usize>,
     pub total_findings: usize,
@@ -321,6 +361,7 @@ pub async fn run_pipeline(
         target: domain.to_string(),
         timestamp: Timestamp::now(),
         scope_token_id: scope_token_id(token),
+        scope_issuer_fingerprint: issuer_fingerprint(&token.issuer_pubkey),
         findings_by_class,
         findings_by_category,
         total_findings: artifacts.len(),
@@ -573,6 +614,40 @@ fn bare_host(host: &str) -> &str {
 // exercise the pipeline with locally, not as a template for how a real
 // deployment should manage either.
 
+/// File name of the record of everything sent to the triage model.
+pub const TRIAGE_EGRESS_FILE: &str = "triage-egress.json";
+
+#[derive(Serialize)]
+struct TriageEgressLedger<'a> {
+    schema_version: u32,
+    /// Where the messages went.
+    provider: &'static str,
+    messages_sent: usize,
+    records: &'a [colonia_common::openai_triage::EgressRecord],
+}
+
+/// Writes the record of every message sent to the triage model to
+/// `<out_dir>/triage-egress.json` and returns its path.
+///
+/// Written even when `records` is empty: a run that enabled triage and sent
+/// nothing says so, which is what a client asks for. The file holds the
+/// redacted user messages as they were sent, never a secret value.
+pub fn write_triage_egress_ledger(
+    out_dir: &Path,
+    records: &[colonia_common::openai_triage::EgressRecord],
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(out_dir)?;
+    let path = out_dir.join(TRIAGE_EGRESS_FILE);
+    let ledger = TriageEgressLedger {
+        schema_version: 1,
+        provider: "openai",
+        messages_sent: records.len(),
+        records,
+    };
+    std::fs::write(&path, serde_json::to_vec_pretty(&ledger)?)?;
+    Ok(path)
+}
+
 /// LOCAL DEV TOOL: generates a throwaway Ed25519 keypair and writes it to
 /// `out_dir/issuer.key` (hex-encoded 32-byte seed) and `out_dir/issuer.pub`
 /// (hex-encoded 32-byte public key). Not the production key-management
@@ -716,6 +791,10 @@ mod tests {
         std::env::temp_dir().join(format!("colonia-cli-test-{label}-{}", Uuid::new_v4()))
     }
 
+    fn pinned(key: &SigningKey) -> TrustAnchors {
+        TrustAnchors::from_keys([key.verifying_key().to_bytes()]).unwrap()
+    }
+
     #[test]
     fn load_and_verify_accepts_a_valid_unexpired_token() {
         let signing_key = generate_dev_keypair();
@@ -728,7 +807,8 @@ mod tests {
         let dir = unique_temp_dir("valid-token");
         let path = write_token(&dir, &token);
 
-        let loaded = load_and_verify_scope_token(&path).expect("a valid token must load");
+        let loaded = load_and_verify_scope_token(&path, &pinned(&signing_key))
+            .expect("a valid token must load");
         assert_eq!(loaded.domains, token.domains);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -747,7 +827,7 @@ mod tests {
         let dir = unique_temp_dir("tampered-token");
         let path = write_token(&dir, &token);
 
-        let err = load_and_verify_scope_token(&path).unwrap_err();
+        let err = load_and_verify_scope_token(&path, &pinned(&signing_key)).unwrap_err();
         assert!(
             matches!(err, ScopeTokenLoadError::Invalid(_)),
             "a tampered signature must be reported as Invalid, not any other reason, got {err:?}"
@@ -768,7 +848,7 @@ mod tests {
         let dir = unique_temp_dir("expired-token");
         let path = write_token(&dir, &token);
 
-        let err = load_and_verify_scope_token(&path).unwrap_err();
+        let err = load_and_verify_scope_token(&path, &pinned(&signing_key)).unwrap_err();
         assert!(
             matches!(err, ScopeTokenLoadError::Expired { .. }),
             "an expired token must be reported as Expired specifically, not any other reason, got {err:?}"
@@ -784,7 +864,7 @@ mod tests {
         let path = dir.join("scope.json");
         std::fs::write(&path, "not json at all").unwrap();
 
-        let err = load_and_verify_scope_token(&path).unwrap_err();
+        let err = load_and_verify_scope_token(&path, &pinned(&generate_dev_keypair())).unwrap_err();
         assert!(matches!(err, ScopeTokenLoadError::Malformed { .. }));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -793,8 +873,103 @@ mod tests {
     #[test]
     fn load_and_verify_reports_a_missing_file_distinctly() {
         let missing = unique_temp_dir("missing-token").join("does-not-exist.json");
-        let err = load_and_verify_scope_token(&missing).unwrap_err();
+        let err =
+            load_and_verify_scope_token(&missing, &pinned(&generate_dev_keypair())).unwrap_err();
         assert!(matches!(err, ScopeTokenLoadError::Unreadable { .. }));
+    }
+
+    fn token_signed_by(key: &SigningKey, issued: Timestamp, expires: Timestamp) -> ScopeToken {
+        ScopeToken::sign_new(vec!["example.com".to_string()], issued, expires, key)
+    }
+
+    #[test]
+    fn load_and_verify_refuses_a_token_from_an_unpinned_issuer() {
+        let pinned_key = generate_dev_keypair();
+        let attacker = generate_dev_keypair();
+        // Self-consistent, unexpired, in every way a good token except who
+        // signed it.
+        let token = token_signed_by(
+            &attacker,
+            Timestamp::now(),
+            Timestamp::now() + Duration::hours(1),
+        );
+        let dir = unique_temp_dir("unpinned-issuer");
+        let path = write_token(&dir, &token);
+
+        let err = load_and_verify_scope_token(&path, &pinned(&pinned_key)).unwrap_err();
+        let attacker_fp = issuer_fingerprint(&attacker.verifying_key().to_bytes());
+        let pinned_fp = issuer_fingerprint(&pinned_key.verifying_key().to_bytes());
+        match &err {
+            ScopeTokenLoadError::UntrustedIssuer { issuer, pinned } => {
+                assert_eq!(issuer, &attacker_fp);
+                assert_eq!(pinned, &vec![pinned_fp.clone()]);
+            }
+            other => panic!("expected UntrustedIssuer, got {other:?}"),
+        }
+        // The operator can compare both sides from the message alone.
+        let message = err.to_string();
+        assert!(message.contains(&attacker_fp) && message.contains(&pinned_fp));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_and_verify_judges_the_issuer_before_signature_and_expiry() {
+        let pinned_key = generate_dev_keypair();
+        let attacker = generate_dev_keypair();
+        let mut token = token_signed_by(
+            &attacker,
+            Timestamp::now() - Duration::hours(2),
+            Timestamp::now() - Duration::hours(1),
+        );
+        token.signature[0] ^= 0xFF;
+        let dir = unique_temp_dir("issuer-first");
+        let path = write_token(&dir, &token);
+
+        // Expired *and* badly signed, but the first thing wrong is who.
+        let err = load_and_verify_scope_token(&path, &pinned(&pinned_key)).unwrap_err();
+        assert!(
+            matches!(err, ScopeTokenLoadError::UntrustedIssuer { .. }),
+            "got {err:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_and_verify_accepts_any_of_several_pinned_issuers() {
+        let old = generate_dev_keypair();
+        let new = generate_dev_keypair();
+        let anchors = TrustAnchors::from_keys([
+            old.verifying_key().to_bytes(),
+            new.verifying_key().to_bytes(),
+        ])
+        .unwrap();
+        let dir = unique_temp_dir("rotation");
+        for key in [&old, &new] {
+            let token =
+                token_signed_by(key, Timestamp::now(), Timestamp::now() + Duration::hours(1));
+            let path = write_token(&dir, &token);
+            assert!(load_and_verify_scope_token(&path, &anchors).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_token_issued_with_keygens_key_loads_against_keygens_pub_file() {
+        // The documented flow, end to end in-process: keygen writes issuer.pub,
+        // the operator pins it, a token issued with issuer.key is accepted.
+        let dir = unique_temp_dir("keygen-flow");
+        let (key_path, pub_path) = keygen(&dir).unwrap();
+        let signing_key = load_signing_key(&key_path).unwrap();
+        let token = issue_scope("example.com", &[], 1, &signing_key, false);
+        let token_path = dir.join("scope.json");
+        std::fs::write(&token_path, serde_json::to_string(&token).unwrap()).unwrap();
+
+        let anchors = TrustAnchors::from_files(&[pub_path]).unwrap();
+        assert!(load_and_verify_scope_token(&token_path, &anchors).is_ok());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

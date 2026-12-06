@@ -80,6 +80,16 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   `dependabot[bot]`, because GitHub withholds repository secrets from those
   runs. Every other author, and every push to `main`, still requires
   `OPENAI_API_KEY` and still fails without it.
+- **Breaking: `--issuer-pubkey` is required** on `colonia run` and on
+  `colonia-verify --replay` (#61, threat-model O-04). Name the public key of
+  the issuer you trust: the `issuer.pub` that `colonia keygen` wrote, or your
+  issuer's key obtained out-of-band. Repeat the flag to trust several issuers.
+  A run without it exits with a message before anything is scanned or any
+  directory is created. In the library, `colonia_cli::load_and_verify_scope_token`
+  and `colonia_verify::load_scope_token` take a `&colonia_common::trust::TrustAnchors`
+  as a second argument, and `ScopeError` gains an `UntrustedIssuer` variant.
+  `run-summary.json` gains `scope_issuer_fingerprint`; existing fields are
+  unchanged and the scope-token and artifact wire formats are untouched.
 
 ### Fixed
 
@@ -114,6 +124,28 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   (a 204, a bare redirect) as matching the recorded evidence: an empty string
   is a substring of everything, so it always counted as a match. It is now
   reported as drift.
+- **Triage is opt-in and secret values are not sent (#60, threat model
+  O-07).** `colonia run` used to send ambiguous findings to OpenAI whenever
+  `OPENAI_API_KEY` was set, and for an exposed `.env` the message carried the
+  captured `KEY=value` lines in full, live secrets included. Now: nothing is
+  sent unless `--triage` is passed (a key in the environment is not consent;
+  `--triage` without a key is an error before anything is scanned). Every
+  message goes through `colonia_common::egress`: secret-shaped values
+  (assignments to secret-named keys, provider tokens, JWTs, private keys,
+  `Bearer`/`Basic` credentials, URL passwords, long high-entropy words) are
+  replaced by markers and described only by length, provider prefix, character
+  classes and placeholder words; the excerpt is capped at 4000 characters; a
+  raw context cannot be turned into a message (the prompt builder takes the
+  redacted type). The triage system prompt was rewritten for that input. A
+  banner on stderr states what leaves, and every message actually sent
+  (retries and failed attempts included) is written, with its exact text and
+  a SHA-256 of the request, to `OUT/triage-egress.json`. Detection is pattern
+  based: a secret in an unrecognised shape, and personal data that is not a
+  secret, are not caught (see T-22 in `docs/THREAT_MODEL.md`).
+  **Visible changes:** ambiguous findings are no longer triaged unless
+  `--triage` is passed (they fail closed at the prover gate, as they already
+  did without a key); with `--triage` the model sees descriptions, not values,
+  so its verdicts can differ from before.
 - Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
   on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
   `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1
@@ -136,6 +168,29 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   commit SHA (the release workflow already was), the workflow token is
   read-only by default, and Dependabot proposes the pin updates weekly so they
   do not go stale.
+- **Address policy: no connections to internal addresses by default (#59,
+  threat model O-03).** Scope was decided by name, so a name in scope that
+  resolved to `127.0.0.1`, a private range or a cloud metadata address (for
+  example by DNS rebinding) made the scanner probe an internal service from
+  inside the operator's network. Every target-facing client is now built by
+  `colonia_common::guarded_net::guarded_client_builder`, whose resolver checks
+  the addresses that are actually dialed, including on every redirect hop; the
+  raw TCP probes check every resolved address; `assert_in_scope` judges IP
+  literals and numeric host spellings (`2130706433`, `0x7f.1`, `127.1`); and a
+  sqlmap scan is not started unless every address of the target is permitted.
+  Loopback, RFC 1918, shared and unique-local addresses are refused by
+  default; link-local, the cloud metadata endpoints and other special ranges
+  are refused always, even with `--allow-private-targets`. System proxy
+  settings are ignored for scan targets. A clippy rule now forbids building a
+  plain `reqwest` client in production code, so a new probe cannot skip the
+  policy. Residuals (sqlmap re-resolves the name itself; no IPv6 test
+  environment) are listed under T-13 in `docs/THREAT_MODEL.md`.
+  **Visible changes:** scanning `localhost`, `127.0.0.1` or any private
+  address now needs `--allow-private-targets` on `colonia run` (and on
+  `colonia-verify --replay` for artifacts recorded against such a host); the
+  flag prints a warning; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are no longer
+  honoured for scan targets (a warning says so if they are set); a sqlmapapi
+  URL given as `http://localhost:...` is refused by default, use `127.0.0.1`.
 - **Signing key permissions (#58, threat model O-06).** `colonia keygen`
   wrote `issuer.key` with the default umask, which on a shared machine is
   usually readable by every local user, and `--signing-key` loaded any file.
@@ -197,3 +252,16 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   signed. Visible change: a page over 8 MiB is no longer scanned (no finding is
   reported for it), and a crt.sh listing over 64 MiB is an error that names
   the cap.
+
+- **Scope tokens are accepted only from a pinned issuer (#61, O-04).** A
+  `ScopeToken` carries its own issuer key, so its signature proved only that it
+  was self-consistent: anyone who could replace the token file could sign a
+  token for any domain with a key they had just made, and `colonia run` and
+  `colonia-verify --replay` accepted it. Both now require `--issuer-pubkey` and
+  refuse a token from any other issuer, naming both fingerprints. The issuer is
+  judged before the signature and expiry. Pinned keys must be valid, non-weak
+  Ed25519 points in a regular file under 256 bytes; there is no environment,
+  config-file or built-in fallback and no flag that trusts any issuer. The run
+  banner and `run-summary.json` record the issuer's fingerprint. This does not
+  stop an operator who pins their own key: that needs anchors the operator
+  cannot edit (see `docs/THREAT_MODEL.md`, T-35).

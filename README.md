@@ -137,6 +137,10 @@ the fixture-based, full pipeline walkthrough, run the same way in CI:
 COLONIA_CLI_E2E_TESTS=1 cargo test -p colonia-cli --test e2e -- --include-ignored --nocapture
 ```
 
+Pointing the compiled `colonia run` at the fixture (or any host on loopback or
+a private network) needs `--allow-private-targets`; the end-to-end test sets
+the same opt-in in code.
+
 Against a **real** authorized target (a domain you have documented,
 written authorization to test, reachable on its normal ports), the
 compiled binary needs nothing extra:
@@ -145,7 +149,7 @@ compiled binary needs nothing extra:
 ./target/debug/colonia issue-scope --domain your-authorized-domain.com \
   --days 1 --key ./keys/issuer.key --out ./scope.json
 ./target/debug/colonia run --domain your-authorized-domain.com \
-  --scope-token ./scope.json --out ./out
+  --scope-token ./scope.json --issuer-pubkey ./keys/issuer.pub --out ./out
 ./verify.sh ./out/artifact-<finding-id>.json ./out/artifact-<finding-id>.sig ./out/prover.pub
 ```
 
@@ -162,6 +166,33 @@ has documented, explicit, written authorization to test.** There is no
   signed `ScopeToken` and calls `assert_in_scope` before doing anything —
   see `crates/colonia-common/src/scope.rs`. An out-of-scope host is
   rejected, not queried.
+- **Internal addresses are refused by default.** A name that is in scope but
+  resolves to loopback, a private (RFC 1918), shared or unique-local address is
+  not connected to, and addresses that are never a legitimate target
+  (link-local, cloud metadata such as `169.254.169.254`, multicast, reserved
+  ranges) are refused even when you opt in. This covers HTTP, redirect hops,
+  the TLS and TCP probes and sqlmap. To scan the local fixture or a lab on a
+  private network, pass `--allow-private-targets` to `colonia run` (and to
+  `colonia-verify --replay` for artifacts recorded against such a host); it
+  opens only the loopback/private class and prints a warning. System proxy
+  settings are ignored for scan targets. See T-13 in
+  [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+- **Nothing is sent to a third party unless you ask.** Ambiguous findings
+  (Val B) are judged by OpenAI's triage model only when you pass `--triage`
+  to `colonia run` (and `OPENAI_API_KEY` is set); a key in the environment is
+  not consent. What is sent is a redacted excerpt: secret values are replaced
+  by markers and described by length, provider prefix and character classes,
+  never sent, and every message is recorded in `OUT/triage-egress.json`.
+  Detection is pattern based, so check your client's terms first. See T-22 in
+  [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+- A scope token is accepted only from an issuer you name. `colonia run` and
+  `colonia-verify --replay` require `--issuer-pubkey <file>` (repeat it to
+  trust several issuers): the public key of whoever issued the token,
+  obtained out-of-band, never taken from the token itself, whose signature
+  alone proves only that it is self-consistent. A token from any other issuer
+  is refused before anything is scanned. This keeps a swapped or forged token
+  from being used; it does not stop an operator who pins their own key. See
+  `docs/THREAT_MODEL.md` (T-35).
 - `colonia keygen` and `colonia issue-scope` are **local development
   tools only**, clearly marked as such in their own `--help` text. A
   real deployment's signing identity and scope-token issuance must be

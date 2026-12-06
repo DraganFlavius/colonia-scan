@@ -8,7 +8,7 @@ license-file.workspace = true
 description = "Turns colonia-recon output into candidate findings for Colonia: takeover confirmation, exposed-.git detection, response-hygiene, known-path, DNS-hygiene, TLS-health, unauthenticated-service, reflected-XSS, SSTI, and version-banner fingerprint checks."
 
 [dependencies]
-colonia-common = { path = "../colonia-common", features = ["bounded-body"] }
+colonia-common = { path = "../colonia-common", features = ["bounded-body", "address-policy"] }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
 regex = { workspace = true }

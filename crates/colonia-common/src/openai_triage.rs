@@ -24,13 +24,28 @@
 //! 3. [`TriageError::MalformedResponse`] — body/`content` not parseable as
 //!    [`TriageModelOutput`] after one retry.
 //!
+//! # What leaves the machine
+//! Nothing is sent unless the operator asked for it (`colonia run --triage`),
+//! and the context is redacted first: [`crate::egress::EgressContext`] is the
+//! only thing the prompt builder accepts, so a secret value cannot be put on
+//! the wire by mistake. Every message that is sent (including a retry) is
+//! recorded in an in-memory ledger, [`OpenAiTriageEngine::egress_records`],
+//! with the exact text of the user message and a hash of the request, so the
+//! operator can show a client precisely what was shared.
+//!
 //! Enabled only with feature `openai-triage`.
+
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use crate::egress::{EgressContext, EgressReport};
 use crate::http_body;
+use crate::timestamp::Timestamp;
 use crate::triage_contract::{
     TRIAGE_SCHEMA_NAME, TRIAGE_SYSTEM_PROMPT, TriageContext, TriageEngine, TriageError,
     TriageModelOutput, TriageVerdict, build_triage_user_prompt, triage_json_schema,
@@ -47,6 +62,26 @@ pub const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1
 /// `CONTRACT.md` (why not a larger reasoning model / why not GPT-4o-mini).
 pub const DEFAULT_TRIAGE_MODEL: &str = "gpt-5-nano";
 
+/// One message sent to the triage model, as it left the machine.
+///
+/// A malformed-response retry is a second message and gets its own record.
+#[derive(Debug, Clone, Serialize)]
+pub struct EgressRecord {
+    pub sent_at: Timestamp,
+    pub endpoint: String,
+    pub model: String,
+    pub vuln_class: &'static str,
+    /// Size of the whole JSON request body, in bytes.
+    pub request_bytes: usize,
+    /// SHA-256 (hex) of the exact request body bytes.
+    pub request_sha256: String,
+    /// What was redacted or cut from the snippet before sending.
+    pub report: EgressReport,
+    /// The user message, verbatim. The system prompt is a constant of this
+    /// build and is not repeated here.
+    pub user_message: String,
+}
+
 /// Live [`TriageEngine`] backed by OpenAI Chat Completions + strict schema.
 #[derive(Debug)]
 pub struct OpenAiTriageEngine {
@@ -55,6 +90,7 @@ pub struct OpenAiTriageEngine {
     model: String,
     /// Overridable for wiremock.
     endpoint: String,
+    ledger: Mutex<Vec<EgressRecord>>,
 }
 
 impl OpenAiTriageEngine {
@@ -84,15 +120,24 @@ impl OpenAiTriageEngine {
             api_key,
             model,
             endpoint,
+            ledger: Mutex::new(Vec::new()),
         }
     }
 
-    fn request_body(&self, ctx: &TriageContext) -> Value {
+    /// Every message sent so far, oldest first.
+    pub fn egress_records(&self) -> Vec<EgressRecord> {
+        self.ledger
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default()
+    }
+
+    fn request_body(&self, user_message: &str) -> Value {
         json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": TRIAGE_SYSTEM_PROMPT },
-                { "role": "user", "content": build_triage_user_prompt(ctx) }
+                { "role": "user", "content": user_message }
             ],
             "response_format": {
                 "type": "json_schema",
@@ -105,13 +150,44 @@ impl OpenAiTriageEngine {
         })
     }
 
-    async fn once(&self, ctx: &TriageContext) -> Result<TriageVerdict, TriageError> {
+    async fn once(&self, egress: &EgressContext) -> Result<TriageVerdict, TriageError> {
+        let user_message = build_triage_user_prompt(egress);
+        let body = serde_json::to_vec(&self.request_body(&user_message))
+            .map_err(|e| TriageError::Network(format!("encoding request: {e}")))?;
+        let record = EgressRecord {
+            sent_at: Timestamp::now(),
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            vuln_class: egress.vuln_class().name(),
+            request_bytes: body.len(),
+            request_sha256: Sha256::digest(&body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            report: egress.report(),
+            user_message,
+        };
+        tracing::info!(
+            endpoint = %record.endpoint,
+            model = %record.model,
+            vuln_class = record.vuln_class,
+            bytes = record.request_bytes,
+            redactions = ?record.report.redactions,
+            truncated_chars = record.report.truncated_chars,
+            "triage: sending a redacted excerpt to the triage model"
+        );
+        // Recorded before the send: an attempt that fails midway may still
+        // have reached the other side.
+        if let Ok(mut ledger) = self.ledger.lock() {
+            ledger.push(record);
+        }
+
         let response = self
             .http
             .post(&self.endpoint)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
-            .json(&self.request_body(ctx))
+            .body(body)
             .send()
             .await
             .map_err(|e| TriageError::Network(e.to_string()))?;
@@ -168,14 +244,16 @@ impl OpenAiTriageEngine {
 #[async_trait]
 impl TriageEngine for OpenAiTriageEngine {
     async fn triage(&self, ctx: &TriageContext) -> Result<TriageVerdict, TriageError> {
-        match self.once(ctx).await {
+        // Redact once, up front: a retry sends the same redacted message.
+        let egress = EgressContext::from_context(ctx);
+        match self.once(&egress).await {
             Ok(v) => Ok(v),
             Err(TriageError::MalformedResponse(first)) => {
                 tracing::warn!(
                     error = %first,
                     "triage malformed response; retrying once"
                 );
-                match self.once(ctx).await {
+                match self.once(&egress).await {
                     Ok(v) => Ok(v),
                     Err(TriageError::MalformedResponse(second)) => {
                         Err(TriageError::MalformedResponse(format!(
@@ -403,6 +481,126 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("json_object")
         );
+    }
+
+    fn secret_ctx() -> TriageContext {
+        TriageContext {
+            vuln_class: VulnClass::ExposedSecretFile,
+            untrusted_snippet: "STRIPE_SECRET_KEY=sk_live_51COLONIAFIXTURExxHighEntropyLookalike0001AbCdEf\nAPI_KEY=hunter2hunter2hunter2".into(),
+            technical_signal: json!({"path": "/.env", "status": 200}),
+            hint: None,
+        }
+    }
+
+    const LIVE_SECRET: &str = "51COLONIAFIXTURExxHighEntropyLookalike0001AbCdEf";
+    const OTHER_SECRET: &str = "hunter2hunter2hunter2";
+
+    fn engine_for(server: &MockServer) -> OpenAiTriageEngine {
+        OpenAiTriageEngine::with_config(
+            Client::new(),
+            "test-key".into(),
+            DEFAULT_TRIAGE_MODEL.into(),
+            format!("{}/v1/chat/completions", server.uri()),
+        )
+    }
+
+    /// The decisive property of O-07: whatever the engine receives, the bytes
+    /// that reach the wire contain no secret value.
+    #[tokio::test]
+    async fn the_request_body_on_the_wire_carries_no_secret_value() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_ok(r#"{"vulnerable":true,"reasoning":"ok"}"#)),
+            )
+            .mount(&server)
+            .await;
+
+        engine_for(&server).triage(&secret_ctx()).await.expect("ok");
+
+        let received = server.received_requests().await.expect("recorded");
+        let wire = String::from_utf8(received[0].body.clone()).expect("utf8 body");
+        assert!(!wire.contains(LIVE_SECRET), "{wire}");
+        assert!(!wire.contains(OTHER_SECRET), "{wire}");
+        assert!(
+            wire.contains("provider_prefix=sk_live_"),
+            "the model needs the description of what was removed: {wire}"
+        );
+        assert!(wire.contains("STRIPE_SECRET_KEY"), "key names are kept");
+        assert!(wire.contains("redacted-1-"));
+    }
+
+    /// A retry after a malformed answer is a second message; it must be just
+    /// as redacted and must be recorded separately.
+    #[tokio::test]
+    async fn a_retry_is_redacted_and_recorded_like_the_first_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_ok("not-json")))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let engine = engine_for(&server);
+        let _ = engine.triage(&secret_ctx()).await.expect_err("malformed");
+
+        for request in server.received_requests().await.expect("recorded") {
+            let wire = String::from_utf8(request.body).expect("utf8");
+            assert!(!wire.contains(LIVE_SECRET) && !wire.contains(OTHER_SECRET));
+        }
+        let records = engine.egress_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].user_message, records[1].user_message);
+    }
+
+    /// The ledger is what the operator shows a client: it must describe the
+    /// message that was actually sent, byte for byte, and hold no secret.
+    #[tokio::test]
+    async fn the_ledger_matches_what_was_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_ok(r#"{"vulnerable":false,"reasoning":"ok"}"#)),
+            )
+            .mount(&server)
+            .await;
+        let engine = engine_for(&server);
+        engine.triage(&secret_ctx()).await.expect("ok");
+
+        let received = server.received_requests().await.expect("recorded");
+        let records = engine.egress_records();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.request_bytes, received[0].body.len());
+        let expected_hash: String = Sha256::digest(&received[0].body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(record.request_sha256, expected_hash);
+        let sent: Value = serde_json::from_slice(&received[0].body).expect("json");
+        assert_eq!(
+            sent.pointer("/messages/1/content").and_then(Value::as_str),
+            Some(record.user_message.as_str())
+        );
+        assert_eq!(record.vuln_class, "ExposedSecretFile");
+        assert_eq!(record.report.redactions["assigned_secret"], 2);
+        let json = serde_json::to_string(&records).expect("serializable");
+        assert!(!json.contains(LIVE_SECRET) && !json.contains(OTHER_SECRET));
+    }
+
+    /// An attempt that fails is still an attempt: it may have reached the
+    /// other side, so it is in the ledger.
+    #[tokio::test]
+    async fn a_failed_attempt_is_recorded_too() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+        let engine = engine_for(&server);
+        let _ = engine.triage(&secret_ctx()).await.expect_err("401");
+        assert_eq!(engine.egress_records().len(), 1);
     }
 
     #[test]
