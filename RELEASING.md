@@ -49,6 +49,12 @@ pre-migration token fixtures in `crates/colonia-common/src/scope.rs`.
      versions should change);
    - moves the `[Unreleased]` entries of `CHANGELOG.md` under a new
      `## [X.Y.Z] - YYYY-MM-DD` heading and leaves an empty `[Unreleased]`.
+
+   Because it changes `Cargo.toml` and `Cargo.lock`, this pull request also
+   runs the `Release` workflow as a dry run: every target is built and the
+   assets are assembled and checksummed, and nothing is published. A pull
+   request that changes only `CHANGELOG.md` does not start a dry run; the
+   changelog is checked against the tag in step 4, before anything is built.
 3. After it merges, tag the merge commit and push the tag:
 
    ```sh
