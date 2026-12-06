@@ -465,4 +465,61 @@ mod tests {
         budget -= 1;
         assert_eq!(budget, 0);
     }
+    // ---- property tests: these parse bytes a (possibly hostile) target sent ----
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn parse_head_never_panics(text in any::<String>()) {
+            let _ = parse_head(&text);
+        }
+
+        #[test]
+        fn parse_object_header_never_panics(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse_object_header(&data);
+        }
+
+        #[test]
+        fn extract_tree_sha_never_panics_and_only_returns_a_valid_sha(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            if let Ok(sha) = extract_tree_sha_from_commit(&data) {
+                prop_assert!(is_valid_sha(&sha));
+            }
+        }
+
+        #[test]
+        fn parse_tree_entries_never_panics(data in proptest::collection::vec(any::<u8>(), 0..1024)) {
+            let _ = parse_tree_entries(&data);
+        }
+
+        /// A well-formed tree round-trips, whatever the names (NUL excluded:
+        /// it is the format's terminator).
+        #[test]
+        fn parse_tree_entries_round_trips_well_formed_trees(
+            entries in proptest::collection::vec(
+                ("[0-7]{5,6}", "[^\\x00]{0,20}", any::<[u8; 20]>()),
+                0..8,
+            ),
+        ) {
+            let mut raw = Vec::new();
+            for (mode, name, sha) in &entries {
+                raw.extend_from_slice(mode.as_bytes());
+                raw.push(b' ');
+                raw.extend_from_slice(name.as_bytes());
+                raw.push(0);
+                raw.extend_from_slice(sha);
+            }
+            let parsed = parse_tree_entries(&raw).unwrap();
+            prop_assert_eq!(parsed.len(), entries.len());
+            for (got, (mode, name, sha)) in parsed.iter().zip(&entries) {
+                prop_assert_eq!(&got.mode, mode);
+                prop_assert_eq!(&got.name, name);
+                prop_assert_eq!(&got.sha, sha);
+            }
+        }
+    }
 }

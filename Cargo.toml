@@ -54,6 +54,10 @@ sha2 = "0.11"
 # directly; every other crate uses `colonia_common::timestamp::{Timestamp, Duration}`.
 time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting"] }
 hickory-resolver = "0.26"
+# Dev-only: property-based tests for the parsers of untrusted input (see
+# docs/THREAT_MODEL.md). `std` only: no `fork`/`timeout` (they pull in process
+# and tempfile machinery a test-only dependency does not need).
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 uuid = { version = "1.26", features = ["v4", "serde"] }
 # Used by colonia-validator to match .git/HEAD's content against a narrow,
 # deterministic pattern (a symbolic ref pointer or a 40-hex-char SHA), not

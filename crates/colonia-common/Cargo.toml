@@ -32,6 +32,7 @@ reqwest = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tokio = { workspace = true }
 wiremock = { workspace = true }
 # Self dev-dependency trick: this turns the `test-support` + `openai-triage`
