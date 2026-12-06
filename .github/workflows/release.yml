@@ -3,8 +3,15 @@ name: Release
 # Builds, checksums and drafts a GitHub release. See RELEASING.md.
 #
 #   tag push vX.Y.Z[-pre]  preflight -> build (3 targets) + sbom -> publish a DRAFT release
-#   pull request           the same preflight / build / sbom as a dry run when release
-#                          machinery changes; nothing is published
+#   pull request           the same preflight / build / sbom as a dry run when the release
+#                          machinery or the dependency graph changes (this file,
+#                          scripts/, Cargo.toml, Cargo.lock); nothing is published
+#
+# A change to CHANGELOG.md alone does not start a dry run: the dry run cannot
+# check the changelog (that happens on a real tag, in `preflight`, before
+# anything is built), and building three platforms for a prose edit only
+# spends CI minutes. A release pull request still triggers it, because it
+# bumps the version in Cargo.toml and Cargo.lock.
 #
 # The release is always created as a draft: a human reviews the notes and the
 # assets and presses "Publish". Actions are pinned to full commit SHAs (the
@@ -19,14 +26,18 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "CHANGELOG.md"
 
 permissions:
   contents: read
 
+# A release in progress must never be cancelled, so a tag run always finishes.
+# A dry run on a pull request is different: when a newer push to the same pull
+# request arrives, the older run is obsolete, so it is cancelled instead of
+# building three platforms for a commit nobody will look at. (`github.ref` is
+# `refs/pull/<n>/merge` on a pull request, so the group is per pull request.)
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
