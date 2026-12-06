@@ -114,6 +114,28 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   (a 204, a bare redirect) as matching the recorded evidence: an empty string
   is a substring of everything, so it always counted as a match. It is now
   reported as drift.
+- **Triage is opt-in and secret values are not sent (#60, threat model
+  O-07).** `colonia run` used to send ambiguous findings to OpenAI whenever
+  `OPENAI_API_KEY` was set, and for an exposed `.env` the message carried the
+  captured `KEY=value` lines in full, live secrets included. Now: nothing is
+  sent unless `--triage` is passed (a key in the environment is not consent;
+  `--triage` without a key is an error before anything is scanned). Every
+  message goes through `colonia_common::egress`: secret-shaped values
+  (assignments to secret-named keys, provider tokens, JWTs, private keys,
+  `Bearer`/`Basic` credentials, URL passwords, long high-entropy words) are
+  replaced by markers and described only by length, provider prefix, character
+  classes and placeholder words; the excerpt is capped at 4000 characters; a
+  raw context cannot be turned into a message (the prompt builder takes the
+  redacted type). The triage system prompt was rewritten for that input. A
+  banner on stderr states what leaves, and every message actually sent
+  (retries and failed attempts included) is written, with its exact text and
+  a SHA-256 of the request, to `OUT/triage-egress.json`. Detection is pattern
+  based: a secret in an unrecognised shape, and personal data that is not a
+  secret, are not caught (see T-22 in `docs/THREAT_MODEL.md`).
+  **Visible changes:** ambiguous findings are no longer triaged unless
+  `--triage` is passed (they fail closed at the prover gate, as they already
+  did without a key); with `--triage` the model sees descriptions, not values,
+  so its verdicts can differ from before.
 - Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
   on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
   `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1

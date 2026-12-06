@@ -14,10 +14,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use colonia_cli::{
-    ScopeTokenLoadError, issue_scope, keygen, load_and_verify_scope_token, load_signing_key,
-    run_pipeline,
+    ScopeTokenLoadError, TRIAGE_EGRESS_FILE, issue_scope, keygen, load_and_verify_scope_token,
+    load_signing_key, run_pipeline, write_triage_egress_ledger,
 };
-use colonia_common::openai_triage::{ENV_OPENAI_API_KEY, OpenAiTriageEngine};
+use colonia_common::egress::MAX_SNIPPET_CHARS;
+use colonia_common::openai_triage::{DEFAULT_TRIAGE_MODEL, ENV_OPENAI_API_KEY, OpenAiTriageEngine};
 use colonia_common::scope::generate_dev_keypair;
 use colonia_common::triage_contract::TriageEngine;
 
@@ -96,6 +97,18 @@ struct RunArgs {
     /// always be verified afterwards without having to already know it.
     #[arg(long)]
     signing_key: Option<PathBuf>,
+    /// Let ambiguous findings (Val B) be judged by OpenAI's triage model.
+    /// Off by default: without this flag nothing is sent to OpenAI, even if
+    /// OPENAI_API_KEY is set, and ambiguous findings are not promoted.
+    /// With it, OPENAI_API_KEY must be set. What is sent: a redacted excerpt
+    /// (at most 4000 characters) of the target's response plus Colonia's own
+    /// technical signal. Secret values are replaced by markers and described
+    /// only by length, provider prefix and character classes; they are not
+    /// sent. Secrets in shapes Colonia does not recognise, and personal data
+    /// that is not a secret, are not detected. Every message is recorded in
+    /// OUT/triage-egress.json. Check the client's terms before using it.
+    #[arg(long)]
+    triage: bool,
 }
 
 #[derive(clap::Args)]
@@ -190,6 +203,16 @@ fn warn_if_proxy_configured() {
 }
 
 async fn run_command(args: RunArgs) -> ExitCode {
+    // Fail before anything else: an explicit request for triage must not be
+    // silently dropped because the key is missing.
+    if args.triage && !openai_api_key_is_set() {
+        eprintln!(
+            "FAIL: --triage needs {ENV_OPENAI_API_KEY} to be set; nothing was scanned. \
+             Drop --triage to run without sending anything to OpenAI."
+        );
+        return ExitCode::FAILURE;
+    }
+
     let token = match load_and_verify_scope_token(&args.scope_token) {
         Ok(token) => token,
         Err(err) => {
@@ -251,25 +274,40 @@ async fn run_command(args: RunArgs) -> ExitCode {
     let crtsh_options = colonia_recon::CrtShOptions::default();
 
     // Val B: Prover already gates NeedsProof on TriageEngine regardless of
-    // caller. Wire the live OpenAI client when OPENAI_API_KEY is present;
-    // otherwise pass None and NeedsProof fails closed (Confirmed unchanged).
-    // SqlInjection NeedsProof skips TriageEngine and uses sqlmap + active
-    // exploitation auth instead.
-    let triage_engine = match OpenAiTriageEngine::from_env(service_http.clone()) {
-        Ok(engine) => {
-            tracing::info!(
-                "Val B TriageEngine: OpenAI ({ENV_OPENAI_API_KEY} present); \
-                 NeedsProof candidates will be gated before prove-and-sign"
-            );
-            Some(engine)
+    // caller. The live OpenAI client is wired only when the operator passed
+    // --triage: a key in the environment is not consent to send target data
+    // to a third party. Otherwise pass None and NeedsProof fails closed
+    // (Confirmed unchanged). SqlInjection NeedsProof skips TriageEngine and
+    // uses sqlmap + active exploitation auth instead.
+    let triage_engine = if args.triage {
+        match OpenAiTriageEngine::from_env(service_http.clone()) {
+            Ok(engine) => {
+                eprintln!(
+                    "TRIAGE ENABLED (--triage): ambiguous findings may be sent to OpenAI \
+                     (api.openai.com, model {DEFAULT_TRIAGE_MODEL}).\n  \
+                     Sent: a redacted excerpt (at most {MAX_SNIPPET_CHARS} characters) of the target's \
+                     response and Colonia's own technical signal. Secret values are replaced by \
+                     markers and described by length, provider prefix and character classes only.\n  \
+                     Not detected: secrets in unrecognised shapes, and personal data that is not a secret.\n  \
+                     Every message is recorded in {}/{TRIAGE_EGRESS_FILE}.",
+                    args.out.display()
+                );
+                Some(engine)
+            }
+            Err(err) => {
+                eprintln!("FAIL: --triage could not start the OpenAI engine: {err}");
+                return ExitCode::FAILURE;
+            }
         }
-        Err(_) => {
-            tracing::info!(
-                "Val B TriageEngine: none ({ENV_OPENAI_API_KEY} unset); \
-                 NeedsProof candidates fail closed at the prover gate"
+    } else {
+        if openai_api_key_is_set() {
+            eprintln!(
+                "NOTE: {ENV_OPENAI_API_KEY} is set but --triage was not passed: nothing is sent to \
+                 OpenAI, and ambiguous findings fail closed at the prover gate."
             );
-            None
         }
+        tracing::info!("Val B TriageEngine: none (--triage not passed)");
+        None
     };
     let triage: Option<&dyn TriageEngine> = triage_engine
         .as_ref()
@@ -290,7 +328,7 @@ async fn run_command(args: RunArgs) -> ExitCode {
     }
     let sqlmap = sqlmap_config.as_ref();
 
-    match run_pipeline(
+    let result = run_pipeline(
         &token,
         &args.domain,
         &recon,
@@ -304,8 +342,26 @@ async fn run_command(args: RunArgs) -> ExitCode {
         triage,
         sqlmap,
     )
-    .await
-    {
+    .await;
+
+    // Recorded whether or not the pipeline succeeded: what was sent before a
+    // failure was still sent.
+    if let Some(engine) = &triage_engine {
+        let records = engine.egress_records();
+        match write_triage_egress_ledger(&args.out, &records) {
+            Ok(path) => eprintln!(
+                "triage: {} message(s) sent to OpenAI; record written to {}",
+                records.len(),
+                path.display()
+            ),
+            Err(err) => eprintln!(
+                "WARNING: {} message(s) were sent to OpenAI but the record could not be written: {err:#}",
+                records.len()
+            ),
+        }
+    }
+
+    match result {
         Ok(summary) => {
             println!(
                 "PASS: pipeline complete -- {findings} finding(s) written to {out}",
@@ -324,6 +380,10 @@ async fn run_command(args: RunArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn openai_api_key_is_set() -> bool {
+    std::env::var(ENV_OPENAI_API_KEY).is_ok_and(|key| !key.trim().is_empty())
 }
 
 fn print_scope_token_load_failure(err: &ScopeTokenLoadError) {

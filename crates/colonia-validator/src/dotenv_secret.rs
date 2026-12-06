@@ -265,6 +265,17 @@ pub fn merge_needs_proof_extra(base: Value, triage: &TriageContext) -> Value {
 mod tests {
     use super::*;
 
+    /// What the validator treats as a placeholder and what the egress layer
+    /// tells the triage model are placeholder words must be the same list, or
+    /// the model is told something the validator did not decide.
+    #[test]
+    fn the_needles_equal_the_ones_egress_describes_values_with() {
+        assert_eq!(
+            DOTENV_PLACEHOLDER_NEEDLES,
+            colonia_common::egress::PLACEHOLDER_NEEDLES
+        );
+    }
+
     #[test]
     fn placeholder_needles_match_fixture_values() {
         assert!(value_looks_like_placeholder("your-key-here"));

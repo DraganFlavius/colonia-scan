@@ -25,6 +25,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
 
 pub mod artifact;
+pub mod egress;
 pub mod finding;
 #[cfg(feature = "address-policy")]
 pub mod guarded_net;

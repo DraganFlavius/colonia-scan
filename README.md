@@ -177,6 +177,14 @@ has documented, explicit, written authorization to test.** There is no
   opens only the loopback/private class and prints a warning. System proxy
   settings are ignored for scan targets. See T-13 in
   [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+- **Nothing is sent to a third party unless you ask.** Ambiguous findings
+  (Val B) are judged by OpenAI's triage model only when you pass `--triage`
+  to `colonia run` (and `OPENAI_API_KEY` is set); a key in the environment is
+  not consent. What is sent is a redacted excerpt: secret values are replaced
+  by markers and described by length, provider prefix and character classes,
+  never sent, and every message is recorded in `OUT/triage-egress.json`.
+  Detection is pattern based, so check your client's terms first. See T-22 in
+  [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 - `colonia keygen` and `colonia issue-scope` are **local development
   tools only**, clearly marked as such in their own `--help` text. A
   real deployment's signing identity and scope-token issuance must be
