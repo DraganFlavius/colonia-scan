@@ -30,6 +30,9 @@ rand = "0.10"
 # Optional: only the live OpenAI triage client (`openai_triage`) needs these.
 reqwest = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+# Optional: only `guarded_net` (the address-policy DNS resolver) needs a
+# runtime of its own, to run the blocking system lookup off the async threads.
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -38,7 +41,7 @@ wiremock = { workspace = true }
 # Self dev-dependency trick: this turns the `test-support` + `openai-triage`
 # features on for every test binary built from *this* crate without turning
 # them on for normal dependents. See features below.
-colonia-common = { path = ".", features = ["test-support", "openai-triage"] }
+colonia-common = { path = ".", features = ["test-support", "openai-triage", "address-policy"] }
 
 [features]
 default = []
@@ -54,3 +57,8 @@ bounded-body = ["dep:reqwest"]
 # Live OpenAI Chat Completions Structured Outputs client (`openai_triage`).
 # Pulls `reqwest` + `tracing`. Enable from validator/cli when wiring Val B.
 openai-triage = ["bounded-body", "dep:tracing"]
+# Address-policy enforcement for outgoing HTTP (`guarded_net`): a DNS resolver
+# that refuses addresses the `net_policy` forbids, and the one constructor for
+# a target-facing `reqwest::ClientBuilder`. Pulls `reqwest`, `tracing` and
+# `tokio`, which every crate that makes requests already depends on.
+address-policy = ["dep:reqwest", "dep:tracing", "dep:tokio"]

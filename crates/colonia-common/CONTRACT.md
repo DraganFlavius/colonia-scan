@@ -374,6 +374,13 @@ short reasoning. Override via `OpenAiTriageEngine::with_config` if needed.
 **Auth:** `OPENAI_API_KEY` from the environment only — never hardcoded /
 committed.
 
+**Egress:** `build_triage_user_prompt` takes an `egress::EgressContext`, which
+only `EgressContext::from_context` builds: secret-shaped values are replaced by
+markers and described by length, provider prefix, character classes and
+placeholder words, and the snippet is capped. A raw `TriageContext` cannot
+become a message. `OpenAiTriageEngine::egress_records()` returns every message
+sent (text, request SHA-256, redaction counts).
+
 **Prompt:** `TRIAGE_SYSTEM_PROMPT` + `build_triage_user_prompt` wrap the
 untrusted snippet in `<untrusted_snippet_{suffix}>…</untrusted_snippet_{suffix}>`
 where `suffix` is a fresh UUID-derived token per call (same uniqueness
@@ -585,8 +592,9 @@ way later.
   lives behind `openai-triage`. Prover dispatch (`prove_and_sign`) gates
   `Confidence::NeedsProof` through a configured `TriageEngine` before any
   class-specific proof path; `Confirmed` skips triage. `colonia run`
-  constructs `OpenAiTriageEngine` when `OPENAI_API_KEY` is set and passes it
-  through; without the key it passes `None` and NeedsProof fails closed.
+  constructs `OpenAiTriageEngine` only when `--triage` is passed (and
+  `OPENAI_API_KEY` is set; `--triage` without a key is an error) and passes it
+  through; otherwise it passes `None` and NeedsProof fails closed.
 - It does not populate `DEFAULT_PATH_FINGERPRINTS` — that table lives in
   `colonia-validator` and grows with Mechanism 2's checker prompts.
 - It does not invent new Candidate/Finding/Confidence types for Milestone 2

@@ -16,6 +16,8 @@
 //! ```
 //! Needs `OPENAI_API_KEY` in the environment.
 
+#![allow(clippy::disallowed_methods)] // tests talk to local mock servers and fixtures
+
 use colonia_common::openai_triage::OpenAiTriageEngine;
 use colonia_common::triage_eval::{
     ENV_COLONIA_TRIAGE_EVAL, run_triage_eval, seeded_triage_examples, triage_eval_enabled,

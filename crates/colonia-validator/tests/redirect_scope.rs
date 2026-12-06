@@ -17,6 +17,8 @@ use colonia_validator::{
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+// Opts in to the relaxed address policy: these tests talk to loopback mock
+// servers and fixtures. The default policy is tested in `colonia_common`.
 fn token_for(domains: Vec<String>) -> ScopeToken {
     let now = Timestamp::now();
     ScopeToken::sign_new(
@@ -25,6 +27,7 @@ fn token_for(domains: Vec<String>) -> ScopeToken {
         now + Duration::hours(1),
         &generate_dev_keypair(),
     )
+    .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
 }
 
 fn expired_token_for(domains: Vec<String>) -> ScopeToken {

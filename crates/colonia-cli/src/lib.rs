@@ -41,10 +41,16 @@
 //! # Val B triage
 //! [`run_pipeline`] accepts an optional [`colonia_common::triage_contract::TriageEngine`].
 //! `colonia run` constructs [`colonia_common::openai_triage::OpenAiTriageEngine`]
-//! when `OPENAI_API_KEY` is set and passes it through; otherwise it passes
-//! `None` and NeedsProof candidates fail closed at the prover gate (same as
-//! any other caller that omits an engine). Confirmed candidates never call
-//! triage.
+//! **only when the operator passes `--triage`** (and `OPENAI_API_KEY` is set;
+//! `--triage` without a key is an error, not a silent no-op) and passes it
+//! through; otherwise it passes `None` and NeedsProof candidates fail closed
+//! at the prover gate (same as any other caller that omits an engine). A key
+//! in the environment is not consent: nothing is sent without the flag.
+//! Confirmed candidates never call triage. What is sent is redacted first
+//! (see [`colonia_common::egress`]) and every message is recorded in
+//! `triage-egress.json` next to the artifacts ([`write_triage_egress_ledger`]).
+
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -572,6 +578,40 @@ fn bare_host(host: &str) -> &str {
 // inside, this codebase. These exist so Milestone 1 has *something* to
 // exercise the pipeline with locally, not as a template for how a real
 // deployment should manage either.
+
+/// File name of the record of everything sent to the triage model.
+pub const TRIAGE_EGRESS_FILE: &str = "triage-egress.json";
+
+#[derive(Serialize)]
+struct TriageEgressLedger<'a> {
+    schema_version: u32,
+    /// Where the messages went.
+    provider: &'static str,
+    messages_sent: usize,
+    records: &'a [colonia_common::openai_triage::EgressRecord],
+}
+
+/// Writes the record of every message sent to the triage model to
+/// `<out_dir>/triage-egress.json` and returns its path.
+///
+/// Written even when `records` is empty: a run that enabled triage and sent
+/// nothing says so, which is what a client asks for. The file holds the
+/// redacted user messages as they were sent, never a secret value.
+pub fn write_triage_egress_ledger(
+    out_dir: &Path,
+    records: &[colonia_common::openai_triage::EgressRecord],
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(out_dir)?;
+    let path = out_dir.join(TRIAGE_EGRESS_FILE);
+    let ledger = TriageEgressLedger {
+        schema_version: 1,
+        provider: "openai",
+        messages_sent: records.len(),
+        records,
+    };
+    std::fs::write(&path, serde_json::to_vec_pretty(&ledger)?)?;
+    Ok(path)
+}
 
 /// LOCAL DEV TOOL: generates a throwaway Ed25519 keypair and writes it to
 /// `out_dir/issuer.key` (hex-encoded 32-byte seed) and `out_dir/issuer.pub`

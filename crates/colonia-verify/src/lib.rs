@@ -56,6 +56,8 @@
 //! `colonia-common/CONTRACT.md` instructs anything consuming a persisted
 //! artifact to do.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests talk to local mock servers
+
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope, assert_url_authority_in_scope};
@@ -315,8 +317,8 @@ pub const MAX_REPLAY_REDIRECTS: usize = 10;
 /// the 3xx response is returned as it is (reported as drift, since its body
 /// will not match the recorded evidence).
 pub fn replay_client(token: &ScopeToken) -> reqwest::Result<reqwest::Client> {
-    let token = token.clone();
-    reqwest::Client::builder()
+    let token_for_redirects = token.clone();
+    colonia_common::guarded_net::guarded_client_builder(token.address_policy())
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             // `previous()` includes the initial URL, so `len() == n` means
             // `n - 1` hops were followed (same comparison as
@@ -326,7 +328,7 @@ pub fn replay_client(token: &ScopeToken) -> reqwest::Result<reqwest::Client> {
             }
             let url = attempt.url();
             let covered = url.host_str().is_some_and(|host| {
-                assert_url_authority_in_scope(&token, host, url.port()).is_ok()
+                assert_url_authority_in_scope(&token_for_redirects, host, url.port()).is_ok()
             });
             if covered {
                 attempt.follow()
@@ -556,6 +558,8 @@ mod tests {
     /// across this workspace (`colonia-recon`, `colonia-validator`,
     /// `colonia-prover`) -- a freshly self-signed, short-lived token
     /// authorizing exactly `domains`.
+    // Opts in to the relaxed address policy: these tests talk to loopback mock
+    // servers and fixtures. The default policy is tested in `colonia_common`.
     fn token_for(domains: Vec<&str>) -> ScopeToken {
         let signing_key = generate_dev_keypair();
         let issued_at = Timestamp::now();
@@ -566,6 +570,7 @@ mod tests {
             expires_at,
             &signing_key,
         )
+        .with_address_policy(colonia_common::net_policy::AddressPolicy::AllowPrivate)
     }
 
     /// Writes a locally-built [`SignedArtifact`] to disk as the three
@@ -916,6 +921,58 @@ GET http://the-only-real-one/ HTTP/1.1";
             !results[1].body_matches_recorded_evidence,
             "a body that has since changed must be reported as drift"
         );
+    }
+
+    /// `replay_client` is the one client `colonia-verify --replay` sends
+    /// requests with. `localhost` is in scope by name and resolves to loopback:
+    /// under the default policy no connection may be made, with the opt-in it
+    /// is, so the policy is what decides and not the scope entry.
+    #[tokio::test]
+    async fn replay_client_refuses_a_name_that_resolves_to_loopback_unless_opted_in() {
+        use colonia_common::net_policy::AddressPolicy;
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("reached"))
+            .mount(&mock_server)
+            .await;
+        let host = format!("localhost:{}", mock_server.address().port());
+        let url = format!("http://{host}/");
+
+        let strict = token_for(vec![host.as_str()]).with_address_policy(AddressPolicy::PublicOnly);
+        let err = replay_client(&strict)
+            .expect("client")
+            .get(&url)
+            .send()
+            .await
+            .expect_err("loopback must be refused under the default policy");
+        let mut chain = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            chain.push_str(&format!(" <- {cause}"));
+            source = cause.source();
+        }
+        assert!(chain.contains("address policy"), "{chain}");
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a refused address must not be connected to"
+        );
+
+        let relaxed = strict.with_address_policy(AddressPolicy::AllowPrivate);
+        let body = replay_client(&relaxed)
+            .expect("client")
+            .get(&url)
+            .send()
+            .await
+            .expect("the operator opted in")
+            .text()
+            .await
+            .expect("body");
+        assert_eq!(body, "reached");
     }
 
     /// Builds an `http-replay` artifact whose evidence records one GET of `url`

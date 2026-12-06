@@ -22,6 +22,7 @@
 //! [`ScopeToken::verify_signature`] does that, and [`assert_in_scope`]
 //! always calls it for you first.
 
+use crate::net_policy::{AddressPolicy, HostForm, host_form};
 use crate::timestamp::Timestamp;
 use ed25519_dalek::{Signature, SignatureError, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,15 @@ pub struct ScopeToken {
     pub issuer_pubkey: [u8; 32],
     #[serde(with = "crate::serde_support")]
     pub signature: [u8; 64],
+    /// Which addresses the scanner may connect to under this token. **Not
+    /// signed, not serialized, never read from a token file**: a token file
+    /// must not be able to grant itself access to the operator's internal
+    /// network, so every token that is built or deserialized starts at
+    /// [`AddressPolicy::PublicOnly`] and only the operator's own code
+    /// ([`ScopeToken::with_address_policy`], driven by the CLI flag
+    /// `--allow-private-targets`) can relax it. See [`crate::net_policy`].
+    #[serde(skip)]
+    address_policy: AddressPolicy,
 }
 
 /// Everything that can go wrong verifying or applying a [`ScopeToken`].
@@ -85,6 +95,8 @@ pub enum ScopeError {
         "target host '{target_host}' is not covered by any domain authorized by this scope token"
     )]
     OutOfScope { target_host: String },
+    #[error("target host '{target_host}' is refused by the address policy: {reason}")]
+    AddressNotPermitted { target_host: String, reason: String },
     #[error(
         "scope token does not authorize active exploitation (active_exploitation_authorized=false); \
          re-issue with an explicit allow flag — scanning a domain is not the same permission as \
@@ -165,7 +177,21 @@ impl ScopeToken {
             active_exploitation_authorized,
             issuer_pubkey: signing_key.verifying_key().to_bytes(),
             signature: signature.to_bytes(),
+            address_policy: AddressPolicy::default(),
         }
+    }
+
+    /// The same token under a different [`AddressPolicy`]. The policy is the
+    /// operator's runtime choice and is not part of what the issuer signed.
+    #[must_use]
+    pub fn with_address_policy(mut self, policy: AddressPolicy) -> Self {
+        self.address_policy = policy;
+        self
+    }
+
+    /// The address policy every network call made under this token must obey.
+    pub fn address_policy(&self) -> AddressPolicy {
+        self.address_policy
     }
 
     /// Verifies that `signature` is a valid Ed25519 signature by
@@ -261,7 +287,37 @@ pub fn assert_in_scope(token: &ScopeToken, target_host: &str) -> Result<(), Scop
             target_host: normalized_target,
         });
     }
-    Ok(())
+    // In scope by name. A host that is itself an address is never resolved,
+    // so the address policy (which the DNS-level guard enforces for names)
+    // has to be applied here, where every probe already passes through.
+    assert_literal_address_permitted(token.address_policy(), &normalized_target)
+}
+
+/// Applies `policy` to a host that is written as an address. Names return
+/// `Ok`: their addresses are checked when they are resolved.
+fn assert_literal_address_permitted(
+    policy: AddressPolicy,
+    normalized_target: &str,
+) -> Result<(), ScopeError> {
+    let bare = match normalized_target.rsplit_once(':') {
+        Some((name, _port)) => name,
+        None => normalized_target,
+    };
+    match host_form(bare) {
+        HostForm::Name => Ok(()),
+        HostForm::Ipv4(ip) => policy.check(std::net::IpAddr::V4(ip)).map_err(|refused| {
+            ScopeError::AddressNotPermitted {
+                target_host: normalized_target.to_string(),
+                reason: refused.to_string(),
+            }
+        }),
+        HostForm::AmbiguousNumeric => Err(ScopeError::AddressNotPermitted {
+            target_host: normalized_target.to_string(),
+            reason: "not a hostname or a canonical dotted-decimal IPv4 address; URL parsers \
+                     read forms like `2130706433` or `0x7f.1` as an address"
+                .to_string(),
+        }),
+    }
 }
 
 /// Guard for **active exploitation** — a separate permission from
@@ -510,7 +566,12 @@ mod tests {
 
     #[test]
     fn plain_hosts_and_host_port_pairs_still_match() {
+        // This test is about how host strings match the token's entries, and
+        // its entries are loopback addresses, so it opts in to the relaxed
+        // address policy. What the default policy does with them is pinned
+        // by the `address_policy` tests below.
         let (_key, token) = token_for(vec!["*.example.com", "127.0.0.1:8081", "localhost"]);
+        let token = token.with_address_policy(AddressPolicy::AllowPrivate);
         for host in [
             "a.example.com",
             "A.Example.COM.",
@@ -719,5 +780,152 @@ mod tests {
             assert_url_authority_in_scope(&expired, "example.com", None),
             Err(ScopeError::Expired { .. })
         ));
+    }
+
+    mod address_policy {
+        use super::*;
+
+        fn token_naming(entries: &[&str]) -> ScopeToken {
+            token_for(entries.to_vec()).1
+        }
+
+        #[test]
+        fn a_new_token_is_public_only() {
+            let token = token_naming(&["example.com"]);
+            assert_eq!(token.address_policy(), AddressPolicy::PublicOnly);
+        }
+
+        #[test]
+        fn by_default_an_in_scope_address_literal_in_an_internal_range_is_refused() {
+            let token = token_naming(&[
+                "127.0.0.1",
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "192.168.1.10",
+                "172.16.0.1",
+                "100.64.0.1",
+                "169.254.169.254",
+                "0.0.0.0",
+            ]);
+            for host in [
+                "127.0.0.1",
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "192.168.1.10",
+                "172.16.0.1",
+                "100.64.0.1",
+                "169.254.169.254",
+                "0.0.0.0",
+            ] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host} is in scope by name but must be refused by address"
+                );
+            }
+        }
+
+        #[test]
+        fn a_public_address_literal_and_any_name_pass_the_address_check() {
+            let token = token_naming(&["8.8.8.8", "8.8.8.8:8443", "localhost", "*.example.com"]);
+            for host in ["8.8.8.8", "8.8.8.8:8443", "localhost", "a.example.com"] {
+                assert!(
+                    assert_in_scope(&token, host).is_ok(),
+                    "{host}: names are checked when they resolve, public literals pass"
+                );
+            }
+        }
+
+        #[test]
+        fn allow_private_opens_internal_ranges_but_not_blocked_ones() {
+            let token = token_naming(&[
+                "127.0.0.1:8081",
+                "10.0.0.5",
+                "100.64.0.1",
+                "169.254.169.254",
+                "169.254.1.1",
+                "100.100.100.200",
+                "192.0.0.192",
+                "168.63.129.16",
+                "0.0.0.0",
+                "224.0.0.1",
+            ])
+            .with_address_policy(AddressPolicy::AllowPrivate);
+            for host in ["127.0.0.1:8081", "10.0.0.5", "100.64.0.1"] {
+                assert!(assert_in_scope(&token, host).is_ok(), "{host}");
+            }
+            for host in [
+                "169.254.169.254",
+                "169.254.1.1",
+                "100.100.100.200",
+                "192.0.0.192",
+                "168.63.129.16",
+                "0.0.0.0",
+                "224.0.0.1",
+            ] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host} must stay blocked even with --allow-private-targets"
+                );
+            }
+        }
+
+        #[test]
+        fn a_numeric_host_a_url_parser_would_read_as_an_address_is_refused() {
+            // Matches by name, but `http://2130706433/` is 127.0.0.1 to a URL
+            // parser, so it would skip every check meant for addresses.
+            let token = token_naming(&["2130706433", "0x7f.1", "127.1", "010.0.0.1"])
+                .with_address_policy(AddressPolicy::AllowPrivate);
+            for host in ["2130706433", "0x7f.1", "127.1", "010.0.0.1"] {
+                assert!(
+                    matches!(
+                        assert_in_scope(&token, host),
+                        Err(ScopeError::AddressNotPermitted { .. })
+                    ),
+                    "{host}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_out_of_scope_address_is_out_of_scope_not_an_address_error() {
+            let token = token_naming(&["example.com"]);
+            assert!(matches!(
+                assert_in_scope(&token, "127.0.0.1"),
+                Err(ScopeError::OutOfScope { .. })
+            ));
+        }
+
+        #[test]
+        fn the_policy_is_not_signed_serialized_or_readable_from_a_token_file() {
+            let token = token_naming(&["8.8.8.8"]).with_address_policy(AddressPolicy::AllowPrivate);
+            // Relaxing the policy does not touch what the issuer signed.
+            assert!(token.verify_signature().is_ok());
+
+            let json = serde_json::to_string(&token).expect("serialize");
+            assert!(!json.contains("address_policy"), "{json}");
+            assert!(!json.contains("AllowPrivate"), "{json}");
+            let back: ScopeToken = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.address_policy(), AddressPolicy::PublicOnly);
+            assert!(back.verify_signature().is_ok());
+
+            // A token file that claims a policy cannot grant itself one.
+            let mut value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            value["address_policy"] = serde_json::json!("AllowPrivate");
+            let forged: ScopeToken = serde_json::from_value(value).expect("extra field ignored");
+            assert_eq!(forged.address_policy(), AddressPolicy::PublicOnly);
+        }
+
+        #[test]
+        fn the_policy_survives_a_clone() {
+            let token =
+                token_naming(&["example.com"]).with_address_policy(AddressPolicy::AllowPrivate);
+            assert_eq!(token.clone().address_policy(), AddressPolicy::AllowPrivate);
+        }
     }
 }

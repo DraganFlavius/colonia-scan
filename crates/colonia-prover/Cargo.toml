@@ -8,7 +8,7 @@ license-file.workspace = true
 description = "Turns a validated Candidate into a signed proof artifact for Colonia: a bounded exposed-.git object walk, a read-only subdomain-takeover re-confirmation, Milestone 2/3 single-exchange proofs, or an active-exploitation sqlmap gate for SqlInjection."
 
 [dependencies]
-colonia-common = { path = "../colonia-common", features = ["bounded-body"] }
+colonia-common = { path = "../colonia-common", features = ["bounded-body", "address-policy"] }
 colonia-recon = { path = "../colonia-recon" }
 colonia-validator = { path = "../colonia-validator" }
 anyhow = { workspace = true }

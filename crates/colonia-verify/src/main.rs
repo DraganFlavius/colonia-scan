@@ -47,6 +47,15 @@ struct Cli {
     /// needs no scope token.
     #[arg(long)]
     scope_token: Option<PathBuf>,
+
+    /// With --replay: allow connecting to loopback, private (RFC 1918),
+    /// shared (RFC 6598) and unique-local addresses. By default a replay only
+    /// connects to globally routable addresses, so evidence (or DNS) cannot
+    /// steer it at 127.0.0.1, an internal network or a cloud metadata
+    /// service. Link-local, cloud-metadata, multicast and reserved ranges
+    /// stay blocked even with this flag.
+    #[arg(long, requires = "replay")]
+    allow_private_targets: bool,
 }
 
 #[tokio::main]
@@ -65,7 +74,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         match load_scope_token(scope_token_path) {
-            Ok(token) => Some(token),
+            Ok(token) => {
+                let policy = if cli.allow_private_targets {
+                    colonia_common::net_policy::AddressPolicy::AllowPrivate
+                } else {
+                    colonia_common::net_policy::AddressPolicy::PublicOnly
+                };
+                Some(token.with_address_policy(policy))
+            }
             Err(err) => {
                 println!("FAIL: {err}");
                 return ExitCode::FAILURE;

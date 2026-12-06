@@ -1,0 +1,16 @@
+# Target-facing HTTP clients must come from
+# `colonia_common::guarded_net::guarded_client_builder`, which applies the
+# address policy (docs/THREAT_MODEL.md, T-13 / O-03). A bare
+# `reqwest::Client::builder()` or `Client::new()` resolves names through the
+# system resolver and would connect to loopback, private or cloud-metadata
+# addresses.
+#
+# Fixed third-party services (crt.sh, the OpenAI API, the NVD API) are not scan
+# targets; their clients carry an `#[allow(clippy::disallowed_methods)]` with
+# the reason next to it. Test code talks to local mock servers and opts out for
+# the whole test module.
+disallowed-methods = [
+    { path = "reqwest::Client::builder", reason = "use colonia_common::guarded_net::guarded_client_builder for anything that contacts a scan target (threat model O-03)" },
+    { path = "reqwest::Client::new", reason = "use colonia_common::guarded_net::guarded_client_builder for anything that contacts a scan target (threat model O-03)" },
+    { path = "reqwest::get", reason = "use a client from colonia_common::guarded_net::guarded_client_builder (threat model O-03)" },
+]
