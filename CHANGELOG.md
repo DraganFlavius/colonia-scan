@@ -88,6 +88,13 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   check, and several proof, SPF and TLS documentation and behavior fixes.
 - sqlmap runs are stopped when polling times out, and the request URL host is
   pinned to the finding's target (#42).
+- The unauthenticated-service probes (Redis, MongoDB, Elasticsearch) dialed
+  only the first address a host name resolved to. A name whose first address
+  has nothing listening, such as `::1` ahead of `127.0.0.1`, was reported as
+  "port closed" even though the service was open, a false negative. They now
+  try up to four addresses in resolver order, each with the same 750 ms
+  connect limit, and still report nothing when none accepts. Found when the
+  fixtures were bound to IPv4 loopback only (#58).
 
 ### Security
 
