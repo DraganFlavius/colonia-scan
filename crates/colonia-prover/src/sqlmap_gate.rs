@@ -28,6 +28,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::VulnClass;
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::proof::RawExchangeProof;
 use colonia_common::scope::{ScopeToken, assert_active_exploitation_authorized, assert_in_scope};
 use colonia_common::sqlmap_contract::{
@@ -344,7 +345,9 @@ async fn sqlmap_create_task(http: &Client, api: &SqlmapApiConfig) -> Result<Stri
     if !resp.status().is_success() {
         bail!("GET /task/new returned HTTP {}", resp.status());
     }
-    let body: Value = resp.json().await.context("decoding /task/new JSON")?;
+    let body: Value = http_body::read_json(resp, MAX_TARGET_BODY_BYTES)
+        .await
+        .context("decoding /task/new JSON")?;
     if body.get("success") != Some(&json!(true)) {
         bail!("/task/new success!=true: {body}");
     }
@@ -375,10 +378,14 @@ async fn sqlmap_start_scan(
         .context("POST /scan/.../start")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = http_body::read_text(resp, MAX_TARGET_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         bail!("POST /scan/.../start returned HTTP {status}: {text}");
     }
-    let body: Value = resp.json().await.context("decoding /scan/.../start JSON")?;
+    let body: Value = http_body::read_json(resp, MAX_TARGET_BODY_BYTES)
+        .await
+        .context("decoding /scan/.../start JSON")?;
     if body.get("success") != Some(&json!(true)) {
         bail!("/scan/.../start success!=true: {body}");
     }
@@ -409,8 +416,7 @@ async fn sqlmap_poll_until_terminated(
                 resp.status()
             );
         }
-        let body: Value = resp
-            .json()
+        let body: Value = http_body::read_json(resp, MAX_TARGET_BODY_BYTES)
             .await
             .context("decoding /scan/.../status JSON")?;
         let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -509,8 +515,7 @@ async fn sqlmap_control_scan(
     if !resp.status().is_success() {
         bail!("GET /scan/.../{action} returned HTTP {}", resp.status());
     }
-    let body: Value = resp
-        .json()
+    let body: Value = http_body::read_json(resp, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("decoding /scan/.../{action} JSON"))?;
     // sqlmapapi returns success:false for already-terminated / unknown tasks;
@@ -537,7 +542,9 @@ async fn sqlmap_fetch_data(http: &Client, api: &SqlmapApiConfig, task_id: &str) 
     if !resp.status().is_success() {
         bail!("GET /scan/.../data returned HTTP {}", resp.status());
     }
-    let body: Value = resp.json().await.context("decoding /scan/.../data JSON")?;
+    let body: Value = http_body::read_json(resp, MAX_TARGET_BODY_BYTES)
+        .await
+        .context("decoding /scan/.../data JSON")?;
     if body.get("success") != Some(&json!(true)) {
         bail!("/scan/.../data success!=true: {body}");
     }

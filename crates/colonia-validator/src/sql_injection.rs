@@ -22,6 +22,7 @@
 //! with the other Milestone 3 surfaces — not a crawler.
 
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -142,7 +143,9 @@ pub async fn check_sql_injection_candidates(
 async fn fetch_status_body(http: &Client, url: &str) -> anyhow::Result<(u16, String)> {
     let response = http.get(url).send().await?;
     let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
+    let body = http_body::read_text(response, MAX_TARGET_BODY_BYTES)
+        .await
+        .unwrap_or_default();
     Ok((status, body))
 }
 

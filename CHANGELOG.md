@@ -145,5 +145,20 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   response bodies were read and kept in evidence without a cap. Inflation is
   now capped at 4 MiB (refused, not truncated) and a body at 1 MiB, with
   tests that serve a real zlib bomb and an oversized body, and pin the cap
-  boundary exactly. Other call sites that read response bodies are listed as
-  open in `docs/THREAT_MODEL.md` (O-02).
+  boundary exactly. The other call sites that read response bodies were
+  listed as open in `docs/THREAT_MODEL.md` (O-02) and are covered by the next
+  entry.
+- **Unbounded response bodies, fixed (#57, threat model O-02).** Every place that
+  read a response body (`text`, `bytes`, `json`) buffered all of it, so a
+  scan target, crt.sh or a broken service could stream until the scanner ran
+  out of memory; the 10 s client timeout bounds time, not bytes. All of them
+  now go through `colonia_common::http_body`, behind the new `bounded-body`
+  feature: a declared `Content-Length` over the cap is refused before any byte
+  is read, and a body with no length, or a false one, is refused as soon as it
+  passes the cap. Caps: 8 MiB for scan targets, the OpenAI API and
+  `sqlmapapi`; 64 MiB for crt.sh and the NVD API; the `.git` walk keeps its
+  1 MiB. Over the cap is refused, never truncated, so a body that was not read
+  in full is never matched against a fingerprint, replayed as evidence or
+  signed. Visible change: a page over 8 MiB is no longer scanned (no finding is
+  reported for it), and a crt.sh listing over 64 MiB is an error that names
+  the cap.

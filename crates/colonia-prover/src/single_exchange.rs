@@ -22,6 +22,7 @@
 use anyhow::{Context, Result, bail};
 use colonia_common::artifact::SignedArtifact;
 use colonia_common::finding::{Finding, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::proof::{HttpReplayProof, Proof, RawExchangeProof};
 use colonia_common::recon_contract::DnsResolve;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
@@ -213,8 +214,7 @@ async fn prove_hygiene_root_get(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response
-        .text()
+    let body = http_body::read_text(response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read body from {url}"))?;
 
@@ -350,8 +350,7 @@ async fn prove_known_path(
         .with_context(|| format!("GET {url} failed"))?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let body = response
-        .bytes()
+    let body = http_body::read_bytes(response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read body from {url}"))?;
     let status_ok = fp.http_status.is_none_or(|expected| status == expected);
@@ -407,8 +406,7 @@ async fn prove_reflected_xss(
         .with_context(|| format!("GET {url} (XSS proof) failed"))?;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response
-        .text()
+    let body = http_body::read_text(response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read XSS proof body from {url}"))?;
     if !unescaped_marker_reflected(&body, marker) {
@@ -465,8 +463,7 @@ async fn prove_ssti(
         .with_context(|| format!("GET {url} (SSTI proof) failed"))?;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response
-        .text()
+    let body = http_body::read_text(response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read SSTI proof body from {url}"))?;
     if !evaluated_at_injection_point(&body, canary_left, canary_right) {
@@ -1046,6 +1043,48 @@ mod tests {
         assert!(evidence.contains("unauthenticated_confirmed=true"));
         assert!(!evidence.contains("redis_version"));
         assert_verifies_via_colonia_verify(&artifact, &signing_key);
+    }
+
+    /// A proof re-fetches the target and signs what it saw. A target that
+    /// answers with a body larger than the cap must make the prover refuse to
+    /// sign: signing a body it declined to read in full would put evidence in
+    /// an artifact that does not match what the target sent.
+    #[tokio::test]
+    async fn a_target_body_over_the_cap_means_no_artifact_is_signed() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b'a';
+                colonia_common::http_body::MAX_TARGET_BODY_BYTES
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+        let host = server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let candidate = Candidate {
+            finding_draft: Finding {
+                id: Uuid::new_v4(),
+                target: host.clone(),
+                vuln_class: VulnClass::MissingSecurityHeaders,
+                severity: Severity::Medium,
+                discovered_at: Timestamp::now(),
+                evidence: Evidence::default(),
+            },
+            confidence: Confidence::Confirmed,
+        };
+
+        let err =
+            prove_single_exchange(&candidate, &Client::new(), &token, &generate_dev_keypair())
+                .await
+                .expect_err("an oversized body must not be signed");
+        assert!(
+            format!("{err:#}").contains("-byte cap"),
+            "refused for the wrong reason: {err:#}"
+        );
     }
 
     #[tokio::test]

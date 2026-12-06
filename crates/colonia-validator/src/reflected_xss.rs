@@ -52,6 +52,7 @@
 //! [`crate::ssti`], not duplicated here.
 
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::triage_contract::TriageContext;
@@ -150,7 +151,7 @@ pub async fn check_reflected_xss(
                 .map(str::to_string);
             let is_html = content_type_is_html(&headers);
 
-            let body = match response.text().await {
+            let body = match http_body::read_text(response, MAX_TARGET_BODY_BYTES).await {
                 Ok(body) => body,
                 Err(err) => {
                     tracing::warn!(

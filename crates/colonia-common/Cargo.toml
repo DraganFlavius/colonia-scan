@@ -46,6 +46,11 @@ default = []
 # so downstream crates (and their tests) don't each reimplement slightly
 # different fakes.
 test-support = []
+# Bounded reads of HTTP response bodies (`http_body`). Pulls `reqwest`, which
+# every crate that reads a body already depends on, so enabling this adds no
+# crate to the build. Off by default: the wire-format types stay free of an
+# HTTP stack for anyone who only needs those.
+bounded-body = ["dep:reqwest"]
 # Live OpenAI Chat Completions Structured Outputs client (`openai_triage`).
 # Pulls `reqwest` + `tracing`. Enable from validator/cli when wiring Val B.
-openai-triage = ["dep:reqwest", "dep:tracing"]
+openai-triage = ["bounded-body", "dep:tracing"]

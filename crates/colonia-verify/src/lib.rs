@@ -57,6 +57,7 @@
 //! artifact to do.
 
 use colonia_common::artifact::SignedArtifact;
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope, assert_url_authority_in_scope};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -429,8 +430,9 @@ pub async fn replay(
                 reason: e.to_string(),
             })?;
         let live_status = response.status().as_u16();
-        let body = response
-            .bytes()
+        // The live body is attacker-controlled. One over the cap is a failed
+        // replay, never a comparison against the part that was read.
+        let body = http_body::read_bytes(response, MAX_TARGET_BODY_BYTES)
             .await
             .map_err(|e| ReplayError::RequestFailed {
                 url: url.clone(),
@@ -1015,6 +1017,36 @@ GET http://the-only-real-one/ HTTP/1.1";
 
         assert_eq!(results[0].live_status, 200);
         assert!(results[0].body_matches_recorded_evidence);
+    }
+
+    /// The live body during a replay is attacker-controlled. One over the cap
+    /// is a failed replay, never a verdict: it must not be reported as a match
+    /// (or as drift) on the strength of the part that was read.
+    #[tokio::test]
+    async fn replay_refuses_a_live_body_over_the_cap() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b'a'; MAX_TARGET_BODY_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+
+        let artifact = replay_artifact_for(&format!("{}/start", server.uri()), "a");
+        let host = server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let http = replay_client(&token).unwrap();
+
+        match replay(&artifact, &http, &token).await {
+            Err(ReplayError::RequestFailed { reason, .. }) => {
+                assert!(reason.contains("-byte cap"), "wrong reason: {reason}");
+            }
+            Err(other) => panic!("expected RequestFailed about the cap, got {other}"),
+            Ok(results) => panic!(
+                "an oversized body must not produce a verdict, got {} result(s)",
+                results.len()
+            ),
+        }
     }
 
     #[test]

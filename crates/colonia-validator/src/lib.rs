@@ -97,6 +97,7 @@ use std::sync::LazyLock;
 
 use anyhow::Context;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::recon_contract::ReconResult;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
@@ -172,7 +173,7 @@ pub async fn check_takeover(
         .http_status
         .is_none_or(|expected| response.status().as_u16() == expected);
 
-    let body = match response.text().await {
+    let body = match http_body::read_text(response, MAX_TARGET_BODY_BYTES).await {
         Ok(body) => body,
         Err(err) => {
             tracing::warn!(
@@ -249,8 +250,7 @@ pub async fn check_exposed_git(
         .await
         .with_context(|| format!("GET {head_url} failed"))?;
     let head_status = head_response.status();
-    let head_body = head_response
-        .text()
+    let head_body = http_body::read_text(head_response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read response body from {head_url}"))?;
 
@@ -294,10 +294,11 @@ pub async fn check_exposed_git(
 async fn fetch_git_config_signal(host: &str, http: &reqwest::Client) -> bool {
     let config_url = format!("http://{host}/.git/config");
     match http.get(&config_url).send().await {
-        Ok(response) if response.status() == StatusCode::OK => response
-            .text()
-            .await
-            .is_ok_and(|body| body.contains("[core]")),
+        Ok(response) if response.status() == StatusCode::OK => {
+            http_body::read_text(response, MAX_TARGET_BODY_BYTES)
+                .await
+                .is_ok_and(|body| body.contains("[core]"))
+        }
         _ => false,
     }
 }

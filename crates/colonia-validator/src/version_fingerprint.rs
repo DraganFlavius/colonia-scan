@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::http_body::{self, MAX_SERVICE_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -300,10 +301,9 @@ impl VersionLookupCache {
                 anyhow::bail!("NVD returned HTTP {status}");
             }
 
-            let body: serde_json::Value = response
-                .json()
+            let body: serde_json::Value = http_body::read_json(response, MAX_SERVICE_BODY_BYTES)
                 .await
-                .context("NVD response was not valid JSON")?;
+                .context("NVD response was not valid JSON or exceeded the size cap")?;
             return Ok(parse_nvd_cve_response(&body));
         }
     }
