@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use colonia_common::http_body::{self, MAX_SERVICE_BODY_BYTES};
 use serde::Deserialize;
 
 /// One entry in crt.sh's `?output=json` response. crt.sh's real response
@@ -74,16 +75,22 @@ pub async fn enumerate_subdomains(
     options: &CrtShOptions,
 ) -> Result<Vec<String>> {
     let url = format!("https://crt.sh/?q=%25.{domain}&output=json");
-    let body = fetch_crtsh_body(http, &url, options).await?;
+    let body = fetch_crtsh_body(http, &url, options, MAX_SERVICE_BODY_BYTES).await?;
     Ok(parse_and_filter_crtsh_response(&body, domain))
 }
 
 /// The actual network call, isolated from the parsing/filtering logic below
 /// so that logic can be unit-tested without any HTTP mocking.
+///
+/// The body is untrusted input from a third party and is read through the
+/// bounded reader: `max_body_bytes` is [`MAX_SERVICE_BODY_BYTES`] in
+/// production (a large domain's CT listing really is that big) and a small
+/// number in tests. Over the cap is an error, never a truncated list.
 async fn fetch_crtsh_body(
     http: &reqwest::Client,
     url: &str,
     options: &CrtShOptions,
+    max_body_bytes: usize,
 ) -> Result<String> {
     let response = http
         .get(url)
@@ -117,18 +124,18 @@ async fn fetch_crtsh_body(
             .send()
             .await
             .context("crt.sh request failed on retry after rate limit")?;
-        return retried
+        let retried = retried
             .error_for_status()
-            .context("crt.sh returned an error status on retry")?
-            .text()
+            .context("crt.sh returned an error status on retry")?;
+        return http_body::read_text(retried, max_body_bytes)
             .await
             .context("failed to read crt.sh response body on retry");
     }
 
-    response
+    let response = response
         .error_for_status()
-        .context("crt.sh returned an error status")?
-        .text()
+        .context("crt.sh returned an error status")?;
+    http_body::read_text(response, max_body_bytes)
         .await
         .context("failed to read crt.sh response body")
 }
@@ -206,6 +213,36 @@ mod tests {
                 "www.example.com".to_string(),
             ]
         );
+    }
+
+    /// crt.sh is a third party. A listing over the size cap is an error, not
+    /// a silently shortened list of hostnames to scan.
+    #[tokio::test]
+    async fn a_listing_over_the_cap_is_an_error_not_a_shortened_list() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let listing = format!(r#"[{{"name_value": "{}.example.com"}}]"#, "a".repeat(5000));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(listing.clone()))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let options = CrtShOptions::default();
+
+        let err = fetch_crtsh_body(&http, &server.uri(), &options, 1000)
+            .await
+            .expect_err("a body over the cap must be refused");
+        assert!(
+            format!("{err:#}").contains("-byte cap"),
+            "refused for the wrong reason: {err:#}"
+        );
+
+        let body = fetch_crtsh_body(&http, &server.uri(), &options, 10_000)
+            .await
+            .expect("the same body under a larger cap is accepted");
+        assert_eq!(body, listing);
     }
 
     #[test]

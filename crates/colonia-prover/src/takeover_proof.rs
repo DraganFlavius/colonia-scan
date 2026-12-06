@@ -14,6 +14,7 @@
 //! requests.
 
 use anyhow::{Context, Result, bail};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::proof::HttpReplayProof;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -90,8 +91,7 @@ pub async fn prove_takeover(
         .await
         .with_context(|| format!("GET {url} failed"))?;
     let status = response.status();
-    let body = response
-        .text()
+    let body = http_body::read_text(response, MAX_TARGET_BODY_BYTES)
         .await
         .with_context(|| format!("failed to read response body from {url}"))?;
 

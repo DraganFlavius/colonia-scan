@@ -12,7 +12,7 @@ name = "colonia-verify"
 path = "src/main.rs"
 
 [dependencies]
-colonia-common = { path = "../colonia-common" }
+colonia-common = { path = "../colonia-common", features = ["bounded-body"] }
 clap = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }

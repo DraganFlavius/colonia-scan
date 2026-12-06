@@ -24,6 +24,8 @@
 
 pub mod artifact;
 pub mod finding;
+#[cfg(feature = "bounded-body")]
+pub mod http_body;
 #[cfg(feature = "openai-triage")]
 pub mod openai_triage;
 pub mod proof;

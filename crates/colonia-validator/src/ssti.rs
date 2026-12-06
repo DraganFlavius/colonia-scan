@@ -23,6 +23,7 @@
 //! `/` and `/search` for parity with the XSS surface — not every recon URL.
 
 use colonia_common::finding::{Evidence, Finding, Severity, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -118,7 +119,7 @@ pub async fn check_ssti(
                 };
 
                 let request_url = response.url().clone();
-                let body = match response.text().await {
+                let body = match http_body::read_text(response, MAX_TARGET_BODY_BYTES).await {
                     Ok(body) => body,
                     Err(err) => {
                         tracing::warn!(

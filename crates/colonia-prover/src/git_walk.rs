@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use colonia_common::http_body;
 use colonia_common::proof::HttpReplayProof;
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::validator_contract::{Candidate, Confidence};
@@ -202,30 +203,15 @@ fn refuse_ungated_needs_proof(candidate: &Candidate) -> Result<()> {
     Ok(())
 }
 
-/// Reads a response body, refusing (rather than truncating) anything over
-/// [`MAX_BODY_BYTES`]. A declared `Content-Length` over the cap is refused
-/// before any byte is read; a body that lies about, or omits, its length is
-/// cut off at the cap as it streams in.
-async fn read_body_capped(mut response: reqwest::Response, url: &str) -> Result<Vec<u8>> {
-    if let Some(declared) = response.content_length()
-        && declared > MAX_BODY_BYTES as u64
-    {
-        bail!(
-            "refusing to read {url}: declared body of {declared} bytes exceeds the {MAX_BODY_BYTES}-byte cap"
-        );
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+/// Reads a response body through the shared bounded reader, refusing (rather
+/// than truncating) anything over [`MAX_BODY_BYTES`]. A declared
+/// `Content-Length` over the cap is refused before any byte is read; a body
+/// that lies about, or omits, its length is cut off at the cap as it streams
+/// in. See `colonia_common::http_body`.
+async fn read_body_capped(response: reqwest::Response, url: &str) -> Result<Vec<u8>> {
+    http_body::read_bytes(response, MAX_BODY_BYTES)
         .await
-        .with_context(|| format!("failed to read response body from {url}"))?
-    {
-        if body.len() + chunk.len() > MAX_BODY_BYTES {
-            bail!("refusing to read {url}: body exceeds the {MAX_BODY_BYTES}-byte cap");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        .with_context(|| format!("failed to read response body from {url}"))
 }
 
 /// One `GET {host}/{path}` request. Records the exchange (request and

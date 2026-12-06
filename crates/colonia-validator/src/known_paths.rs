@@ -9,6 +9,7 @@
 //! candidate.
 
 use colonia_common::finding::{Evidence, Finding, VulnClass};
+use colonia_common::http_body::{self, MAX_TARGET_BODY_BYTES};
 use colonia_common::scope::{ScopeToken, assert_in_scope};
 use colonia_common::timestamp::Timestamp;
 use colonia_common::validator_contract::{Candidate, Confidence, PathFingerprint};
@@ -52,7 +53,7 @@ pub async fn check_known_paths(
         let status = response.status().as_u16();
         let status_matches = fp.http_status.is_none_or(|expected| status == expected);
 
-        let body = match response.bytes().await {
+        let body = match http_body::read_bytes(response, MAX_TARGET_BODY_BYTES).await {
             Ok(body) => body,
             Err(err) => {
                 tracing::warn!(
@@ -251,6 +252,40 @@ mod tests {
         assert!(
             candidates.is_empty(),
             "printable \"PK\" prose must not match ZIP magic, got {:?}",
+            paths_of(&candidates)
+        );
+    }
+
+    /// A target can send a body of any size. One over the cap is refused
+    /// outright: the first bytes of a body we declined to read in full are
+    /// never matched against a fingerprint, even when they are a genuine ZIP
+    /// header, because a truncated body must not be treated as the whole.
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_refused_not_matched_on_its_first_bytes() {
+        let mut body = vec![0x50u8, 0x4B, 0x03, 0x04];
+        body.resize(colonia_common::http_body::MAX_TARGET_BODY_BYTES + 1, 0);
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backup.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.address().to_string();
+        let token = token_for(vec![host.as_str()]);
+        let only_zip: Vec<PathFingerprint> = DEFAULT_PATH_FINGERPRINTS
+            .iter()
+            .copied()
+            .filter(|fp| fp.path == "/backup.zip")
+            .collect();
+        assert_eq!(only_zip.len(), 1, "the ZIP fingerprint must exist");
+
+        let candidates = check_known_paths(&host, &Client::new(), &token, &only_zip)
+            .await
+            .expect("an oversized body skips that path, it does not abort the sweep");
+        assert!(
+            candidates.is_empty(),
+            "an oversized body must not be flagged, got {:?}",
             paths_of(&candidates)
         );
     }

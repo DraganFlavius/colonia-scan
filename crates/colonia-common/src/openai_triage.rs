@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use crate::http_body;
 use crate::triage_contract::{
     TRIAGE_SCHEMA_NAME, TRIAGE_SYSTEM_PROMPT, TriageContext, TriageEngine, TriageError,
     TriageModelOutput, TriageVerdict, build_triage_user_prompt, triage_json_schema,
@@ -116,8 +117,9 @@ impl OpenAiTriageEngine {
             .map_err(|e| TriageError::Network(e.to_string()))?;
 
         let status = response.status();
-        let body_text = response
-            .text()
+        // A chat completion is a few KB; the cap only bounds a misbehaving
+        // endpoint (`with_config` lets a caller point this client anywhere).
+        let body_text = http_body::read_text(response, http_body::MAX_TARGET_BODY_BYTES)
             .await
             .map_err(|e| TriageError::Network(format!("reading body: {e}")))?;
 
@@ -232,6 +234,33 @@ mod tests {
                 "finish_reason": "stop"
             }]
         })
+    }
+
+    #[tokio::test]
+    async fn a_response_over_the_size_cap_is_a_network_error_not_a_verdict() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                http_body::MAX_TARGET_BODY_BYTES
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+        let engine = OpenAiTriageEngine::with_config(
+            Client::new(),
+            "test-key".into(),
+            DEFAULT_TRIAGE_MODEL.into(),
+            format!("{}/v1/chat/completions", server.uri()),
+        );
+
+        match engine.triage(&sample_ctx()).await {
+            Err(TriageError::Network(msg)) => assert!(msg.contains("-byte cap"), "{msg}"),
+            other => panic!(
+                "expected a Network error about the cap, got {:?}",
+                other.is_ok()
+            ),
+        }
     }
 
     #[tokio::test]
