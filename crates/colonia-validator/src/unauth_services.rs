@@ -38,6 +38,13 @@ use uuid::Uuid;
 
 /// Strict connect + read budget. Most targets will not listen; fail fast.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
+/// How many of a name's resolved addresses one probe will try, in resolver
+/// order, each with its own [`CONNECT_TIMEOUT`]. A name can resolve to both an
+/// IPv6 and an IPv4 address while the service listens on only one of them, so
+/// trying just the first address reports "closed" for a service that is open.
+/// The cap bounds the worst case (all addresses black-holed) to
+/// `MAX_ADDRS_TRIED * CONNECT_TIMEOUT` per probe.
+const MAX_ADDRS_TRIED: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_millis(750);
 const READ_BUF: usize = 16_384;
 
@@ -121,17 +128,15 @@ pub async fn check_unauthenticated_service(
     // Bare host only — scope entries are hostnames/wildcards, not host:port.
     assert_in_scope(token, host)?;
 
-    let addr = match resolve_socket_addr(host, port).await {
-        Ok(addr) => addr,
+    let addrs = match resolve_socket_addrs(host, port).await {
+        Ok(addrs) => addrs,
         Err(_) => return Ok(None),
     };
 
-    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(_)) | Err(_) => {
-            // Connection refused / unreachable / connect timeout → not a finding.
-            return Ok(None);
-        }
+    let Some(mut stream) = connect_first_reachable(&addrs, CONNECT_TIMEOUT).await else {
+        // Connection refused / unreachable / connect timeout on every address
+        // tried → not a finding.
+        return Ok(None);
     };
 
     let probe = kind.probe_bytes(host);
@@ -191,13 +196,35 @@ fn probe_label(kind: ServiceKind) -> &'static str {
     }
 }
 
-async fn resolve_socket_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
-    let mut addrs = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup for {host}:{port}"))?;
-    addrs
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no addresses for {host}:{port}"))
+/// The first [`MAX_ADDRS_TRIED`] addresses `host` resolves to, in resolver
+/// order. Errors when the lookup fails or returns nothing.
+async fn resolve_socket_addrs(host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+    let addrs = probe_addrs(
+        tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("DNS lookup for {host}:{port}"))?,
+    );
+    if addrs.is_empty() {
+        anyhow::bail!("no addresses for {host}:{port}");
+    }
+    Ok(addrs)
+}
+
+/// The addresses one probe will try: the first [`MAX_ADDRS_TRIED`], in the
+/// order the resolver gave them.
+fn probe_addrs(resolved: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    resolved.into_iter().take(MAX_ADDRS_TRIED).collect()
+}
+
+/// Connects to the first of `addrs` that accepts, trying them in order with
+/// `per_attempt` as the limit for each. `None` when none does.
+async fn connect_first_reachable(addrs: &[SocketAddr], per_attempt: Duration) -> Option<TcpStream> {
+    for addr in addrs {
+        if let Ok(Ok(stream)) = timeout(per_attempt, TcpStream::connect(addr)).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 /// Redis `+PONG` without a preceding `-NOAUTH` / `-ERR` auth failure.
@@ -296,6 +323,60 @@ mod tests {
             expires_at,
             &signing_key,
         )
+    }
+
+    /// An address on loopback that nothing listens on: bind to get a free port,
+    /// then drop the listener so connecting is refused.
+    async fn closed_loopback_addr() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_service_on_a_later_address_of_the_name_is_still_found() {
+        // The shape of a name that resolves to an address nothing listens on
+        // (such as `::1` when a container publishes only on IPv4) before the
+        // one the service is on. The probe must not stop at the first.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let open = listener.local_addr().expect("local_addr");
+        let addrs = [closed_loopback_addr().await, open];
+        let accepted = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        let stream = connect_first_reachable(&addrs, std::time::Duration::from_millis(750)).await;
+
+        assert!(stream.is_some(), "must fall through to the second address");
+        assert!(
+            accepted.await.expect("accept task"),
+            "second address was dialed"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_reachable_address_means_no_connection_not_an_error() {
+        let addrs = [closed_loopback_addr().await, closed_loopback_addr().await];
+        assert!(
+            connect_first_reachable(&addrs, std::time::Duration::from_millis(750))
+                .await
+                .is_none()
+        );
+        assert!(
+            connect_first_reachable(&[], std::time::Duration::from_millis(750))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn at_most_max_addrs_tried_addresses_are_dialed_in_resolver_order() {
+        let resolved: Vec<SocketAddr> = (1..=10u16)
+            .map(|n| SocketAddr::from(([127, 0, 0, 1], 7000 + n)))
+            .collect();
+        let tried = probe_addrs(resolved.clone());
+        assert_eq!(tried.len(), MAX_ADDRS_TRIED);
+        assert_eq!(tried, resolved[..MAX_ADDRS_TRIED]);
+        assert!(probe_addrs(Vec::new()).is_empty());
     }
 
     #[ignore = "requires fixture stack; set COLONIA_VALIDATOR_FIXTURE_TESTS=1"]

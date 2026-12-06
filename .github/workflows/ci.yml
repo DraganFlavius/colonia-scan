@@ -151,16 +151,25 @@ jobs:
       # cargo-audit itself is a separate binary from a separate crate, so it
       # gets its own cache key — its own compile time shouldn't be tied to
       # Cargo.lock changes in this workspace.
+      #
+      # The version is pinned (threat model O-10): an unpinned
+      # `cargo install` would build and run whatever release is newest on
+      # crates.io, on every cache miss, in a job that holds the repository
+      # checkout. The version is part of the cache key so that bumping it
+      # cannot be answered by a stale cached binary. Bump deliberately:
+      # change the version here AND in the cache key, in one reviewed PR.
+      # (The RustSec advisory database is NOT pinned -- it is fetched fresh
+      # on every run, below -- so a pinned tool never means stale advisories.)
       - name: Cache cargo-audit binary
         id: cache-cargo-audit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-audit
-          key: ${{ runner.os }}-cargo-audit-bin-v2
+          key: ${{ runner.os }}-cargo-audit-bin-0.23.0
 
       - name: Install cargo-audit
         if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
       # RustSec's advisory database is fetched fresh every run by design —
       # caching it would mean CI could stay green against a dependency that
@@ -184,16 +193,21 @@ jobs:
         with:
           toolchain: stable
 
+      # Pinned for the same reason as cargo-audit above (threat model O-10);
+      # same bump rule: version here and in the cache key, in one PR.
+      # cargo-deny 0.22.3 declares rust-version 1.95, which the floating
+      # `stable` toolchain above satisfies -- this is exactly why this job
+      # does not use the workspace's 1.88 MSRV toolchain.
       - name: Cache cargo-deny binary
         id: cache-cargo-deny
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-deny-bin-v2
+          key: ${{ runner.os }}-cargo-deny-bin-0.22.3
 
       - name: Install cargo-deny
         if: steps.cache-cargo-deny.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --locked
+        run: cargo install cargo-deny --version 0.22.3 --locked
 
       - name: cargo deny check
         run: cargo deny check

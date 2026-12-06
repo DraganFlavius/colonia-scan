@@ -128,6 +128,45 @@ impl SqlmapApiConfig {
             max_poll_attempts: DEFAULT_MAX_POLL_ATTEMPTS,
         })
     }
+
+    /// Refuses a `base_url` that would send the basic-auth credentials in
+    /// clear text across a network.
+    ///
+    /// `https://` is accepted for any host. Plain `http://` is accepted only
+    /// for a loopback address (`localhost`, `127.0.0.0/8`, `::1`), where the
+    /// traffic never leaves the machine; anything else is refused before a
+    /// request is made, and so is any other scheme or an unparsable URL. The
+    /// check is on the parsed host, not on the text, so
+    /// `http://127.0.0.1.evil.test` and `http://localhost@evil.test` are
+    /// judged by where they really point, and `http://127.1` by the address
+    /// it normalizes to.
+    pub fn ensure_credentials_not_sent_in_clear(&self) -> Result<()> {
+        let url = reqwest::Url::parse(&self.base_url).with_context(|| {
+            format!("sqlmapapi base URL {:?} is not a valid URL", self.base_url)
+        })?;
+        match url.scheme() {
+            "https" => Ok(()),
+            "http" => {
+                let host = url.host_str().unwrap_or_default();
+                // `host_str` keeps the brackets of an IPv6 literal.
+                let bare = host.trim_start_matches('[').trim_end_matches(']');
+                let loopback = bare.eq_ignore_ascii_case("localhost")
+                    || bare
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                if loopback {
+                    Ok(())
+                } else {
+                    bail!(
+                        "refusing to send sqlmapapi credentials in clear text over http:// to \
+                         {host:?}, which is not a loopback address. Use an https:// base URL, or \
+                         reach the API through an SSH tunnel or a local port."
+                    )
+                }
+            }
+            other => bail!("sqlmapapi base URL must be http or https, got scheme {other:?}"),
+        }
+    }
 }
 
 /// Prove a [`VulnClass::SqlInjection`] candidate via sqlmapapi and sign.
@@ -231,6 +270,9 @@ pub async fn run_sqlmap_scan(
     let url_host = url_authority_host(config.target_url())?;
     assert_in_scope(token, &url_host)
         .context("run_sqlmap_scan: config target_url host assert_in_scope")?;
+
+    api.ensure_credentials_not_sent_in_clear()
+        .context("run_sqlmap_scan: sqlmapapi transport")?;
 
     let task_id = sqlmap_create_task(http, api)
         .await
@@ -1394,6 +1436,78 @@ mod tests {
             msg.contains("independent guard")
                 || msg.contains("does not authorize active exploitation"),
             "independent guard must refuse, got: {msg}"
+        );
+    }
+
+    fn api_at(base_url: &str) -> SqlmapApiConfig {
+        SqlmapApiConfig {
+            base_url: base_url.to_string(),
+            username: "u".into(),
+            password: "p".into(),
+            poll_interval: Duration::from_millis(10),
+            max_poll_attempts: 1,
+        }
+    }
+
+    #[test]
+    fn credentials_go_in_clear_only_to_a_loopback_address() {
+        for ok in [
+            "http://127.0.0.1:8776",
+            "http://127.1:8776",
+            "http://127.255.255.254:8776/",
+            "http://localhost:8776",
+            "http://LOCALHOST:8776",
+            "http://[::1]:8776",
+            "https://sqlmap.internal.example.com:8776",
+            "https://203.0.113.5:8776",
+        ] {
+            api_at(ok)
+                .ensure_credentials_not_sent_in_clear()
+                .unwrap_or_else(|e| panic!("{ok} must be accepted: {e:#}"));
+        }
+        for refused in [
+            "http://203.0.113.5:8776",
+            "http://sqlmap.internal.example.com:8776",
+            "http://10.0.0.7:8776",
+            "http://[2001:db8::1]:8776",
+            // Looks like loopback in the text, points elsewhere.
+            "http://127.0.0.1.evil.test:8776",
+            "http://localhost.evil.test:8776",
+            "http://localhost@evil.test:8776",
+            "http://127.0.0.1@evil.test:8776",
+            // Not an http(s) URL at all.
+            "ftp://127.0.0.1:8776",
+            "127.0.0.1:8776",
+            "",
+        ] {
+            assert!(
+                api_at(refused)
+                    .ensure_credentials_not_sent_in_clear()
+                    .is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_will_not_send_credentials_in_clear_to_a_remote_sqlmapapi() {
+        let host = "localhost:8088";
+        let token = token_for(vec![host], true);
+        let http = Client::new();
+        // TEST-NET-3: if the guard were missing the scan would try to connect
+        // and fail as "unreachable" instead of refusing up front.
+        let api = api_at("http://203.0.113.5:8776");
+        let config =
+            SqlmapScanConfig::new(format!("http://{host}/product?id=1"), "id", 1, 3).unwrap();
+
+        let err = run_sqlmap_scan(&token, host, &config, &http, &api)
+            .await
+            .expect_err("a remote http sqlmapapi must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("clear text"), "wrong refusal: {msg}");
+        assert!(
+            !msg.contains(SQLMAP_UNREACHABLE_PREFIX),
+            "it must refuse before trying to connect: {msg}"
         );
     }
 

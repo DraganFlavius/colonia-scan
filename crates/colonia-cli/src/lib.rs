@@ -582,7 +582,7 @@ pub fn keygen(out_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     let signing_key = generate_dev_keypair();
 
     let key_path = out_dir.join("issuer.key");
-    std::fs::write(&key_path, hex::encode(signing_key.to_bytes()))?;
+    write_private_file(&key_path, hex::encode(signing_key.to_bytes()).as_bytes())?;
 
     let pub_path = out_dir.join("issuer.pub");
     std::fs::write(
@@ -593,10 +593,66 @@ pub fn keygen(out_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     Ok((key_path, pub_path))
 }
 
+/// Writes `contents` to `path` so that only the owner can read it (mode
+/// `0600` on Unix), whether the file is new or already exists.
+///
+/// The file is created with the restrictive mode, and an existing file is
+/// given that mode before any secret is written to it, so there is no moment
+/// at which the key sits on disk readable by anyone else. The umask cannot
+/// loosen it. On other platforms permissions are not set here: protect the
+/// file with the directory's ACL.
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode` above only applies when the file is created; a key file that
+        // already existed keeps its old (possibly loose) mode until this.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)
+}
+
 /// Reads a 32-byte hex-encoded Ed25519 signing key seed from `path` --
 /// the exact format [`keygen`] writes to `issuer.key`.
+///
+/// On Unix a key file that group or others can access (any of the `0o077`
+/// bits) is refused, as `ssh` does with a private key, before its contents
+/// are read. Fix with `chmod 600 <file>`. The check is made on the opened
+/// file, so it cannot be raced by swapping the path. It is not made on other
+/// platforms.
 pub fn load_signing_key(path: &Path) -> anyhow::Result<SigningKey> {
-    let hex_str = std::fs::read_to_string(path)
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("could not read signing key file {path:?}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|e| anyhow::anyhow!("could not inspect signing key file {path:?}: {e}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "refusing to use signing key file {path:?}: its mode is {:04o}, so other users \
+                 can read it. Restrict it with `chmod 600 {path:?}`.",
+                mode & 0o7777
+            );
+        }
+    }
+    let mut hex_str = String::new();
+    file.read_to_string(&mut hex_str)
         .map_err(|e| anyhow::anyhow!("could not read signing key file {path:?}: {e}"))?;
     let bytes = hex::decode(hex_str.trim())
         .map_err(|e| anyhow::anyhow!("signing key file {path:?} is not valid hex: {e}"))?;
@@ -757,6 +813,74 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    mod key_file_permissions {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        #[test]
+        fn keygen_writes_the_signing_key_readable_by_its_owner_only() {
+            let dir = unique_temp_dir("keygen-mode");
+            let (key_path, _pub_path) = keygen(&dir).unwrap();
+            assert_eq!(mode_of(&key_path), 0o600);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn keygen_tightens_an_existing_loose_key_file_before_writing_to_it() {
+            let dir = unique_temp_dir("keygen-existing");
+            std::fs::create_dir_all(&dir).unwrap();
+            let key_path = dir.join("issuer.key");
+            std::fs::write(&key_path, "old contents").unwrap();
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            keygen(&dir).unwrap();
+
+            assert_eq!(mode_of(&key_path), 0o600);
+            assert_ne!(std::fs::read_to_string(&key_path).unwrap(), "old contents");
+            load_signing_key(&key_path).expect("the regenerated key must load");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn a_key_file_others_can_access_is_refused_without_reading_it() {
+            let dir = unique_temp_dir("load-loose");
+            let (key_path, _) = keygen(&dir).unwrap();
+            let secret = std::fs::read_to_string(&key_path).unwrap();
+
+            for loose in [0o640, 0o644, 0o604, 0o660, 0o666, 0o701] {
+                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(loose))
+                    .unwrap();
+                let err = load_signing_key(&key_path)
+                    .expect_err(&format!("mode {loose:04o} must be refused"))
+                    .to_string();
+                assert!(err.contains("chmod 600"), "no remedy in: {err}");
+                assert!(
+                    !err.contains(&secret),
+                    "the error must not echo the key: {err}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn an_owner_only_key_file_loads_whether_read_write_or_read_only() {
+            let dir = unique_temp_dir("load-tight");
+            let (key_path, _) = keygen(&dir).unwrap();
+            for tight in [0o600, 0o400] {
+                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(tight))
+                    .unwrap();
+                load_signing_key(&key_path)
+                    .unwrap_or_else(|e| panic!("mode {tight:04o} must load: {e}"));
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

@@ -88,6 +88,13 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   check, and several proof, SPF and TLS documentation and behavior fixes.
 - sqlmap runs are stopped when polling times out, and the request URL host is
   pinned to the finding's target (#42).
+- The unauthenticated-service probes (Redis, MongoDB, Elasticsearch) dialed
+  only the first address a host name resolved to. A name whose first address
+  has nothing listening, such as `::1` ahead of `127.0.0.1`, was reported as
+  "port closed" even though the service was open, a false negative. They now
+  try up to four addresses in resolver order, each with the same 750 ms
+  connect limit, and still report nothing when none accepts. Found when the
+  fixtures were bound to IPv4 loopback only (#58).
 
 ### Security
 
@@ -129,6 +136,34 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   commit SHA (the release workflow already was), the workflow token is
   read-only by default, and Dependabot proposes the pin updates weekly so they
   do not go stale.
+- **Signing key permissions (#58, threat model O-06).** `colonia keygen`
+  wrote `issuer.key` with the default umask, which on a shared machine is
+  usually readable by every local user, and `--signing-key` loaded any file.
+  `keygen` now creates the key with mode `0600` (an existing file is
+  tightened to `0600` before the new key is written into it), and `colonia
+  run` refuses a key file that has any group or other permission bit, with a
+  message that says to run `chmod 600`, without printing the key. The check
+  is made on the opened file, so a swap between check and read cannot slip
+  past it. **Visible change:** a key created by an earlier build is typically
+  `0644` and is now refused until it is `chmod 600`. Unix only; Windows file
+  permissions are not checked.
+- **sqlmapapi credentials are never sent in clear text to another host
+  (#58, threat model O-09).** `SQLMAP_API_BASE_URL` could point at any
+  host over plain HTTP, which sends the basic-auth username and password over
+  the network. A plain `http://` URL is now accepted only for `localhost` or a
+  loopback IP address (checked on the parsed host, so `127.0.0.1.evil.test`
+  does not pass); `https://` is accepted for any host. Anything else is
+  refused before the first request, with an error that says why.
+- **Fixture services bind loopback only (#58, threat model O-08).** All 17
+  published ports in `fixtures/docker-compose.yml` are now
+  `127.0.0.1:HOST:CONTAINER`, so the deliberately insecure Redis, MongoDB,
+  Elasticsearch and sqlmapapi fixtures are no longer reachable from the local
+  network while the stack is up.
+- **Pinned CI tools (#58, threat model O-10).** `cargo-audit` (0.23.0) and
+  `cargo-deny` (0.22.3) are installed with an explicit version and `--locked`,
+  and the version is part of the cache key, so a new release of either runs in
+  CI only after a reviewed change. The pin is updated by hand; the advisory
+  database is still fetched fresh on every run.
 - `assert_in_scope` now accepts only a plain hostname (or IPv4 address),
   optionally with `:port`. Before, a wildcard entry such as `*.example.com`
   matched any string that ended with `.example.com`, so
