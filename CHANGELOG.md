@@ -129,7 +129,7 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   commit SHA (the release workflow already was), the workflow token is
   read-only by default, and Dependabot proposes the pin updates weekly so they
   do not go stale.
-- **Signing key permissions (PR_MECH, threat model O-06).** `colonia keygen`
+- **Signing key permissions (#58, threat model O-06).** `colonia keygen`
   wrote `issuer.key` with the default umask, which on a shared machine is
   usually readable by every local user, and `--signing-key` loaded any file.
   `keygen` now creates the key with mode `0600` (an existing file is
@@ -141,18 +141,18 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   `0644` and is now refused until it is `chmod 600`. Unix only; Windows file
   permissions are not checked.
 - **sqlmapapi credentials are never sent in clear text to another host
-  (PR_MECH, threat model O-09).** `SQLMAP_API_BASE_URL` could point at any
+  (#58, threat model O-09).** `SQLMAP_API_BASE_URL` could point at any
   host over plain HTTP, which sends the basic-auth username and password over
   the network. A plain `http://` URL is now accepted only for `localhost` or a
   loopback IP address (checked on the parsed host, so `127.0.0.1.evil.test`
   does not pass); `https://` is accepted for any host. Anything else is
   refused before the first request, with an error that says why.
-- **Fixture services bind loopback only (PR_MECH, threat model O-08).** All 17
+- **Fixture services bind loopback only (#58, threat model O-08).** All 17
   published ports in `fixtures/docker-compose.yml` are now
   `127.0.0.1:HOST:CONTAINER`, so the deliberately insecure Redis, MongoDB,
   Elasticsearch and sqlmapapi fixtures are no longer reachable from the local
   network while the stack is up.
-- **Pinned CI tools (PR_MECH, threat model O-10).** `cargo-audit` (0.23.0) and
+- **Pinned CI tools (#58, threat model O-10).** `cargo-audit` (0.23.0) and
   `cargo-deny` (0.22.3) are installed with an explicit version and `--locked`,
   and the version is part of the cache key, so a new release of either runs in
   CI only after a reviewed change. The pin is updated by hand; the advisory
