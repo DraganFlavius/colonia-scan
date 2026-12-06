@@ -148,7 +148,7 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   boundary exactly. The other call sites that read response bodies were
   listed as open in `docs/THREAT_MODEL.md` (O-02) and are covered by the next
   entry.
-- **Unbounded response bodies, fixed (threat model O-02).** Every place that
+- **Unbounded response bodies, fixed (#57, threat model O-02).** Every place that
   read a response body (`text`, `bytes`, `json`) buffered all of it, so a
   scan target, crt.sh or a broken service could stream until the scanner ran
   out of memory; the 10 s client timeout bounds time, not bytes. All of them
