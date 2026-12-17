@@ -83,6 +83,15 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
 
 ### Fixed
 
+- `colonia run` no longer reports an unreachable target as clean. A check that
+  errored was only logged, so a host that was down produced
+  `PASS: 0 finding(s)` and exit code 0. Every such check is now listed in
+  `run-summary.json` under `incomplete_checks`, the command prints
+  `INCOMPLETE`, and it exits with the new code 3. Candidates that were raised
+  but not proven, which were also only logged, are listed under
+  `unproven_candidates`; they do not change the exit code.
+- Requests to scan targets carry `User-Agent: Colonia/<version> (authorized
+  scan)` instead of none, so an operator can recognize them.
 - Review remediations for Milestone 1, Milestone 2 and Milestone 3 (#8, #9,
   #19, #27): GET-only replay parsing in `colonia-verify`, a replay scope
   check, and several proof, SPF and TLS documentation and behavior fixes.

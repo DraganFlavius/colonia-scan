@@ -55,10 +55,15 @@ fn decide(token: &ScopeToken, attempt: Attempt<'_>) -> Action {
     }
 }
 
+/// Identifies the scanner in the target's access log, so an operator who
+/// authorized the scan can recognize it and allow-list it.
+pub const USER_AGENT: &str = concat!("Colonia/", env!("CARGO_PKG_VERSION"), " (authorized scan)");
+
 /// Builds the client used for every request that targets a scanned host.
 pub fn scoped_client(token: &ScopeToken, timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .user_agent(USER_AGENT)
         .redirect(scoped_redirect_policy(token.clone()))
         .build()
 }
