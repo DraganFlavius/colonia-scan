@@ -12,11 +12,11 @@
 //!   in `colonia-common`, matching how NVD/HTTP probes are done elsewhere.
 //!
 //! # Model
-//! Default [`DEFAULT_TRIAGE_MODEL`] = `gpt-5-nano`: live on this project's
-//! OpenAI account (`GET /v1/models`), supports Chat Completions Structured
-//! Outputs, and is OpenAI's fastest/cheapest GPT-5 tier — appropriate for a
-//! per-candidate yes/no with short reasoning. Prefer the GPT-5 family over
-//! still-listed GPT-4o aliases for new work. See `CONTRACT.md`.
+//! Default [`DEFAULT_TRIAGE_MODEL`] = `gpt-6-luna`: OpenAI's named
+//! replacement for `gpt-5-nano`, which the API stopped serving on 2026-12-11
+//! (HTTP 404 `model_not_found`). It is the cheapest GPT-6 tier —
+//! appropriate for a per-candidate yes/no with short reasoning. See
+//! `CONTRACT.md`.
 //!
 //! # Failure modes (three distinct paths)
 //! 1. [`TriageError::Network`] — transport, non-success HTTP, missing key.
@@ -42,10 +42,10 @@ pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 /// Default Chat Completions endpoint.
 pub const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
 
-/// Small, fast, Structured-Outputs-capable GPT-5 model for yes/no triage.
-/// Picked from a live `GET /v1/models` on this account; documented in
-/// `CONTRACT.md` (why not a larger reasoning model / why not GPT-4o-mini).
-pub const DEFAULT_TRIAGE_MODEL: &str = "gpt-5-nano";
+/// Small, fast, Structured-Outputs-capable model for yes/no triage. Hosted
+/// models are retired on the provider's schedule; the live labeled-set eval in
+/// CI is what notices. Choice documented in `CONTRACT.md`.
+pub const DEFAULT_TRIAGE_MODEL: &str = "gpt-6-luna";
 
 /// Live [`TriageEngine`] backed by OpenAI Chat Completions + strict schema.
 #[derive(Debug)]
@@ -223,7 +223,7 @@ mod tests {
         json!({
             "id": "chatcmpl-test",
             "object": "chat.completion",
-            "model": "gpt-5-nano",
+            "model": "gpt-6-luna",
             "choices": [{
                 "index": 0,
                 "message": {

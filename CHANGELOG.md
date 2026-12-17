@@ -83,6 +83,8 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
 
 ### Fixed
 
+- Triage uses `gpt-6-luna`. OpenAI retired `gpt-5-nano` from the API on
+  2026-12-11, so every live triage call had started to fail with HTTP 404.
 - `colonia run` no longer reports an unreachable target as clean. A check that
   errored was only logged, so a host that was down produced
   `PASS: 0 finding(s)` and exit code 0. Every such check is now listed in

@@ -54,7 +54,7 @@ pub struct TriageVerdict {
     pub confirmed: bool,
     /// Model-authored rationale for audit logs — **not** signed evidence.
     pub reasoning: String,
-    /// Model id that produced this verdict (e.g. `gpt-5-nano`).
+    /// Model id that produced this verdict (e.g. `gpt-6-luna`).
     pub model: String,
 }
 
