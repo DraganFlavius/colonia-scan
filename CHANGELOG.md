@@ -123,6 +123,8 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   (a 204, a bare redirect) as matching the recorded evidence: an empty string
   is a substring of everything, so it always counted as a match. It is now
   reported as drift.
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and `serde` off a yanked release.
 - Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
   on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
   `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1
