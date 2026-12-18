@@ -83,6 +83,17 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
 
 ### Fixed
 
+- Triage uses `gpt-6-luna`. OpenAI retired `gpt-5-nano` from the API on
+  2026-12-11, so every live triage call had started to fail with HTTP 404.
+- `colonia run` no longer reports an unreachable target as clean. A check that
+  errored was only logged, so a host that was down produced
+  `PASS: 0 finding(s)` and exit code 0. Every such check is now listed in
+  `run-summary.json` under `incomplete_checks`, the command prints
+  `INCOMPLETE`, and it exits with the new code 3. Candidates that were raised
+  but not proven, which were also only logged, are listed under
+  `unproven_candidates`; they do not change the exit code.
+- Requests to scan targets carry `User-Agent: Colonia/<version> (authorized
+  scan)` instead of none, so an operator can recognize them.
 - Review remediations for Milestone 1, Milestone 2 and Milestone 3 (#8, #9,
   #19, #27): GET-only replay parsing in `colonia-verify`, a replay scope
   check, and several proof, SPF and TLS documentation and behavior fixes.
@@ -114,6 +125,8 @@ under a dated `## [0.1.0] - YYYY-MM-DD` heading when the first release is cut.
   (a 204, a bare redirect) as matching the recorded evidence: an empty string
   is a substring of everything, so it always counted as a match. It is now
   reported as drift.
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and `serde` off a yanked release.
 - Cleared every RustSec advisory that `cargo audit` and `cargo deny` reported
   on `main` (#45): `rustls` 0.23.47 (RUSTSEC-2026-0346 to 0349),
   `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382), `tokio` 1.54.1

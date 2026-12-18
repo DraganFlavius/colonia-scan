@@ -63,6 +63,11 @@ class and also rolls those counts into the mechanism families above
 `unauthenticated-network-service`, `reflected-xss`,
 `server-side-template-injection`, `vulnerable-software-version`).
 
+An empty result is only as good as the checks behind it. `incomplete_checks`
+lists every check that could not be completed (and makes `colonia run` exit
+with code 3), and `unproven_candidates` lists suspicions that were raised but
+not proven.
+
 ## Releases
 
 Tagged releases ship prebuilt `colonia` and `colonia-verify` binaries for

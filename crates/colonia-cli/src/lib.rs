@@ -146,6 +146,27 @@ pub struct ArtifactSummary {
     pub artifact_sig_path: PathBuf,
 }
 
+/// One validator check that could not be completed for one host.
+///
+/// "No findings" only means something for checks that actually ran, so every
+/// check that errored is reported here instead of only being logged.
+#[derive(Debug, Clone, Serialize)]
+pub struct IncompleteCheck {
+    pub check: &'static str,
+    pub host: String,
+    pub error: String,
+}
+
+/// A candidate the validator raised but the prover did not sign, with the
+/// reason: triage or sqlmap not configured, a negative verdict, or a live
+/// re-check that failed. It is a suspicion, never a finding.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnprovenCandidate {
+    pub vuln_class: &'static str,
+    pub target: String,
+    pub reason: String,
+}
+
 /// The `run-summary.json` written to `--out` at the end of every
 /// [`run_pipeline`] call: what was scanned, when, under which scope token,
 /// and what was found.
@@ -161,7 +182,21 @@ pub struct RunSummary {
     pub findings_by_class: BTreeMap<String, usize>,
     pub findings_by_category: BTreeMap<String, usize>,
     pub total_findings: usize,
+    /// Checks that errored instead of completing (unreachable host, DNS or
+    /// TLS failure, ...). See [`RunSummary::is_complete`].
+    pub incomplete_checks: Vec<IncompleteCheck>,
+    /// Candidates that were raised but not proven, and so are not counted in
+    /// `total_findings`.
+    pub unproven_candidates: Vec<UnprovenCandidate>,
     pub artifacts: Vec<ArtifactSummary>,
+}
+
+impl RunSummary {
+    /// `true` only when every dispatched check ran to completion. When this
+    /// is `false`, zero findings must not be read as "clean".
+    pub fn is_complete(&self) -> bool {
+        self.incomplete_checks.is_empty()
+    }
 }
 
 /// Runs the full recon -> validate -> prove pipeline for one
@@ -241,6 +276,7 @@ pub async fn run_pipeline(
     // live backend can share the same seam).
     let version_cache = VersionLookupCache::new();
     let mut confirmed_candidates = Vec::new();
+    let mut incomplete_checks = Vec::new();
     for recon_result in &recon_results {
         collect_host_candidates(
             recon_result,
@@ -249,6 +285,7 @@ pub async fn run_pipeline(
             fingerprints,
             &version_cache,
             &mut confirmed_candidates,
+            &mut incomplete_checks,
         )
         .await;
     }
@@ -260,9 +297,11 @@ pub async fn run_pipeline(
         domain,
         colonia_validator::check_dns_hygiene(domain, recon.dns_resolver(), token).await,
         &mut confirmed_candidates,
+        &mut incomplete_checks,
     );
     tracing::info!(
         candidates_out = confirmed_candidates.len(),
+        incomplete_checks = incomplete_checks.len(),
         "stage 2/3 (validate): complete"
     );
 
@@ -272,6 +311,7 @@ pub async fn run_pipeline(
         "stage 3/3 (prove): proving and signing candidates (NeedsProof gated by TriageEngine)"
     );
     let mut written = Vec::new();
+    let mut unproven_candidates = Vec::new();
     for candidate in &confirmed_candidates {
         match colonia_prover::prove_sign_and_write(
             token,
@@ -292,6 +332,11 @@ pub async fn run_pipeline(
                     error = %err,
                     "failed to prove/sign/write this candidate; skipping it"
                 );
+                unproven_candidates.push(UnprovenCandidate {
+                    vuln_class: candidate.finding_draft.vuln_class.name(),
+                    target: candidate.finding_draft.target.clone(),
+                    reason: format!("{err:#}"),
+                });
             }
         }
     }
@@ -324,6 +369,8 @@ pub async fn run_pipeline(
         findings_by_class,
         findings_by_category,
         total_findings: artifacts.len(),
+        incomplete_checks,
+        unproven_candidates,
         artifacts,
     };
 
@@ -366,6 +413,7 @@ async fn collect_host_candidates(
     fingerprints: &[TakeoverFingerprint],
     version_cache: &VersionLookupCache,
     out: &mut Vec<Candidate>,
+    incomplete: &mut Vec<IncompleteCheck>,
 ) {
     let host = recon_result.host.as_str();
     let surface = scan_surface(host);
@@ -381,24 +429,28 @@ async fn collect_host_candidates(
             host,
             colonia_validator::check_exposed_git(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_response_hygiene",
             host,
             colonia_validator::check_response_hygiene(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_cors",
             host,
             colonia_validator::check_cors(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_open_redirect",
             host,
             colonia_validator::check_open_redirect(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_known_paths",
@@ -411,30 +463,35 @@ async fn collect_host_candidates(
             )
             .await,
             out,
+            incomplete,
         );
         append_check(
             "check_reflected_xss",
             host,
             colonia_validator::check_reflected_xss(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_ssti",
             host,
             colonia_validator::check_ssti(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_sql_injection_candidates",
             host,
             colonia_validator::check_sql_injection_candidates(host, http, token).await,
             out,
+            incomplete,
         );
         append_check(
             "check_version_fingerprint",
             host,
             colonia_validator::check_version_fingerprint(host, http, token, version_cache).await,
             out,
+            incomplete,
         );
     }
 
@@ -444,6 +501,7 @@ async fn collect_host_candidates(
             host,
             colonia_validator::check_tls_health(host, token).await,
             out,
+            incomplete,
         );
     }
 
@@ -453,35 +511,48 @@ async fn collect_host_candidates(
             host,
             colonia_validator::check_unauthenticated_service(&bare_host, port, kind, token).await,
             out,
+            incomplete,
         );
     }
 }
 
 fn append_check(
-    check: &str,
+    check: &'static str,
     host: &str,
     result: anyhow::Result<Vec<Candidate>>,
     out: &mut Vec<Candidate>,
+    incomplete: &mut Vec<IncompleteCheck>,
 ) {
     match result {
         Ok(candidates) => out.extend(candidates),
         Err(err) => {
             tracing::warn!(check, host, error = %err, "validator check failed for this host; skipping it");
+            incomplete.push(IncompleteCheck {
+                check,
+                host: host.to_string(),
+                error: format!("{err:#}"),
+            });
         }
     }
 }
 
 fn append_optional(
-    check: &str,
+    check: &'static str,
     host: &str,
     result: anyhow::Result<Option<Candidate>>,
     out: &mut Vec<Candidate>,
+    incomplete: &mut Vec<IncompleteCheck>,
 ) {
     match result {
         Ok(Some(candidate)) => out.push(candidate),
         Ok(None) => {}
         Err(err) => {
             tracing::warn!(check, host, error = %err, "validator check failed for this host; skipping it");
+            incomplete.push(IncompleteCheck {
+                check,
+                host: host.to_string(),
+                error: format!("{err:#}"),
+            });
         }
     }
 }
@@ -714,6 +785,115 @@ mod tests {
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("colonia-cli-test-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn a_failed_check_is_recorded_as_incomplete_not_silently_dropped() {
+        let mut out = Vec::new();
+        let mut incomplete = Vec::new();
+        append_check(
+            "check_cors",
+            "example.com",
+            Err(anyhow::anyhow!("connection refused").context("GET failed")),
+            &mut out,
+            &mut incomplete,
+        );
+        append_optional(
+            "check_exposed_git",
+            "example.com",
+            Err(anyhow::anyhow!("timed out")),
+            &mut out,
+            &mut incomplete,
+        );
+
+        assert!(out.is_empty());
+        assert_eq!(incomplete.len(), 2);
+        assert_eq!(incomplete[0].check, "check_cors");
+        assert_eq!(incomplete[0].host, "example.com");
+        assert_eq!(incomplete[0].error, "GET failed: connection refused");
+        assert_eq!(incomplete[1].check, "check_exposed_git");
+    }
+
+    #[test]
+    fn a_completed_check_with_no_findings_is_not_incomplete() {
+        let mut out = Vec::new();
+        let mut incomplete = Vec::new();
+        append_check(
+            "check_cors",
+            "example.com",
+            Ok(Vec::new()),
+            &mut out,
+            &mut incomplete,
+        );
+        append_optional(
+            "check_exposed_git",
+            "example.com",
+            Ok(None),
+            &mut out,
+            &mut incomplete,
+        );
+        assert!(out.is_empty());
+        assert!(incomplete.is_empty());
+    }
+
+    /// The regression this type exists for: a target with nothing listening
+    /// used to produce a summary indistinguishable from a clean one.
+    #[tokio::test]
+    async fn an_unreachable_target_is_incomplete_not_clean() {
+        use colonia_common::recon_contract::FakeDnsResolve;
+
+        // Bind, read the port, drop: nothing listens on it afterwards.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let host = format!("localhost:{port}");
+        let signing_key = generate_dev_keypair();
+        let token = issue_scope(
+            "colonia.test",
+            std::slice::from_ref(&host),
+            1,
+            &signing_key,
+            false,
+        );
+        let http =
+            colonia_validator::scoped_client(&token, std::time::Duration::from_secs(2)).unwrap();
+        let recon = Recon::new(Box::new(FakeDnsResolve::new()), http.clone());
+        let out_dir = unique_temp_dir("unreachable");
+
+        let summary = run_pipeline(
+            &token,
+            "colonia.test",
+            &recon,
+            &http,
+            colonia_validator::DEFAULT_FINGERPRINTS,
+            &signing_key,
+            &out_dir,
+            &CrtShOptions::default(),
+            std::slice::from_ref(&host),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!summary.is_complete());
+        assert!(
+            summary
+                .incomplete_checks
+                .iter()
+                .any(|c| c.check == "check_response_hygiene" && c.host == host),
+            "got {:?}",
+            summary.incomplete_checks
+        );
+        let on_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(out_dir.join("run-summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!on_disk["incomplete_checks"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 
     #[test]

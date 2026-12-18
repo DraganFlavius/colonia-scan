@@ -36,7 +36,8 @@ struct Cli {
 enum Command {
     /// Runs the full recon -> validate -> prove pipeline against one
     /// operator-authorized domain and writes signed artifacts plus a
-    /// run-summary.json to --out.
+    /// run-summary.json to --out. Exits 3 when some checks could not be
+    /// completed (see incomplete_checks in run-summary.json).
     Run(RunArgs),
     /// LOCAL DEV TOOL, NOT THE PRODUCTION SIGNING FLOW: generates a
     /// throwaway Ed25519 keypair for local testing. A real deployment's
@@ -130,6 +131,11 @@ struct IssueScopeArgs {
     )]
     allow_active_exploitation: bool,
 }
+
+/// Exit code of a run that finished but could not complete every check.
+/// Distinct from `FAILURE` (1) and clap's usage error (2), so automation can
+/// tell "target unreachable" apart from both "failed" and "clean".
+const EXIT_INCOMPLETE: u8 = 3;
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
@@ -254,17 +260,31 @@ async fn run_command(args: RunArgs) -> ExitCode {
     .await
     {
         Ok(summary) => {
-            println!(
-                "PASS: pipeline complete -- {findings} finding(s) written to {out}",
-                findings = summary.total_findings,
-                out = args.out.display()
-            );
+            if summary.is_complete() {
+                println!(
+                    "PASS: pipeline complete -- {findings} finding(s) written to {out}",
+                    findings = summary.total_findings,
+                    out = args.out.display()
+                );
+            } else {
+                println!(
+                    "INCOMPLETE: {failed} check(s) could not be completed, so an absence of \
+                     findings does not mean clean -- {findings} finding(s) written to {out}",
+                    failed = summary.incomplete_checks.len(),
+                    findings = summary.total_findings,
+                    out = args.out.display()
+                );
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&summary)
                     .unwrap_or_else(|_| "<failed to render run summary as JSON>".to_string())
             );
-            ExitCode::SUCCESS
+            if summary.is_complete() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_INCOMPLETE)
+            }
         }
         Err(err) => {
             eprintln!("FAIL: {err:#}");

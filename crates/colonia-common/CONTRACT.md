@@ -360,16 +360,13 @@ syntactic JSON. Prefer Completions over the Responses API
 hand-rolled request shape is well-documented for Rust without pulling a
 heavy SDK into `colonia-common`.
 
-**Model:** `gpt-5-nano` (`DEFAULT_TRIAGE_MODEL`). Selected from a live
-`GET https://api.openai.com/v1/models` on this project's OpenAI account
-(not training memory). `gpt-4o-mini` is still listed for this key, but new
-Colonia work uses the GPT-5 family. `gpt-5-nano` is the smallest/cheapest
-chat model that supports Structured Outputs on Chat Completions — OpenAI
-documents it explicitly for classification / summarization workloads at
-**$0.05 / 1M input** and **$0.40 / 1M output** tokens (API model page;
-pricing is not returned by `/v1/models`). Flagship / pro / reasoning tiers
-(`gpt-5.5`, `gpt-5.4-pro`, `o*`) are unnecessary for a yes/no gate with
-short reasoning. Override via `OpenAiTriageEngine::with_config` if needed.
+**Model:** `gpt-6-luna` (`DEFAULT_TRIAGE_MODEL`). It replaces `gpt-5-nano`,
+which OpenAI retired from the API on 2026-12-11, and is the replacement
+OpenAI names for it. It is the cheapest GPT-6 tier (listed at **$0.10 / 1M
+input** and **$0.50 / 1M output** tokens in December 2026). Larger tiers are
+unnecessary for a yes/no gate with short reasoning. A model swap is accepted
+only when the live labeled-set eval passes unchanged.
+Override via `OpenAiTriageEngine::with_config` if needed.
 
 **Auth:** `OPENAI_API_KEY` from the environment only — never hardcoded /
 committed.
